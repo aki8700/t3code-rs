@@ -1,7 +1,6 @@
 //! HTTP, WebSocket, and MCP services for t3code-rs.
 
 mod assets;
-mod attachments;
 pub mod auth;
 mod compact;
 pub mod coordinator;

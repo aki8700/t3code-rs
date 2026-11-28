@@ -20,7 +20,9 @@ Personal, zero-telemetry, high-performance Rust rewrite of T3 Code (`pingdotgg/t
 - `web/`: Self-contained Japanese-first PWA (`index.html`, `styles.css`, `app.js`, `manifest.json`), zero npm runtime dependency required to serve.
 
 ## REST & WebSocket API Contract (`/api/...` and `/ws`)
-All `/api/*` and `/ws` endpoints pass through the configured `AuthLayer` (except `GET /healthz`).
+`crates/server/src/routes.rs` composes the public assets, health check, and feature routers. Under `routes/`, each feature registers its own methods and paths alongside its handlers. The composition layer applies authentication and `Cache-Control: no-store` to API and MCP routes. The internal MCP-only listener uses the same authentication and cache policy. Feature routers retain request-specific limits, such as the attachment upload limit.
+
+All `/api/*` and `/ws` endpoints pass through the configured `AuthLayer`. The health check and static pages are public.
 - `GET /healthz` -> `{ ok, version, telemetry_enabled: false }`
 - `GET /api/meta` -> `{ version, auth_identity, telemetry_enabled: false, privacy: PrivacyAuditReport, follow_up_behavior, default_model }`
 - `GET /api/providers` -> `Vec<ProviderHealth>`
@@ -43,3 +45,4 @@ All `/api/*` and `/ws` endpoints pass through the configured `AuthLayer` (except
 - `GET /api/stats/db` -> `DbStats`
 - `POST /mcp` -> Streamable HTTP JSON-RPC 2.0 MCP endpoint (requires valid auth or internal ephemeral run token)
 - `GET /ws` -> WebSocket streaming `WsServerMessage` and accepting `WsClientMessage`
+- `GET /api/task-board` -> `{ url, cards: [{ id, state, owner, title, url }] }` when `task_board_helper` is configured. Unconfigured servers return `{ configured: false }`. The helper is a local executable invoked as `list --json`. `/board` uses this endpoint to display the shared board and link to the underlying cards.

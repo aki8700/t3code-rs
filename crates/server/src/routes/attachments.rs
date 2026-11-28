@@ -1,14 +1,12 @@
-use crate::{
-    ServerState,
-    routes::{ApiError, ApiResult},
-    storage_io,
-};
+use super::{ApiError, ApiResult};
+use crate::{ServerState, storage_io};
 use axum::{
-    Json,
+    Json, Router,
     body::Body,
-    extract::{Multipart, Path, Query, State, multipart::MultipartError},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State, multipart::MultipartError},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
+    routing::{get, post},
 };
 use chrono::Utc;
 use serde::Deserialize;
@@ -17,14 +15,23 @@ use t3_core::{Attachment, CoreError, Store};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-pub(crate) const MAX_BYTES: usize = 25 * 1024 * 1024;
+const MAX_BYTES: usize = 25 * 1024 * 1024;
+
+pub(super) fn router() -> Router<ServerState> {
+    Router::new()
+        .route(
+            "/api/attachments",
+            post(upload).layer(DefaultBodyLimit::max(MAX_BYTES + 64 * 1024)),
+        )
+        .route("/api/attachments/{id}", get(download))
+}
 
 #[derive(Deserialize)]
-pub(crate) struct UploadQuery {
+struct UploadQuery {
     thread_id: Option<Uuid>,
 }
 
-pub(crate) async fn upload(
+async fn upload(
     State(state): State<ServerState>,
     Query(query): Query<UploadQuery>,
     mut multipart: Multipart,
@@ -132,10 +139,7 @@ async fn valid_blob(path: &FsPath, size: u64) -> io::Result<bool> {
     Ok(info.is_file() && info.len() == size)
 }
 
-pub(crate) async fn download(
-    State(state): State<ServerState>,
-    Path(id): Path<Uuid>,
-) -> ApiResult<Response> {
+async fn download(State(state): State<ServerState>, Path(id): Path<Uuid>) -> ApiResult<Response> {
     let attachment = state.store.get_attachment(id).await?;
     let hash = &attachment.blake3_hash;
     if hash.len() != 64
@@ -239,7 +243,7 @@ fn valid_mime(value: &str) -> Option<String> {
     })
 }
 
-pub(crate) enum UploadError {
+enum UploadError {
     Api(ApiError),
     Multipart(MultipartError),
     TooLarge,

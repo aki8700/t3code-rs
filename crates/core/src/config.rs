@@ -251,6 +251,9 @@ pub struct ServerConfig {
     /// Opt-in SwiftCUA macOS Computer Use MCP injection (`cua mcp`) for supported providers.
     #[serde(default)]
     pub computer_use_enabled: bool,
+    /// An absolute path to a local task-board helper that emits a JSON snapshot.
+    #[serde(default)]
+    pub task_board_helper: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -281,6 +284,7 @@ impl Default for ServerConfig {
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
             antigravity_mcp_enabled: false,
             computer_use_enabled: false,
+            task_board_helper: None,
         }
     }
 }

@@ -229,6 +229,9 @@ struct ServeArgs {
     tailscale_login: Vec<String>,
     #[arg(long)]
     enable_mock: bool,
+    /// Local task-board helper executable. It receives `list --json`.
+    #[arg(long, env = "T3_TASK_BOARD_HELPER")]
+    task_board_helper: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -471,6 +474,9 @@ impl ServeArgs {
         }
         if let Some(dir) = self.data_dir {
             cfg.data_dir = dir;
+        }
+        if let Some(helper) = self.task_board_helper {
+            cfg.task_board_helper = Some(helper);
         }
         let mode = self.auth.unwrap_or(match cfg.auth {
             AuthConfig::LocalOnly => AuthMode::LocalOnly,
