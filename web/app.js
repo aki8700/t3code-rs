@@ -2,23 +2,18 @@
 import {
   $, $$, h, ls, svgNode, iconEl, hydrateIcons, ibtn,
   IS_MAC, kbd, fmtAgo, fmtDur, fmtBytes, fmtNum, fmtTok, fmtCompact, fmtShare, fmtUsd, 
-  debounce, rafThrottle, clip, oneLine, pretty, isCoarse, isNarrow, compactPath,
-  cleanTitle, resolveThreadId, pstr, textOf, toast, copyText, isDesktop, ipc, wireDesktop,
+  debounce, clip, oneLine, isCoarse, isNarrow, compactPath,
+  cleanTitle, pstr, toast, copyText, isDesktop, ipc, wireDesktop,
   PROVIDER_FALLBACK, provLabel, provDot, TIERS, EFFORT_FALLBACK, STATUS_LABEL,
   MODES, MODE_LABEL, MODE_HINT, TERMINAL_RUN, isBusy, authLabel, THEMES, resolveTheme,
 } from './js/util.js';
-import { md, mdEl } from './js/markdown.js';
 import {
   U_PERIODS, U_METRICS, U_KINDS, uId, uSum, normalizeUsage, uText, normalizeLimits,
   LIMIT_CRITICAL, limitIsReset, limitIsOut, fmtLeft, fmtDurationJa, fmtResetIn, fmtResetAt,
   limitSource, limitState, bucketTick, bucketTitle, rangeText, niceScale, monotonePath, axisMarks,
 } from './js/usage-data.js';
-import {
-  fileEntries, changedFiles, patchLines, 
-} from './js/patch.js';
+import { createTimelineView } from './js/timeline-view.js';
 import { wireRailResizer } from './js/rail.js';
-import { createFinishedHistory } from './js/timeline-history.js';
-import { createLiveTail } from './js/live-tail.js';
 import {
   ctxSection,
 } from './js/context-ui.js';
@@ -770,698 +765,40 @@ function renderHeroRecent() {
 }
 
 // ───────────────────────── timeline ─────────────────────────
-const tl = () => $('#timeline');
-const scroller = () => $('#tl-scroll');
-
-function nearBottom() { const s = scroller(); return s.scrollHeight - s.scrollTop - s.clientHeight < 140; }
-function scrollBottom(force) {
-  const s = scroller();
-  if (force || S.stick) { s.scrollTop = s.scrollHeight; S.stick = true; }
-  $('#btn-jump').hidden = S.stick;
-}
-
-async function openAttachment(id, name, isImage) {
-  // The desktop shell has no download handler; hand files to the system browser instead.
-  if (!isImage && isDesktop()) { ipc(`open-external:${location.origin}/api/attachments/${encodeURIComponent(id)}`); return; }
-  try {
-    const url = await attachmentBlobUrl(id);
-    if (isImage) {
-      openModal(name, (body) => body.append(h('img', { class: 'lightbox', src: url, alt: name })), { cls: 'wide' });
-    } else {
-      const a = h('a', { href: url, download: name }); document.body.append(a); a.click(); a.remove();
-    }
-  } catch { toast('添付を開けません', 'err'); }
-}
-function attThumb(id) {
-  const a = (S.detail?.attachments || []).find((x) => x.id === id);
-  const name = a?.filename || '添付';
-  if (a && !/^image\//.test(a.mime_type || '')) {
-    return h('button', { class: 'att-file', type: 'button', title: `${name} をダウンロード`, onclick: () => openAttachment(id, name, false) },
-      iconEl('file'), h('span', { text: name }), h('small', { text: fmtBytes(a.size_bytes) }));
-  }
-  const img = h('img', { alt: name });
-  const btn = h('button', { class: 'att-thumb', type: 'button', title: name, onclick: () => openAttachment(id, name, true) }, img);
-  attachmentBlobUrl(id).then((u) => { img.src = u; }).catch(() => { img.alt = `${name}（読み込み失敗）`; });
-  return btn;
-}
-
-// ── compact task step cards ──
-const STEP_KINDS = new Set(['tool_call', 'tool_result', 'command_execution', 'file_change', 'subagent', 'handoff']);
-const SEARCH_NOTICES = new Set(['file_search', 'web_search']);
-const noticeType = (it) => (it.kind === 'system_notice' ? it.payload?.type || '' : '');
-const isStep = (it) => STEP_KINDS.has(it.kind) || SEARCH_NOTICES.has(noticeType(it));
-const isErrorNotice = (p) => p?.status === 'failed' || p?.level === 'error' || p?.is_error === true;
-const TOOL_VERBS = [
-  [/^(bash|shell|exec|exec_command|run_command|run_shell_command|command|local_shell)$/i, 'コマンド実行', 'terminal'],
-  [/^(read|read_file|view|view_file|cat)$/i, 'ファイル読込', 'file'],
-  [/^(edit|write|multiedit|multi_edit|notebookedit|write_file|edit_file|replace|patch|apply_patch|str_replace_based_edit_tool)$/i, 'ファイル編集', 'filePen'],
-  [/^(grep|glob|search|ls|list|list_dir|list_directory|find|search_files|grep_search|toolsearch)$/i, '検索', 'search'],
-  [/^(web_?search|web_?fetch|google_web_search|fetch|read_url)$/i, 'Web 参照', 'globe'],
-  [/^(task|agent|subagent|delegate_task|mcp__.*delegate_task)$/i, 'サブエージェント', 'bot'],
-];
-const DRIVER_PROVIDER = { claudeAgent: 'claude', codex: 'codex', antigravity: 'antigravity', opencode: 'open-code' };
-const callIdOf = (p) => p?.tool_use_id || p?.callID || p?.call_id || p?.id || null;
-const resultText = (p) => textOf(p?.output ?? p?.content ?? p?.result ?? p?.state?.output ?? p?.state?.error ?? p?.error ?? p?.text ?? p);
-const isErrorResult = (p) => !!(p?.is_error || p?.error || p?.state?.status === 'error' || p?.status === 'failed');
-const badge = (text, kind = '', title) => h('span', { class: `sbadge ${kind}`, text, title });
-
-function pre(text, max = 40000) {
-  const s = String(text ?? '');
-  const el = h('div', { class: 'outbox' }, h('pre', { text: s.length > max ? `${s.slice(0, max)}\n… （表示は先頭 ${fmtNum(max)} 文字。コピーで全文）` : s }));
-  el.append(ibtn('copy', 'コピー', () => copyText(s), 'xs ocopy'));
-  return el;
-}
-/** Output block that starts as a preview when the text is huge. */
-function outputBlock(text) {
-  const s = String(text ?? '');
-  const lines = s.split('\n');
-  if (s.length <= 3000 && lines.length <= 40) return pre(s);
-  const preview = lines.slice(0, 40).join('\n').slice(0, 3000);
-  const box = h('div', { class: 'out-trunc' }, pre(`${preview}\n…`));
-  box.append(h('button', { type: 'button', class: 'btn xs out-more', text: `すべて表示（${fmtNum(s.length)} 文字・${fmtNum(lines.length)} 行）`, onclick: () => box.replaceChildren(pre(s, 200000)) }));
-  return box;
-}
-const section = (label, node) => h('div', { class: 's-sec' }, h('div', { class: 's-lab', text: label }), node);
-
-/** One single-line expandable row. The body is built lazily on first expand (outputs can be huge). */
-function stepRow({ item, icon, verb, target, targetTitle, badges = [], sections = [], cls = '', trailing, open = false }) {
-  const body = h('div', { class: 's-body' });
-  const bytes = h('span', { class: 'sbytes' });
-  const badgeBox = h('span', { class: 's-badges' }, badges, bytes);
-  const el = h('details', { class: `step ${cls}`, dataset: { item: item.id }, open },
-    h('summary', {}, iconEl(icon, 's-ic'), h('span', { class: 's-verb', text: verb }), h('span', { class: 's-target', text: target, title: targetTitle || target }), badgeBox, trailing, iconEl('chevron', 's-chev')),
-    body);
-  const queue = [...sections];
-  const flush = () => { if (el.open) while (queue.length) body.append(queue.shift()()); };
-  el.addEventListener('toggle', flush);
-  if (open) flush();
-  let raw = 0; let stored = 0;
-  el.addBytes = (it) => {
-    raw += Number(it.raw_bytes) || 0;
-    stored += Number(it.compressed_bytes ?? it.raw_bytes) || 0;
-    if (raw < 1024) return;
-    const squeezed = stored > 0 && stored < raw;
-    bytes.className = `sbytes sbadge${squeezed ? ' zip' : ''}`;
-    bytes.textContent = squeezed ? `${fmtBytes(raw)} → ${fmtBytes(stored)}` : fmtBytes(raw);
-    bytes.title = squeezed ? `zstd 圧縮で ${((1 - stored / raw) * 100).toFixed(0)}% 削減` : 'ペイロードサイズ';
-  };
-  el.addSection = (fn) => { queue.push(fn); flush(); };
-  el.addBadge = (b) => badgeBox.prepend(b);
-  el.addBytes(item);
-  return el;
-}
-
-// ── file changes ──
-const lineBadges = (add, del) => [add ? badge(`+${add}`, 'plus') : null, del ? badge(`−${del}`, 'minus') : null].filter(Boolean);
-function fileBlock(f, open) {
-  if (!f.patch) {
-    return h('button', { class: 'fchip', type: 'button', title: `${f.path}\nGit 差分を開く`, onclick: () => setRail('diff') },
-      h('span', { class: `fk ${f.letter}`, text: f.letter }), h('span', { class: 'p', text: compactPath(f.path) }), lineBadges(f.add, f.del));
-  }
-  const d = h('details', { class: 'finline', open },
-    h('summary', {}, iconEl('chevron', 's-chev'), h('span', { class: `fk ${f.letter}`, text: f.letter }), h('span', { class: 'p', title: f.path, text: compactPath(f.path) }),
-      lineBadges(f.add, f.del), ibtn('copy', 'パスをコピー', (e) => { e.preventDefault(); e.stopPropagation(); copyText(f.path, 'パスをコピーしました'); }, 'xs')));
-  let drawn = false;
-  const draw = () => { if (d.open && !drawn) { drawn = true; d.append(patchLines(f.patch, 400, f.path)); } };
-  d.addEventListener('toggle', draw);
-  draw();
-  return d;
-}
-
-function buildStep(item) {
-  const p = item.payload;
-  const sum = item.summary || '';
-  switch (SEARCH_NOTICES.has(noticeType(item)) ? 'search' : item.kind) {
-    case 'search': {
-      const patterns = [...new Set([p.pattern, ...(Array.isArray(p.patterns) ? p.patterns : []), p.query].filter((x) => typeof x === 'string' && x))];
-      const web = p.type === 'web_search';
-      const target = patterns.join(' · ') || p.title || sum || '検索';
-      return stepRow({
-        item, icon: web ? 'globe' : 'search', verb: web ? 'Web 検索' : 'ファイル検索', target: oneLine(target, 220),
-        badges: isErrorNotice(p) ? [badge('エラー', 'bad')] : [], cls: isErrorNotice(p) ? 'search bad' : 'search',
-        sections: [() => section('検索語', pre(patterns.join('\n') || target))],
-      });
-    }
-    case 'tool_call': {
-      const name = pstr(p, 'name', 'tool', 'tool_name', 'title') || (p?.type === 'web_search' ? 'web_search' : '') || sum || 'tool';
-      const args = p?.input ?? p?.arguments ?? p?.args ?? p?.params ?? p?.state?.input ?? p;
-      const found = typeof args === 'string' ? args
-        : args?.command ?? args?.file_path ?? args?.filePath ?? args?.path ?? args?.query ?? args?.pattern ?? args?.url ?? args?.description ?? p?.query ?? p?.state?.title ?? '';
-      const [, verb, icon] = TOOL_VERBS.find(([re]) => re.test(name)) || [null, 'ツール呼び出し', 'tool'];
-      const specific = verb !== 'ツール呼び出し';
-      const label = p?.server ? `${p.server} · ${name}` : name;
-      const target = oneLine(textOf(found) || sum, 220);
-      const out = textOf(p?.output ?? p?.state?.output);
-      const bad = isErrorResult(p);
-      const row = stepRow({
-        item, icon, verb, target: specific ? target || label : [label, target && target !== label ? target : ''].filter(Boolean).join('  '),
-        cls: bad ? 'tool bad' : 'tool', badges: bad ? [badge('エラー', 'bad')] : [],
-        sections: [() => section(`入力 · ${label}`, pre(pretty(args))), ...(out ? [() => section('出力', outputBlock(out))] : [])],
-      });
-      row.output = out;
-      return row;
-    }
-    case 'tool_result': {
-      const out = resultText(p) || sum;
-      const bad = isErrorResult(p);
-      return stepRow({ item, icon: bad ? 'alert' : 'check', verb: 'ツール結果', target: oneLine(out, 220), badges: bad ? [badge('エラー', 'bad')] : [], cls: bad ? 'tool bad' : 'tool', sections: [() => section('出力', outputBlock(out))] });
-    }
-    case 'command_execution': {
-      const cmd = pstr(p, 'command', 'cmd', 'title') || (Array.isArray(p?.command) ? p.command.join(' ') : '') || sum || pstr(p, 'step_type');
-      const userShell = p?.source === 'user_shell';
-      if (p?.source === 'gemini_app') return stepRow({
-        item, icon: 'bot', verb: 'Gemini', target: oneLine(cmd, 260), cls: 'cmd', open: true,
-        sections: [() => section('回答', outputBlock(pstr(p, 'stdout')))],
-      });
-      const verifyHook = p?.source === 'verify_hook';
-      const out = userShell
-        ? pstr(p, 'output') || [textOf(p?.stdout), textOf(p?.stderr)].filter(Boolean).join('\n')
-        : [textOf(p?.output ?? p?.stdout ?? p?.aggregated_output ?? p?.state?.output), textOf(p?.stderr)].filter(Boolean).join('\n');
-      const code = p?.exit_code ?? p?.exitCode ?? p?.code;
-      const timedOut = p?.timed_out === true;
-      const bad = timedOut || (code != null && Number(code) !== 0);
-      const dur = Number(p?.duration_ms);
-      const badges = [
-        timedOut ? badge('timeout', 'bad') : code == null ? null : badge(`exit ${code}`, bad ? 'bad' : 'good'),
-        (userShell || verifyHook) && Number.isFinite(dur) ? badge(fmtDur(dur)) : null,
-      ].filter(Boolean);
-      return stepRow({
-        item, icon: 'terminal', verb: verifyHook ? '自動検証' : userShell ? 'シェル実行' : 'コマンド実行', target: oneLine(cmd, 260),
-        cls: `cmd${userShell ? ' user-shell' : ''}${verifyHook ? ' verify-hook' : ''}${bad ? ' bad' : ''}`,
-        badges, open: userShell || (verifyHook && bad),
-        sections: [
-          () => section(p?.cwd ? `コマンド (${compactPath(p.cwd)})` : 'コマンド', pre(cmd)),
-          () => section('出力', out ? outputBlock(out) : h('div', { class: 'muted', text: '出力はありません' })),
-        ],
-      });
-    }
-    case 'file_change': {
-      const files = changedFiles(p);
-      const add = files.reduce((a, f) => a + f.add, 0); const del = files.reduce((a, f) => a + f.del, 0);
-      const target = files.length ? `${compactPath(files[0].path)}${files.length > 1 ? ` 他 ${files.length - 1} 件` : ''}` : oneLine(sum || pstr(p, 'step_type') || 'ファイル', 220);
-      return stepRow({
-        item, icon: 'filePen', verb: 'ファイル変更', target, targetTitle: files.map((f) => f.path).join('\n'), cls: 'fchg',
-        badges: lineBadges(add, del),
-        sections: [() => (files.length ? h('div', { class: 'files' }, files.slice(0, 80).map((f) => fileBlock(f, files.length <= 3)))
-          : h('div', { class: 'muted', text: '変更内容の詳細はありません' }))],
-      });
-    }
-    case 'subagent': {
-      const cid = resolveThreadId(pstr(p, 'child_thread_id', 'childThreadId') || pstr(p, 'thread_id'));
-      const child = cid ? threadById(cid) : null;
-      const st = child?.status || pstr(p, 'status') || 'idle';
-      const title = cleanTitle(child?.title || pstr(p, 'title', 'name', 'task') || sum || 'サブエージェント');
-      const provider = DRIVER_PROVIDER[p?.driver] || p?.provider;
-      const sel = child?.model_selection || (provider ? { provider, model: p.model } : null);
-      const prompt = pstr(p, 'prompt', 'task');
-      const result = typeof p?.result === 'string' ? p.result : pstr(p?.result, 'text', 'summary', 'content', 'message') || (Array.isArray(p?.result) ? textOf(p.result) : '');
-      const progress = pstr(p, 'progress');
-      const row = stepRow({
-        item, icon: 'bot', verb: 'サブエージェント', target: title, cls: 'sub',
-        badges: [sel ? h('span', { class: 'sbadge prov' }, provDot(sel.provider), provLabel(sel.provider)) : null, h('span', { class: `sbadge sub-status s-${st}`, text: statusLabel(st) })].filter(Boolean),
-        trailing: cid ? h('button', { class: 'btn xs open-child', type: 'button', text: 'スレッドを開く →', onclick: (e) => { e.preventDefault(); openThread(cid); } }) : null,
-        sections: [
-          ...(prompt ? [() => h('details', { class: 'sub-prompt' }, h('summary', {}, iconEl('chevron', 's-chev'), h('span', { text: '指示内容（プロンプト）' }), h('small', { text: `${fmtNum(prompt.length)}文字` })), pre(prompt))] : []),
-          ...(progress && !result ? [() => section('進捗', h('div', { class: 'muted', text: progress }))] : []),
-          () => section('結果', result ? mdEl(result, 'md sub-result') : h('div', { class: 'muted', text: 'まだ結果はありません' })),
-        ],
-      });
-      row.dataset.child = cid;
-      return row;
-    }
-    case 'handoff': {
-      const text = pstr(p, 'summary', 'text', 'content') || sum || 'コンテキストを引き継ぎました';
-      return stepRow({ item, icon: 'handoff', verb: 'コンテキスト引き継ぎ', target: oneLine(text, 160), cls: 'handoff', sections: [() => mdEl(text)] });
-    }
-    default:
-      return null;
-  }
-}
-
-const callRows = new Map(); // `${run}:${callId}` -> tool_call row, so results fold into their call
-
-/** Appends an item to `container` (before `before`), grouping consecutive steps into one stack. */
-function appendItem(item, container, before = null) {
-  if (!isStep(item)) { const el = renderMessage(item); if (el) container.insertBefore(el, before); return; }
-  const cid = callIdOf(item.payload);
-  const key = cid ? `${item.run_id}:${cid}` : null;
-  if (item.kind === 'tool_result' && key && callRows.has(key)) {
-    const row = callRows.get(key);
-    callRows.delete(key);
-    const out = resultText(item.payload) || item.summary || '';
-    row.dataset.also = item.id;
-    if (isErrorResult(item.payload)) { row.classList.add('bad'); row.addBadge(badge('エラー', 'bad')); }
-    row.addBytes(item);
-    if (out !== row.output) row.addSection(() => section('出力', outputBlock(out)));
-    return;
-  }
-  let group = before ? before.previousElementSibling : container.lastElementChild;
-  if (!group?.classList.contains('steps') || group.dataset.run !== item.run_id) {
-    const g = h('div', { class: 'steps', dataset: { run: item.run_id } });
-    g.append(h('button', {
-      class: 'steps-more', type: 'button', hidden: true,
-      onclick: () => { g.classList.toggle('expanded'); labelSteps(g); },
-    }));
-    container.insertBefore(g, before);
-    group = g;
-  }
-  const row = buildStep(item);
-  group.append(row);
-  if (item.kind === 'tool_call' && key) callRows.set(key, row);
-  labelSteps(group);
-}
-const STEPS_VISIBLE = 8;
-function labelSteps(g) {
-  const n = g.childElementCount - 1;
-  const btn = g.firstElementChild;
-  btn.hidden = n <= STEPS_VISIBLE || !!g.closest('.work-fold');
-  btn.textContent = g.classList.contains('expanded') ? '以前のステップを隠す' : `以前の ${n - STEPS_VISIBLE} ステップを表示`;
-}
-
-// ── "worked for X" fold of a finished run ──
-const foldIndex = new Map(); // item id -> work fold that contains it
-let keepOpen = new Set();    // item ids whose <details> the reader had open before a re-render
-const FOLD_COUNTS = [
-  ['コマンド', (it) => it.kind === 'command_execution'],
-  ['ツール', (it) => it.kind === 'tool_call'],
-  ['編集', (it) => it.kind === 'file_change'],
-  ['検索', (it) => SEARCH_NOTICES.has(noticeType(it))],
-  ['サブエージェント', (it) => it.kind === 'subagent'],
-  ['思考', (it) => it.kind === 'reasoning'],
-  ['途中経過', (it) => it.kind === 'assistant_message'],
-  ['通知', (it) => noticeType(it) === 'notification'],
-];
-function foldLabel(items, durationMs) {
-  const counts = FOLD_COUNTS.map(([label, test]) => [label, items.filter(test).length]).filter(([, n]) => n > 0);
-  const parts = counts.map(([label, n]) => `${label} ${fmtNum(n)}`);
-  if (durationMs > 0) parts.unshift(`${fmtDur(durationMs).replace(/\.\d秒$/, '秒')}作業`);
-  if (!counts.length) parts.push(`作業ステップ ${fmtNum(items.length)}`);
-  return parts.join(' · ');
-}
-/** Collapsed summary row; the step DOM is only built when the reader opens it. */
-function workFold(items, durationMs) {
-  const body = h('div', { class: 'wf-body' });
-  const bad = items.filter((it) => (it.kind === 'command_execution' && Number(it.payload?.exitCode ?? it.payload?.exit_code ?? 0) !== 0) || (it.kind === 'subagent' && it.payload?.status === 'failed')).length;
-  const el = h('details', { class: 'work-fold', dataset: { last: items.at(-1).id } },
-    h('summary', {}, iconEl('chevron', 's-chev'), h('span', { class: 'wf-sum', text: foldLabel(items, durationMs) }), bad ? h('span', { class: 'wf-bad', title: '失敗したステップ', text: `失敗 ${bad}` }) : null),
-    body);
-  let built = false;
-  el.build = () => {
-    if (built) return;
-    built = true;
-    for (const it of items) appendItem(it, body);
-    $$('.steps', body).forEach((g) => g.classList.add('expanded'));
-    $$('details[data-item]', body).forEach((d) => { if (keepOpen.has(d.dataset.item)) d.open = true; });
-  };
-  el.addEventListener('toggle', () => { if (el.open) el.build(); });
-  for (const it of items) foldIndex.set(it.id, el);
-  return el;
-}
-
-const isRunDone = (run, fallback) => (run ? !['queued', 'running', 'waiting-for-children', 'rate-limited'].includes(run.status) : fallback);
-
-/** Renders one finished stretch: user message(s) → work fold → final answer → trailing notes. */
-const appendFinished = createFinishedHistory({
+const timelineView = createTimelineView({
+  state: S,
+  api,
+  attachmentBlobUrl,
+  curThread,
+  threadById,
+  latestRun,
+  statusLabel,
+  openThread: (...args) => openThread(...args),
+  openModal,
+  setRail: (...args) => setRail(...args),
+  loadDetailSoon: () => loadDetailSoon(),
+  refreshDiffSoon: () => refreshDiffSoon(),
+  renderSidebarSoon: () => renderSidebarSoon(),
+  loadOlder: (...args) => loadOlder(...args),
+});
+const {
+  tl,
+  scroller,
+  nearBottom,
+  scrollBottom,
+  openAttachment,
   appendItem,
-  workFold,
-  noticeType,
-  searchNotices: SEARCH_NOTICES,
-  fileEntries,
-  isStep,
-  isErrorNotice,
-  isKeptOpen: (id) => keepOpen.has(id),
-});
-
-// ── messages ──
-/** Rough visual line count, so that long prompts fold without forcing a layout. */
-function isLongText(text) {
-  const perLine = isNarrow() ? 40 : 78;
-  let lines = 0;
-  for (const l of String(text).split('\n')) {
-    lines += Math.max(1, Math.ceil((l.length + (l.match(/[^\u0000-ÿ]/g)?.length || 0)) / perLine));
-    if (lines > 14) return true;
-  }
-  return false;
-}
-function userBubble(text, key) {
-  const bubble = h('div', { class: 'bubble', text });
-  if (!isLongText(text)) return [bubble];
-  const btn = h('button', { type: 'button', class: 'bubble-toggle' });
-  const set = (open) => {
-    bubble.classList.toggle('clamp', !open);
-    btn.textContent = open ? '折りたたむ' : '全文を表示';
-    btn.setAttribute('aria-expanded', String(open));
-  };
-  btn.onclick = () => {
-    const open = bubble.classList.contains('clamp');
-    open ? S.expandedMsgs.add(key) : S.expandedMsgs.delete(key);
-    S.stick = false;
-    set(open);
-    if (!open) bubble.scrollIntoView({ block: 'nearest' });
-  };
-  set(S.expandedMsgs.has(key));
-  return [bubble, btn];
-}
-
-/** system_notice → one compact line. Payloads are never dumped as JSON; empty checkpoints are hidden. */
-function renderNotice(item) {
-  const p = item.payload && typeof item.payload === 'object' ? item.payload : { message: String(item.payload ?? '') };
-  const id = { item: item.id };
-  if (p.type === 'checkpoint') {
-    const files = fileEntries(p);
-    if (!files.length) return null;
-    return h('button', { type: 'button', class: 'ckpt', dataset: id, title: `${files.map((f) => f.path).join('\n')}\nGit 差分を開く`, onclick: () => setRail('diff') },
-      iconEl('filePen'), h('span', { text: `${fmtNum(files.length)} ファイル変更` }));
-  }
-  const bad = isErrorNotice(p);
-  let text; let cid = '';
-  if (p.type === 'notification') {
-    text = p.summary || p.title || 'システム通知';
-    cid = resolveThreadId(p.source?.childThreadId || p.child_thread_id);
-  } else {
-    text = p.title || p.message || p.type || 'システム通知';
-    const detail = p.type === 'error' ? p.failure?.message : '';
-    if (detail && detail !== text) text = `${text}: ${detail}`;
-  }
-  text = String(typeof text === 'string' ? text : 'システム通知');
-  return h('div', { class: `notice${bad ? ' err' : ''}`, dataset: id }, iconEl(bad ? 'alert' : 'info'),
-    h('span', { class: 'notice-text', title: clip(text, 600), text: oneLine(text, 240) }),
-    cid ? h('button', { type: 'button', class: 'link notice-open', text: 'スレッドを開く →', onclick: () => openThread(cid) }) : null);
-}
-
-function renderMessage(item) {
-  const p = item.payload;
-  const kind = item.kind;
-  const sum = item.summary || '';
-  const id = { dataset: { item: item.id } };
-  const time = () => h('time', { dateTime: item.created_at, title: new Date(item.created_at).toLocaleString('ja-JP'), text: new Date(item.created_at).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) });
-  switch (kind) {
-    case 'user_message': {
-      const text = pstr(p, 'text', 'prompt', 'content', 'message') || sum;
-      const ids = Array.isArray(p?.attachment_ids) ? p.attachment_ids : [];
-      return h('div', { class: 'msg user', ...id },
-        ids.length ? h('div', { class: 'msg-atts' }, ids.map(attThumb)) : null,
-        text ? userBubble(text, item.id) : null,
-        h('div', { class: 'msg-meta' }, time(), ibtn('copy', 'メッセージをコピー', () => copyText(text), 'xs')));
-    }
-    case 'assistant_message': {
-      const text = pstr(p, 'text', 'content', 'message') || sum;
-      return h('div', { class: 'msg assistant', ...id }, mdEl(text),
-        h('div', { class: 'msg-meta' }, ibtn('copy', 'メッセージをコピー', () => copyText(text), 'xs'), time()));
-    }
-    case 'reasoning': {
-      const text = pstr(p, 'text', 'content', 'summary') || sum || textOf(p);
-      const d = h('details', { class: 'reasoning', ...id }, h('summary', {}, iconEl('brain'), h('span', { text: '思考プロセス' }), h('small', { text: `${fmtNum(text.length)}文字` }), iconEl('chevron', 's-chev')));
-      d.addEventListener('toggle', () => { if (d.open && !d.querySelector('pre')) d.append(h('pre', { text })); });
-      return d;
-    }
-    case 'system_notice':
-      return renderNotice(item);
-    default:
-      return h('details', { class: 'reasoning', ...id }, h('summary', {}, iconEl('info'), h('span', { text: kind }), h('small', { text: oneLine(sum, 80) }), iconEl('chevron', 's-chev')), h('pre', { text: pretty(p) }));
-  }
-}
-
-function runFooter(run) {
-  if (!run || !TERMINAL_RUN.has(run.status)) return null;
-  const ok = run.status === 'completed';
-  const runCost = Number(S.detail?.context?.run_costs?.[run.id]) || 0;
-  const canRollback = S.detail?.checkpoints?.includes(run.id) && !isBusy(curThread()?.status);
-  return h('div', { class: `run-foot ${run.status}`, dataset: { run: run.id } },
-    h('span', { class: 'rf-line' },
-      provDot(run.provider),
-      h('span', { text: `${run.model}${run.effort ? ` · ${run.effort}` : ''}` }),
-      run.duration_ms != null ? h('span', { text: fmtDur(run.duration_ms) }) : null,
-      run.input_tokens || run.output_tokens ? h('span', { title: '入力 / 出力トークン', text: `↑${fmtTok(run.input_tokens)} ↓${fmtTok(run.output_tokens)}` }) : null,
-      runCost > 0 ? h('span', { title: 'このターンの推定コスト', text: fmtUsd(runCost) }) : null,
-      ok ? null : h('span', { class: 'rf-status', text: statusLabel(run.status) }),
-      canRollback ? h('button', {
-        class: 'btn xs rf-rollback', type: 'button', text: '元に戻す', title: 'このターン開始前の作業ツリー状態に戻す',
-        onclick: async (e) => {
-          const b = e.currentTarget;
-          // two-step confirm (window.confirm is unavailable in some webviews)
-          if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = '本当に戻す'; b.classList.add('warn'); setTimeout(() => { if (!b.isConnected) return; delete b.dataset.armed; b.textContent = '元に戻す'; b.classList.remove('warn'); }, 3000); return; }
-          b.disabled = true;
-          try {
-            await api(`/api/threads/${S.threadId}/runs/${run.id}/rollback`, { method: 'POST' });
-            toast('ターン開始前の状態に戻しました', 'ok');
-            loadDetailSoon(); refreshDiffSoon();
-          } catch (err) { toast(`元に戻せません: ${err.message}`, 'err'); b.disabled = false; }
-        },
-      }) : null),
-    run.status === 'failed' && run.error_message ? h('div', { class: 'rf-error', text: run.error_message }) : null);
-}
-
-const runGroup = (runId) => h('div', { class: 'run-group', dataset: { run: runId || '' } });
-
-// Incremental re-render bookkeeping: the item ids of the last renderTimeline
-// pass, so a plain refresh can append only the new tail instead of rebuilding
-// the DOM (keeps .run-group nodes, open folds, text selection and scroll).
-let timelineSig = null; // { threadId, firstId, ids, lastRunId, allFolded, count, totalItems, hasMore, handoffs }
-
-function timelineSignature(d) {
-  const items = d.items;
-  const runs = new Map((d.runs || []).map((r) => [r.id, r]));
-  let allFolded = true;
-  for (let i = 0; i < items.length;) {
-    const runId = items[i].run_id;
-    let j = i + 1;
-    while (j < items.length && items[j].run_id === runId) j++;
-    if (!isRunDone(runs.get(runId), j < items.length || !isBusy(d.thread.status))) allFolded = false;
-    i = j;
-  }
-  return {
-    threadId: d.thread.id,
-    firstId: items[0]?.id || null,
-    ids: items.map((it) => it.id),
-    lastRunId: items.at(-1)?.run_id || null,
-    allFolded,
-    count: items.length,
-    totalItems: d.total_items,
-    hasMore: d.has_more,
-    handoffs: (d.handoffs || []).length,
-  };
-}
-
-/** Appends only the new tail when the refresh is a plain append; false means "do the full render". */
-function tryIncrementalTimeline(root, d) {
-  const sig = timelineSig;
-  const items = d.items;
-  if (!sig || sig.threadId !== d.thread.id || root.dataset.thread !== d.thread.id) return false;
-  if (!sig.count) return false; // the previous render was the blank state (or a footer-only thread): rebuild it fully
-  if (items.length < sig.count || !sig.allFolded) return false;
-  if (sig.count && items[0]?.id !== sig.firstId) return false;
-  for (let i = 0; i < sig.count; i++) if (items[i].id !== sig.ids[i]) return false; // previously rendered items must be an exact prefix
-  if (d.has_more !== sig.hasMore || d.total_items !== sig.totalItems) return false;
-  if ((d.handoffs || []).length !== sig.handoffs) return false;
-  if (S.optimistic.some((o) => o.threadId === d.thread.id)) return false; // optimistic rows sit between groups and #live
-  const live = $('#live', root);
-  if (!live) return false;
-  const groups = $$('.run-group', root);
-  if (sig.count && (!groups.length || groups.at(-1).dataset.run !== sig.lastRunId)) return false;
-  const fresh = items.slice(sig.count);
-  if (fresh.length && sig.count && fresh[0].run_id === sig.lastRunId) return false; // new items continue the last run: needs a full re-render
-  const strayFoot = root.querySelector(':scope > .run-foot');
-  if (strayFoot && fresh.some((it) => it.run_id === strayFoot.dataset.run)) return false; // a run that already has a standalone footer gained items
-  const runs = new Map((d.runs || []).map((r) => [r.id, r]));
-  const anchor = strayFoot || live;
-  for (let i = 0; i < fresh.length;) {
-    const runId = fresh[i].run_id;
-    let j = i + 1;
-    while (j < fresh.length && fresh[j].run_id === runId) j++;
-    const seg = fresh.slice(i, j);
-    const run = runs.get(runId);
-    const group = runGroup(runId);
-    if (isRunDone(run, sig.count + j < items.length || !isBusy(d.thread.status))) appendFinished(seg, group, run?.duration_ms);
-    else seg.forEach((it) => appendItem(it, group));
-    const foot = runFooter(run);
-    if (foot) group.append(foot);
-    if (group.childElementCount) anchor.before(group);
-    i = j;
-  }
-  // a run with no items yet only gets its footer once it is terminal
-  const lr = latestRun();
-  if (lr && !items.some((it) => it.run_id === lr.id)) {
-    const foot = runFooter(lr);
-    const old = root.querySelector(':scope > .run-foot[data-run="' + CSS.escape(lr.id) + '"]');
-    if (foot && !old) live.before(foot);
-    else if (foot && old && old.className !== foot.className) old.replaceWith(foot);
-  }
-  root.dataset.thread = d.thread.id;
-  root.dataset.threadId = d.thread.id;
-  timelineSig = timelineSignature(d);
-  renderLive();
-  scrollBottom();
-  return true;
-}
-
-function renderTimeline() {
-  const root = tl();
-  const d = S.detail;
-  if (!d) { if (!S.threadId) root.replaceChildren(); callRows.clear(); foldIndex.clear(); timelineSig = null; return; }
-  if (tryIncrementalTimeline(root, d)) return;
-  // keep what the reader had expanded (and their scroll position) across refreshes
-  const same = root.dataset.thread === d.thread.id;
-  keepOpen = new Set(same ? $$('details[open][data-item]', root).map((e) => e.dataset.item) : []);
-  if (same) $$('details.work-fold[open]', root).forEach((e) => keepOpen.add(e.dataset.last));
-  const expanded = new Set(same ? $$('.steps.expanded', root).map((e) => e.dataset.run) : []);
-  const top = scroller().scrollTop;
-  root.dataset.thread = d.thread.id;
-  root.dataset.threadId = d.thread.id;
-  callRows.clear(); foldIndex.clear();
-  const frag = document.createDocumentFragment();
-  if (d.has_more) {
-    const left = d.total_items - d.items.length;
-    frag.append(h('button', { type: 'button', id: 'load-older', class: 'load-older', disabled: S.loadingOlder === d.thread.id, text: S.loadingOlder === d.thread.id ? '読み込み中…' : `以前の履歴を読み込む${left > 0 ? ` (残り ${fmtNum(left)} 件)` : ''}`, onclick: () => loadOlder() }));
-  }
-  // incoming handoff (this thread was forked from another)
-  for (const ho of d.has_more ? [] : (d.handoffs || []).filter((x) => x.target_thread_id === d.thread.id)) {
-    const src = threadById(ho.source_thread_id);
-    frag.append(h('details', { class: 'handoff-in', dataset: { item: ho.id } }, h('summary', {},
-      iconEl('handoff'),
-      h('span', { class: 'k', text: '引き継ぎ元' }),
-      h('span', { class: 'v', text: `${src ? cleanTitle(src.title) : ho.source_thread_id.slice(0, 8)}（${provLabel(ho.from_model?.provider)} ${ho.from_model?.model} → ${provLabel(ho.to_model?.provider)} ${ho.to_model?.model}）` }),
-      h('button', { class: 'btn xs', type: 'button', text: '元を開く', onclick: (e) => { e.preventDefault(); openThread(ho.source_thread_id); } }),
-      iconEl('chevron', 's-chev')),
-    mdEl(ho.summary || '')));
-  }
-  const items = d.items;
-  const runs = new Map((d.runs || []).map((r) => [r.id, r]));
-  for (let i = 0; i < items.length;) {
-    const runId = items[i].run_id;
-    let j = i + 1;
-    while (j < items.length && items[j].run_id === runId) j++;
-    const seg = items.slice(i, j);
-    const run = runs.get(runId);
-    const group = runGroup(runId);
-    if (isRunDone(run, j < items.length || !isBusy(d.thread.status))) appendFinished(seg, group, run?.duration_ms);
-    else seg.forEach((it) => appendItem(it, group));
-    const foot = runFooter(run);
-    if (foot) group.append(foot);
-    if (group.childElementCount) frag.append(group);
-    i = j;
-  }
-  const lr = latestRun();
-  if (lr && !items.some((it) => it.run_id === lr.id)) { const f = runFooter(lr); if (f) frag.append(f); }
-  for (const o of S.optimistic) if (o.threadId === d.thread.id) frag.append(optimisticEl(o));
-  frag.append(h('div', { id: 'live' }));
-  if (!items.length && !isBusy(d.thread.status)) frag.prepend(h('div', { class: 'blank' }, h('p', { text: 'まだメッセージはありません。下の入力欄から始めてください。' })));
-  $$('.steps', frag).forEach((g) => { if (!g.closest('.work-fold') && expanded.has(g.dataset.run)) { g.classList.add('expanded'); labelSteps(g); } });
-  $$('details[data-item]', frag).forEach((e) => { if (keepOpen.has(e.dataset.item)) e.open = true; });
-  root.replaceChildren(frag);
-  timelineSig = timelineSignature(d);
-  if (same && !S.stick) scroller().scrollTop = top;
-  renderLive();
-  scrollBottom();
-}
-
-/** Re-renders after older items were prepended, holding the first visible message where it was. */
-function renderKeepingAnchor() {
-  const sc = scroller();
-  const edge = sc.getBoundingClientRect().top;
-  const anchor = $$('#timeline .msg[data-item]').find((e) => e.getBoundingClientRect().bottom > edge);
-  const was = anchor?.getBoundingClientRect().top;
-  S.stick = false;
-  renderTimeline();
-  if (!anchor) return;
-  const fix = () => {
-    const now = $(`#timeline .msg[data-item="${CSS.escape(anchor.dataset.item)}"]`);
-    if (now) sc.scrollTop += now.getBoundingClientRect().top - was;
-  };
-  fix(); requestAnimationFrame(() => { fix(); requestAnimationFrame(fix); });
-}
-
-function optimisticEl(o) { return h('div', { class: 'msg user pending', dataset: { opt: o.key } }, userBubble(o.text, `opt:${o.key}`)); }
-
-// Structure of the #live container as last built (which of the reasoning /
-// assistant / working blocks exist, and in which host element). While the host
-// and the structure are unchanged, renderLive() only touches the tail text.
-let liveHost = null;
-let liveSig = '';
-
-const liveTail = createLiveTail({ $, h, iconEl, fmtNum, md, tickTimer, renderLive: () => renderLive() });
-const { reasoningEl: liveReasoningEl, assistantEl: liveAssistantEl, workingEl: liveWorkingEl, update: updateLiveTail } = liveTail;
-
-const renderLive = rafThrottle(() => {
-  const host = $('#live');
-  const t = curThread();
-  if (!host || !t) return;
-  const live = S.live.get(t.id);
-  const stick = S.stick;
-  // 'r' = reasoning, 'a' = assistant, 'w' = working indicator.
-  const sig = `${live?.reasoning ? 'r' : ''}${live?.assistant ? 'a' : ''}${isBusy(t.status) ? 'w' : ''}`;
-  if (host !== liveHost || sig !== liveSig) {
-    // Structure switch (or a fresh #live host): rebuild the container once.
-    liveHost = host; liveSig = sig;
-    host.replaceChildren();
-    if (live?.reasoning) host.append(liveReasoningEl(live));
-    if (live?.assistant) host.append(liveAssistantEl(live));
-    if (isBusy(t.status)) { host.append(liveWorkingEl(t)); tickTimer(); }
-  } else {
-    updateLiveTail(host, live, t);
-  }
-  if (stick) scrollBottom();
-});
-function tickTimer() {
-  const el = $('#live .w-time');
-  const run = latestRun();
-  if (el) el.textContent = run && !TERMINAL_RUN.has(run.status) ? fmtDur(Date.now() - Date.parse(run.started_at)) : '';
-}
+  runGroup,
+  renderTimeline,
+  renderKeepingAnchor,
+  optimisticEl,
+  renderLive,
+  tickTimer,
+  jumpToItem,
+  renderApprovals,
+  dropPending,
+} = timelineView;
 setInterval(() => { if (isBusy(curThread()?.status)) tickTimer(); }, 1000);
-
-async function jumpToItem(itemId) {
-  const threadId = S.threadId;
-  // the hit may be on an older page
-  while (S.threadId === threadId && S.detail?.has_more && !S.detail.items.some((x) => x.id === itemId)) {
-    if (!await loadOlder(1000)) break;
-  }
-  if (S.threadId !== threadId) return;
-  const fold = foldIndex.get(itemId);
-  if (fold) { fold.build(); fold.open = true; }
-  const el = $(`#timeline [data-item="${CSS.escape(itemId)}"], #timeline [data-also="${CSS.escape(itemId)}"]`);
-  if (!el) return;
-  const g = el.closest('.steps');
-  if (g) { g.classList.add('expanded'); labelSteps(g); }
-  if (el.tagName === 'DETAILS') el.open = true;
-  S.stick = false;
-  el.scrollIntoView({ block: 'center' });
-  requestAnimationFrame(() => el.scrollIntoView({ block: 'center' })); // sizes settle once skipped content is rendered
-  el.classList.add('flash');
-  setTimeout(() => el.classList.remove('flash'), 1600);
-}
-
-// ───────────────────────── approvals ─────────────────────────
-function renderApprovals() {
-  const box = $('#approval');
-  box.replaceChildren();
-  const t = curThread();
-  if (!t) return;
-  for (const req of S.pending.get(t.id) || []) {
-    const p = req.payload;
-    const cmd = pstr(p, 'command', 'cmd', 'path', 'file_path', 'description');
-    const btns = [];
-    const act = async (approved) => {
-      btns.forEach((b) => { b.disabled = true; });
-      try {
-        await api(`/api/threads/${t.id}/respond`, { method: 'POST', json: { request_id: req.id, approved, payload: {} } });
-        dropPending(t.id, req.id);
-        toast(approved ? '承認しました' : '拒否しました', approved ? 'ok' : '');
-      } catch (e) { btns.forEach((b) => { b.disabled = false; }); toast(`応答に失敗: ${e.message}`, 'err'); }
-    };
-    const ok = h('button', { class: 'btn primary', type: 'button', text: '承認 (Approve)', onclick: () => act(true) });
-    const no = h('button', { class: 'btn danger-ghost', type: 'button', text: '拒否 (Reject)', onclick: () => act(false) });
-    btns.push(ok, no);
-    box.append(h('div', { class: 'approval', role: 'alert' },
-      h('div', { class: 'ah' }, iconEl('alert'), h('span', { class: 't', text: req.title || '承認が必要です' }), h('span', { class: 'sbadge warn', text: req.kind })),
-      cmd ? h('pre', { text: cmd }) : (p && Object.keys(p || {}).length ? h('pre', { text: pretty(p) }) : null),
-      h('div', { class: 'ab' }, no, ok)));
-  }
-}
-function dropPending(threadId, reqId) {
-  const a = (S.pending.get(threadId) || []).filter((r) => r.id !== reqId);
-  if (a.length) S.pending.set(threadId, a); else S.pending.delete(threadId);
-  renderApprovals(); renderSidebarSoon();
-}
 
 // ───────────────────────── composer ─────────────────────────
 const ta = () => $('#prompt');
@@ -1743,6 +1080,21 @@ async function runShellCommandSync(t, project, cmd, label) {
 }
 
 // ── ライブシェル出力カード（Tier 4 Item 3） ──
+const shellBadge = (text, kind = '', title) => h('span', { class: `sbadge ${kind}`, text, title });
+function shellOutputBlock(text) {
+  const s = String(text ?? '');
+  const pre = (value, max = 40000) => {
+    const el = h('div', { class: 'outbox' }, h('pre', { text: value.length > max ? `${value.slice(0, max)}\n… （表示は先頭 ${fmtNum(max)} 文字。コピーで全文）` : value }));
+    el.append(ibtn('copy', 'コピー', () => copyText(s), 'xs ocopy'));
+    return el;
+  };
+  const lines = s.split('\n');
+  if (s.length <= 3000 && lines.length <= 40) return pre(s);
+  const preview = lines.slice(0, 40).join('\n').slice(0, 3000);
+  const box = h('div', { class: 'out-trunc' }, pre(`${preview}\n…`));
+  box.append(h('button', { type: 'button', class: 'btn xs out-more', text: `すべて表示（${fmtNum(s.length)} 文字・${fmtNum(lines.length)} 行）`, onclick: () => box.replaceChildren(pre(s, 200000)) }));
+  return box;
+}
 const liveShells = new Map(); // exec_id -> { execId, threadId, command, el, out, status, stopBtn, chars }
 const SHELL_LIVE_MAX_CHARS = 200000;
 
@@ -1800,10 +1152,10 @@ function shellFinish(m) {
   }
   s.el.classList.add('done');
   s.status.replaceChildren(
-    m.timed_out ? badge('timeout', 'bad') : badge(`exit ${m.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
-    badge(fmtDur(m.duration_ms)),
-    m.truncated ? badge('一部省略', 'warn') : null,
-    m.cancelled ? badge('キャンセル済み', 'warn') : null,
+    m.timed_out ? shellBadge('timeout', 'bad') : shellBadge(`exit ${m.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
+    shellBadge(fmtDur(m.duration_ms)),
+    m.truncated ? shellBadge('一部省略', 'warn') : null,
+    m.cancelled ? shellBadge('キャンセル済み', 'warn') : null,
   );
   s.stopBtn.replaceWith(h('button', {
     type: 'button', class: 'btn xs', text: '閉じる',
@@ -1817,9 +1169,9 @@ function shellResultDialog(res) {
   const bad = res.timed_out || (res.exit_code != null && res.exit_code !== 0);
   openModal('シェル実行結果', (body, close) => {
     const badges = [
-      res.timed_out ? badge('timeout', 'bad') : badge(`exit ${res.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
-      badge(fmtDur(res.duration_ms)),
-      res.truncated ? badge('一部省略', 'warn') : null,
+      res.timed_out ? shellBadge('timeout', 'bad') : shellBadge(`exit ${res.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
+      shellBadge(fmtDur(res.duration_ms)),
+      res.truncated ? shellBadge('一部省略', 'warn') : null,
     ].filter(Boolean);
     body.append(
       h('div', { class: 'shell-res' },
@@ -1827,7 +1179,7 @@ function shellResultDialog(res) {
           h('code', { class: 'shell-res-cmd', text: `$ ${res.command}` }),
           h('div', { class: 'shell-res-badges' }, badges)),
         h('div', { class: 'muted mono shell-res-cwd', text: res.cwd }),
-        out ? outputBlock(out) : h('div', { class: 'muted', text: '出力はありません' }),
+        out ? shellOutputBlock(out) : h('div', { class: 'muted', text: '出力はありません' }),
         h('div', { class: 'actions' },
           h('button', { type: 'button', class: 'btn sm', text: '出力をコピー', onclick: () => copyText(out || `$ ${res.command}`, 'コピーしました') }),
           h('button', {
