@@ -35,24 +35,6 @@ jobs:
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
-      - name: Clippy lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --workspace
-
-      - name: Setup Node.js (for ESM syntax check)
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Check frontend JavaScript syntax
-        run: |
-          for f in web/*.js web/js/*.js; do
-            echo "Checking $f"
-            node --check "$f"
-          done
-
       - name: Verify Info.plist version matches Cargo.toml
         run: |
           python3 - <<'PY'
@@ -105,3 +87,22 @@ jobs:
 
           print(f"Verified {checked} Info.plist definition(s) match Cargo.toml version {cargo_version}")
           PY
+
+      - name: Setup Node.js (for ESM syntax & static check)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Frontend JS syntax & static check
+        run: node scripts/check-web.mjs
+
+      - name: Clippy lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Frontend & Script tests
+        run: |
+          node --test web/js/*.test.mjs
+          python3 -m unittest scripts/test_harness_metrics.py

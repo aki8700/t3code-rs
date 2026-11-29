@@ -79,11 +79,11 @@ export const svgNode = (tag, attrs) => {
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
   return el;
 };
-export const iconEl = (n, cls = '') => { const s = h('span', { class: `iw ${cls}` }); s.innerHTML = svg(n); return s; };
+export const iconEl = (n, cls = '') => { const s = h('span', { class: `iw ${cls}` }); s.innerHTML = svg(n); return s; }; // check-web-allow: innerHTML (svg() only emits the static ICONS table)
 export const hydrateIcons = (root = document) => $$('[data-icon]', root).forEach((el) => { if (!el.querySelector('svg')) el.insertAdjacentHTML('afterbegin', svg(el.dataset.icon)); });
 export const ibtn = (ic, title, onclick, cls = '') => {
   const b = h('button', { class: `ibtn ${cls}`, type: 'button', title, 'aria-label': title, onclick });
-  b.innerHTML = svg(ic);
+  b.innerHTML = svg(ic); // check-web-allow: innerHTML (svg() only emits the static ICONS table)
   return b;
 };
 

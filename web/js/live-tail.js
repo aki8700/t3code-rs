@@ -25,7 +25,7 @@ export function createLiveTail({ $, h, iconEl, fmtNum, md, tickTimer, renderLive
     const at = now();
     if (text.length > 4000 && at - lastMarkdownAt < 120) scheduleMarkdown();
     else {
-      el.firstChild.innerHTML = md(text);
+      el.firstChild.innerHTML = md(text); // check-web-allow: innerHTML (md() escapes before building HTML)
       el.dataset.len = String(text.length);
       lastMarkdownAt = at;
     }
@@ -50,7 +50,7 @@ export function createLiveTail({ $, h, iconEl, fmtNum, md, tickTimer, renderLive
         if (text.length > 4000 && at - lastMarkdownAt < 120) scheduleMarkdown();
         else {
           lastMarkdownAt = at;
-          asst.firstChild.innerHTML = md(text);
+          asst.firstChild.innerHTML = md(text); // check-web-allow: innerHTML (md() escapes before building HTML)
           asst.dataset.len = String(text.length);
         }
       }

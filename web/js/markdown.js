@@ -135,4 +135,4 @@ function mdBlocks(lines, depth = 0) {
 }
 
 export const md = (src) => mdBlocks(String(src ?? '').replace(/\r\n?/g, '\n').split('\n')).join('');
-export const mdEl = (src, cls = 'md') => { const el = h('div', { class: cls }); el.innerHTML = md(src); return el; };
+export const mdEl = (src, cls = 'md') => { const el = h('div', { class: cls }); el.innerHTML = md(src); return el; }; // check-web-allow: innerHTML (md() escapes before building HTML)
