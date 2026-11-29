@@ -149,8 +149,8 @@ pub(super) fn git_error(error: impl std::fmt::Display) -> CoreError {
 
 pub(super) fn nul_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
-        .split(|byte| *byte == 0)
-        .filter(|field| !field.is_empty())
+        .split_inclusive(|byte| *byte == 0)
+        .map(|field| field.strip_suffix(b"\0").unwrap_or(field))
 }
 
 #[cfg(unix)]

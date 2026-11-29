@@ -1,6 +1,12 @@
 use super::*;
 use std::fs;
 
+#[test]
+fn nul_fields_preserves_empty_fields() {
+    let fields: Vec<_> = crate::command::nul_fields(b"first\0\0last\0").collect();
+    assert_eq!(fields, [b"first".as_slice(), b"", b"last"]);
+}
+
 struct Repo(PathBuf);
 
 impl Repo {
