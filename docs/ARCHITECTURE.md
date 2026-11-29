@@ -19,6 +19,8 @@ Personal, zero-telemetry, high-performance Rust rewrite of T3 Code (`pingdotgg/t
 - `crates/cli` (`t3d`): Binary entrypoint (`serve`, `mcp`, `status`, `stats`, `import-projects`, `audit-privacy`, `cf-tunnel`, `launchd-plist`).
 - `web/`: Self-contained Japanese-first PWA (`index.html`, `styles.css`, `app.js`, `manifest.json`), zero npm runtime dependency required to serve.
 
+`crates/mcp/src/tool_catalog.rs` owns each tool's RPC name, schema, and worker eligibility. Discovery and calls use the same profile rule and schema. The RPC dispatcher matches the tool ID, and `code_tools.rs` owns the code-search and diff handlers.
+
 ## REST & WebSocket API Contract (`/api/...` and `/ws`)
 `crates/server/src/routes.rs` composes the public assets, health check, and feature routers. Under `routes/`, each feature registers its own methods and paths alongside its handlers. The composition layer applies authentication and `Cache-Control: no-store` to API and MCP routes. The internal MCP-only listener uses the same authentication and cache policy. Feature routers retain request-specific limits, such as the attachment upload limit.
 

@@ -1,0 +1,357 @@
+use std::sync::OnceLock;
+
+use serde_json::{Value, json};
+use t3_core::{CoreError, CoreResult, McpToolProfile};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolId {
+    OrchestratorCapabilities,
+    PauseAll,
+    SwarmStatus,
+    SwarmAddWorker,
+    SwarmPostMessage,
+    SwarmReadBoard,
+    SwarmKillWorker,
+    DelegateTask,
+    TaskStatus,
+    TaskCancel,
+    TaskDiff,
+    TaskMerge,
+    ThreadList,
+    ThreadRead,
+    ThreadSend,
+    ThreadFork,
+    OrchStats,
+    CodeIndex,
+    CodeSlice,
+    CodeGrep,
+    CodeDiff,
+    CompactionEcon,
+}
+
+pub(super) struct ToolRegistration {
+    pub(super) id: ToolId,
+    worker: bool,
+    name: &'static str,
+    listing: Value,
+}
+
+impl ToolRegistration {
+    pub(super) fn allows(&self, profile: McpToolProfile) -> bool {
+        profile != McpToolProfile::Worker || self.worker
+    }
+
+    pub(super) fn validate_arguments(&self, args: &Value) -> CoreResult<()> {
+        let aliases: &[&str] = match self.id {
+            ToolId::TaskDiff | ToolId::TaskMerge => &["task_id"],
+            _ => &[],
+        };
+        validate_schema_argument_keys(&self.listing["inputSchema"], args, self.name, aliases)
+    }
+}
+
+pub(super) fn lookup(name: &str) -> Option<&'static ToolRegistration> {
+    tool_registry().iter().find(|tool| tool.name == name)
+}
+
+pub(super) fn list(profile: McpToolProfile) -> Vec<&'static Value> {
+    tool_registry()
+        .iter()
+        .filter(|tool| tool.allows(profile))
+        .map(|tool| &tool.listing)
+        .collect()
+}
+
+fn validate_schema_argument_keys(
+    schema: &Value,
+    args: &Value,
+    path: &str,
+    aliases: &[&str],
+) -> CoreResult<()> {
+    let Some(properties) = schema["properties"].as_object() else {
+        return Ok(());
+    };
+    let Some(arguments) = args.as_object() else {
+        return Ok(());
+    };
+
+    let mut valid_keys = properties.keys().cloned().collect::<Vec<_>>();
+    valid_keys.extend(aliases.iter().map(|alias| (*alias).to_owned()));
+    valid_keys.sort();
+    valid_keys.dedup();
+
+    let unknown = arguments
+        .keys()
+        .filter(|key| valid_keys.binary_search(key).is_err())
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        let valid = if valid_keys.is_empty() {
+            "(none)".to_owned()
+        } else {
+            valid_keys.join(", ")
+        };
+        return Err(CoreError::InvalidArgument(format!(
+            "unknown argument key(s) for {path}: {}; valid keys: {valid}",
+            unknown.join(", ")
+        )));
+    }
+
+    for (key, value) in arguments {
+        if let Some(property_schema) = properties.get(key) {
+            validate_schema_argument_keys(property_schema, value, &format!("{path}.{key}"), &[])?;
+        }
+    }
+    Ok(())
+}
+
+fn tool_registry() -> &'static [ToolRegistration] {
+    static REGISTRY: OnceLock<Vec<ToolRegistration>> = OnceLock::new();
+    REGISTRY.get_or_init(build_tool_registry).as_slice()
+}
+
+fn build_tool_registry() -> Vec<ToolRegistration> {
+    let string = json!({"type": "string"});
+    let uuid = json!({"type": "string", "format": "uuid"});
+    let limit = json!({"type": "integer", "minimum": 0});
+    let swarm_limit = json!({"type": "integer", "minimum": 0, "default": 20});
+    let provider =
+        json!({"enum": ["claude", "codex", "antigravity", "open-code", "opencode", "mock"]});
+    let make = |id,
+                worker,
+                name: &'static str,
+                description: &str,
+                properties: Value,
+                required: &[&str]| {
+        let input_schema = json!({
+            "type": "object", "properties": properties, "required": required,
+            "additionalProperties": false
+        });
+        ToolRegistration {
+            id,
+            worker,
+            name,
+            listing: json!({"name": name, "description": description, "inputSchema": input_schema}),
+        }
+    };
+    vec![
+        make(
+            ToolId::OrchestratorCapabilities,
+            false,
+            "orchestrator_capabilities",
+            "List provider health and curated models by tier.",
+            json!({}),
+            &[],
+        ),
+        make(
+            ToolId::PauseAll,
+            false,
+            "pause_all",
+            "Pause or resume unattended run dispatch for this server. Running turns finish and direct user messages can still start.",
+            json!({"paused": {"type": "boolean"}}),
+            &["paused"],
+        ),
+        make(
+            ToolId::SwarmStatus,
+            true,
+            "swarm_status",
+            "Get compact swarm status with live member records (killed members only as killed_count), worktree changed files, commits behind each base branch, and files shared by multiple workers.",
+            json!({"thread_id": uuid}),
+            &[],
+        ),
+        make(
+            ToolId::SwarmAddWorker,
+            false,
+            "swarm_add_worker",
+            "Start a named worker and return its member record with brief_chars (not the brief text). The brief states the objective, expected output, boundaries, effort budget and stop condition.",
+            json!({"thread_id": uuid, "name": string, "brief": string, "provider": {"enum":["claude","codex","antigravity","open-code","opencode","mock","gemini-app"]},
+                "model": string, "effort": string, "isolation": {"enum": ["shared", "worktree"]}}),
+            &["name", "brief"],
+        ),
+        make(
+            ToolId::SwarmPostMessage,
+            true,
+            "swarm_post_message",
+            "Post to this swarm and return seq, board_id, and names of members woken. @name, @all, and @coordinator wake addressed members, up to a wake depth limit. At most 4096 bytes: report once and pass longer details as a file path.",
+            json!({"thread_id": uuid, "text": string}),
+            &["text"],
+        ),
+        make(
+            ToolId::SwarmReadBoard,
+            true,
+            "swarm_read_board",
+            "Read messages after since_seq (defaults to the caller's last_read_seq), up to 20 by default. Text is limited to 2,000 characters; provide seq to fetch one message with full text.",
+            json!({"thread_id": uuid, "since_seq": {"type": "integer", "minimum": 0}, "limit": swarm_limit,
+                "seq": {"type": "integer", "minimum": 1}}),
+            &[],
+        ),
+        make(
+            ToolId::SwarmKillWorker,
+            false,
+            "swarm_kill_worker",
+            "Stop a worker and cancel its queued follow-ups. Return the affected member record.",
+            json!({"thread_id": uuid, "name": string}),
+            &["name"],
+        ),
+        make(
+            ToolId::DelegateTask,
+            false,
+            "delegate_task",
+            "Start a child task, optionally in a separate Git worktree. The parent defaults to the current thread.",
+            json!({
+                "parent_thread_id": uuid, "title": string, "task": string, "provider": provider,
+                "model": string, "effort": string, "isolation": {"enum": ["shared", "worktree"]},
+                "base_ref": string, "mode": {"enum": ["async", "wait"]},
+                "runtime_mode": {"enum": ["approval-required", "auto-accept-edits", "full-access"]},
+                "interaction_mode": {"enum": ["default", "plan"]}
+            }),
+            &["title", "task", "provider", "model"],
+        ),
+        make(
+            ToolId::TaskStatus,
+            false,
+            "task_status",
+            "Read a delegated task's status, summary, worktree changed files, commits behind its base, and overlapping workers.",
+            json!({"task_id": uuid}),
+            &["task_id"],
+        ),
+        make(
+            ToolId::TaskCancel,
+            false,
+            "task_cancel",
+            "Interrupt a delegated task.",
+            json!({"task_id": uuid}),
+            &["task_id"],
+        ),
+        make(
+            ToolId::TaskDiff,
+            false,
+            "task_diff",
+            "Inspect the Git diff of a delegated child worktree branch relative to its parent.",
+            json!({"child_thread_id": uuid, "parent_thread_id": uuid}),
+            &["child_thread_id"],
+        ),
+        make(
+            ToolId::TaskMerge,
+            false,
+            "task_merge",
+            "Merge a delegated child worktree branch into its parent workspace, optionally cleaning up the worktree and t3rs/* branch.",
+            json!({
+                "child_thread_id": uuid,
+                "parent_thread_id": uuid,
+                "commit_message": string,
+                "cleanup": {"type": "boolean"}
+            }),
+            &["child_thread_id"],
+        ),
+        make(
+            ToolId::ThreadList,
+            false,
+            "thread_list",
+            "List recent threads.",
+            json!({"project_id": uuid, "include_archived": {"type": "boolean"}, "limit": limit}),
+            &[],
+        ),
+        make(
+            ToolId::ThreadRead,
+            false,
+            "thread_read",
+            "Read thread metadata and recent turn items.",
+            json!({"thread_id": uuid, "limit": limit}),
+            &[],
+        ),
+        make(
+            ToolId::ThreadSend,
+            false,
+            "thread_send",
+            "Send a follow-up prompt to a thread.",
+            json!({"thread_id": uuid, "prompt": string, "behavior": {"enum": ["steer", "queue"]}}),
+            &["prompt"],
+        ),
+        make(
+            ToolId::ThreadFork,
+            false,
+            "thread_fork",
+            "Fork a thread with a compact context handoff.",
+            json!({
+                "thread_id": uuid, "title": string, "provider": provider, "model": string,
+                "effort": string, "handoff_summary": string, "target_model": {
+                    "type": "object", "properties": {"provider": provider, "model": string, "effort": string, "agent": string},
+                    "required": ["provider", "model"], "additionalProperties": false
+                }
+            }),
+            &[],
+        ),
+        make(
+            ToolId::OrchStats,
+            false,
+            "orch_stats",
+            "Read run and token statistics per provider and model.",
+            json!({}),
+            &[],
+        ),
+        make(
+            ToolId::CodeIndex,
+            true,
+            "code_index",
+            "List source declarations and their line ranges for a file or directory.",
+            json!({"path": string, "max_depth": limit, "max_lines": limit}),
+            &["path"],
+        ),
+        make(
+            ToolId::CodeSlice,
+            true,
+            "code_slice",
+            "Read a named symbol or a 1-based inclusive line range.",
+            json!({
+                "path": string, "symbol": string, "max_bytes": limit,
+                "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1}
+            }),
+            &["path"],
+        ),
+        make(
+            ToolId::CodeGrep,
+            true,
+            "code_grep",
+            "Search source lines with a regex and show their enclosing symbols. A glob without a slash matches file names at any depth.",
+            json!({"path": string, "pattern": string, "glob": string, "max_hits": limit, "max_bytes": limit}),
+            &["pattern", "path"],
+        ),
+        make(
+            ToolId::CodeDiff,
+            true,
+            "code_diff",
+            "Show compact tracked Git changes. The optional path is literal and relative to cwd. Pass a revision such as HEAD to compare against it.",
+            json!({"cwd": string, "rev": string, "path": string, "max_bytes": limit}),
+            &["cwd"],
+        ),
+        make(
+            ToolId::CompactionEcon,
+            true,
+            "compaction_econ",
+            "Estimate prompt-cache compaction cost, per-turn savings, and break-even turns using prices in a common unit.",
+            json!({
+                "prefix": limit, "replaced": limit, "summary": limit, "tail": limit,
+                "instruction": limit, "summarizer_reuses_prefix": {"type": "boolean"},
+                "prices": {
+                    "type": "object", "properties": {
+                        "input": {"type": "number"}, "output": {"type": "number"},
+                        "cache_read": {"type": "number"}, "cache_write": {"type": "number"}
+                    },
+                    "required": ["input", "output", "cache_read", "cache_write"],
+                    "additionalProperties": false
+                },
+                "remaining_turns": {"type": "number", "minimum": 0}
+            }),
+            &[
+                "prefix",
+                "replaced",
+                "summary",
+                "tail",
+                "instruction",
+                "summarizer_reuses_prefix",
+                "prices",
+            ],
+        ),
+    ]
+}
