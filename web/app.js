@@ -1,10 +1,10 @@
 // t3code-rs web UI — vanilla ES modules (no build step, zero external requests).
 import {
-  $, $$, esc, h, ls, svg, svgNode, iconEl, hydrateIcons, ibtn,
-  IS_MAC, kbd, fmtAgo, fmtDur, fmtBytes, fmtNum, fmtTok, fmtCompact, fmtShare, fmtUsd, fmtPctCompact,
-  debounce, rafThrottle, clip, oneLine, pretty, isCoarse, isNarrow, hashNum, compactPath, kindLetter,
+  $, $$, h, ls, svgNode, iconEl, hydrateIcons, ibtn,
+  IS_MAC, kbd, fmtAgo, fmtDur, fmtBytes, fmtNum, fmtTok, fmtCompact, fmtShare, fmtUsd, 
+  debounce, rafThrottle, clip, oneLine, pretty, isCoarse, isNarrow, hashNum, compactPath, 
   cleanTitle, resolveThreadId, pstr, textOf, toast, copyText, isDesktop, ipc, wireDesktop,
-  PROVIDER_FALLBACK, provLabel, provClass, provDot, TIERS, EFFORT_FALLBACK, STATUS_LABEL, REL_LABEL,
+  PROVIDER_FALLBACK, provLabel, provDot, TIERS, EFFORT_FALLBACK, STATUS_LABEL, REL_LABEL,
   MODES, MODE_LABEL, MODE_HINT, TERMINAL_RUN, isBusy, authLabel, THEMES, resolveTheme,
 } from './js/util.js';
 import { md, mdEl } from './js/markdown.js';
@@ -14,13 +14,13 @@ import {
   limitSource, limitState, bucketTick, bucketTitle, rangeText, niceScale, monotonePath, axisMarks,
 } from './js/usage-data.js';
 import {
-  fileEntries, changedFiles, patchLines, latestTurnChangedPaths, filterDiffFilesByPaths,
+  fileEntries, changedFiles, patchLines, 
 } from './js/patch.js';
 import { wireRailResizer } from './js/rail.js';
 import { createFinishedHistory } from './js/timeline-history.js';
 import { createLiveTail } from './js/live-tail.js';
 import {
-  CTX_SOURCE_LABEL, CTX_KIND_META, fallbackContextWindow, contextRingSvg, setContextRing, ctxSection,
+  ctxSection,
 } from './js/context-ui.js';
 import {
   allCommands, GROUP_LABEL, parseShellInput, parseSlashInput, findCommand,
@@ -31,11 +31,11 @@ import {
 } from './js/ui-guards.js';
 import {
   threadCmp, buildTree, treeHas, orderProjects, threadsForProject, visibleProjectTree,
-  searchTerms, plainSnippet, aroundMatch, groupHits,
+  searchTerms, groupHits,
   normalizeMonitor, limitsSummaryData, isWorktreeChild,
 } from './js/thread-helpers.js';
 import { createSwarmPanel } from './js/swarm-panel.js';
-import { ApiError, createApiClient } from './js/api-client.js';
+import { createApiClient } from './js/api-client.js';
 import { createOverlays } from './js/ui-overlays.js';
 import { createWsClient } from './js/ws-client.js';
 import { createDiffPanel } from './js/diff-panel.js';
@@ -135,7 +135,7 @@ function defaultSelection(projectId) {
 
 // ───────────────────────── API & Overlays ─────────────────────────
 let tokenPromptShown = false;
-const { api, attachmentBlobUrl, releaseBlob, clearBlobCache } = createApiClient({
+const { api, attachmentBlobUrl, clearBlobCache } = createApiClient({
   getToken: () => S.token,
   onUnauthorized: promptToken,
 });
@@ -3546,7 +3546,7 @@ function usageDialog(arg) {
     breakdown = h('section', { class: 'u-section u-breakdown' }, h('div', { class: 'u-bhead' }, h('h3', { text: '内訳' }), tabs), panel);
     body.append(top, breakdown, foot);
     dlg.addEventListener('pointerdown', (e) => { if (chart && !chart.plot.contains(e.target)) chart.hide(); });
-    body.addEventListener('scroll', () => popover?.place(), { passive: true });
+    body.addEventListener('scroll', () => getPopover()?.place(), { passive: true });
     dlg.tabIndex = -1; dlg.focus();
     u.onchange = onchange;
     l.onchange = onlimits;
@@ -3802,13 +3802,15 @@ const wsClient = createWsClient({
     if (touchedCurrent) { S.stick = nearBottom() || S.stick; renderLive(); }
   },
 });
-const { connectWs, wsSend, syncSubscriptions, wireWsListeners, deltaCoalescer } = wsClient;
+const { connectWs, syncSubscriptions, wireWsListeners, deltaCoalescer } = wsClient;
 
 // ───────────────────────── swarm board ─────────────────────────
+// Below this width the right rail covers the thread instead of sitting beside it.
+const railOverlay = () => matchMedia('(max-width: 1180px)').matches;
 const swarmPanel = createSwarmPanel({
   state: S, api, ui: { $, $$, h, ibtn, fmtAgo, provDot, provLabel, toast }, isMac: IS_MAC, openThread, setRail, shownRail, syncSubscriptions,
   renderRail, closePopover, closeDrawer, openModal, focusComposer: () => ta().focus(),
-  overlay: () => matchMedia('(max-width: 1180px)').matches,
+  overlay: railOverlay,
 });
 const curBoard = () => swarmPanel.curBoard();
 const renderSwarm = () => swarmPanel.render();
@@ -4242,13 +4244,13 @@ function wire() {
     if (e.key === 'Escape') {
       if (e.defaultPrevented) return;
       if (getPopover()) { e.preventDefault(); const a = getPopover().anchor; closePopover(); a.focus(); } else if ($('#app').dataset.drawer === 'open') closeDrawer();
-      else if (!$('dialog[open]') && shownRail() === 'swarm' && (swarmOverlay() || $('#swarm-panel').contains(e.target))) { e.preventDefault(); closeSwarm(); }
-      else if (!$('dialog[open]') && shownRail() === 'context' && (swarmOverlay() || $('#context-panel').contains(e.target))) {
+      else if (!$('dialog[open]') && shownRail() === 'swarm' && (railOverlay() || $('#swarm-panel').contains(e.target))) { e.preventDefault(); closeSwarm(); }
+      else if (!$('dialog[open]') && shownRail() === 'context' && (railOverlay() || $('#context-panel').contains(e.target))) {
         e.preventDefault();
         const had = $('#context-panel').contains(document.activeElement);
         setRail(null);
         if (had) $('#btn-context')?.focus();
-      } else if (!$('dialog[open]') && shownRail() === 'diff' && (swarmOverlay() || $('#diff-panel').contains(e.target))) {
+      } else if (!$('dialog[open]') && shownRail() === 'diff' && (railOverlay() || $('#diff-panel').contains(e.target))) {
         e.preventDefault();
         const had = $('#diff-panel').contains(document.activeElement);
         setRail(null);

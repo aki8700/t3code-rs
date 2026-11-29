@@ -96,6 +96,9 @@ jobs:
       - name: Frontend JS syntax & static check
         run: node scripts/check-web.mjs
 
+      - name: Frontend undefined and unused identifiers (eslint)
+        run: scripts/lint-web.sh
+
       - name: Clippy lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
