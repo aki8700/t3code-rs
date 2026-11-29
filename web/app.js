@@ -35,6 +35,8 @@ import {
   normalizeMonitor, limitsSummaryData, isWorktreeChild,
 } from './js/thread-helpers.js';
 import { createSwarmPanel } from './js/swarm-panel.js';
+import { ApiError, createApiClient } from './js/api-client.js';
+import { createOverlays } from './js/ui-overlays.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -130,50 +132,14 @@ function defaultSelection(projectId) {
   return withEffort(sel, sel.effort);
 }
 
-// ───────────────────────── API ─────────────────────────
-class ApiError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+// ───────────────────────── API & Overlays ─────────────────────────
 let tokenPromptShown = false;
-
-async function api(path, { method = 'GET', json, form, signal } = {}) {
-  const headers = {};
-  if (S.token) headers.Authorization = `Bearer ${S.token}`;
-  let body;
-  if (json !== undefined) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(json); } else if (form) body = form;
-  const res = await fetch(path, { method, headers, body, credentials: 'same-origin', signal, referrerPolicy: 'no-referrer' });
-  if (!res.ok) {
-    let msg = res.statusText || `HTTP ${res.status}`;
-    try {
-      const t = await res.text();
-      try { const j = JSON.parse(t); msg = j.error?.message || j.error || j.message || t; } catch { msg = t || msg; }
-    } catch { /* ignore */ }
-    if (res.status === 401) promptToken();
-    throw new ApiError(res.status, typeof msg === 'string' ? msg : pretty(msg));
-  }
-  if (res.status === 204) return null;
-  const ct = res.headers.get('content-type') || '';
-  return ct.includes('json') ? res.json() : res.text();
-}
-
-const blobCache = new Map(); // attachment id -> Promise<object URL>, oldest first
-const BLOB_CACHE_MAX = 120;
-function releaseBlob(id) {
-  const p = blobCache.get(id);
-  if (!p) return;
-  blobCache.delete(id);
-  p.then((u) => URL.revokeObjectURL(u)).catch(() => {});
-}
-const clearBlobCache = () => [...blobCache.keys()].forEach(releaseBlob);
-function attachmentBlobUrl(id) {
-  if (blobCache.has(id)) return blobCache.get(id);
-  const headers = S.token ? { Authorization: `Bearer ${S.token}` } : {};
-  const p = fetch(`/api/attachments/${encodeURIComponent(id)}`, { headers, credentials: 'same-origin', referrerPolicy: 'no-referrer' })
-    .then((r) => { if (!r.ok) throw new Error(r.statusText); return r.blob(); })
-    .then((b) => URL.createObjectURL(b));
-  blobCache.set(id, p);
-  while (blobCache.size > BLOB_CACHE_MAX) releaseBlob(blobCache.keys().next().value);
-  p.catch(() => blobCache.delete(id));
-  return p;
-}
+const { api, attachmentBlobUrl, releaseBlob, clearBlobCache } = createApiClient({
+  getToken: () => S.token,
+  onUnauthorized: promptToken,
+});
+const overlays = createOverlays({ $, $$, h, ibtn });
+const { openModal, openPopover, closePopover, getPopover, placePopover, wireOverlayListeners } = overlays;
 
 function promptToken() {
   if (tokenPromptShown) return;
@@ -190,68 +156,6 @@ function promptToken() {
     setTimeout(() => inp.focus(), 0);
   }, { onclose: () => { tokenPromptShown = false; } });
 }
-
-// ───────────────────────── modal helper (native <dialog>) ─────────────────────────
-function openModal(title, build, { cls = '', onclose, head } = {}) {
-  closePopover();
-  const dlg = h('dialog', { class: `modal ${cls}`, 'aria-label': title });
-  const close = () => { try { dlg.close(); } catch { dlg.remove(); } };
-  const body = h('div', { class: 'modal-body' });
-  dlg.append(head ? head(close) : h('div', { class: 'modal-head' }, h('h2', { text: title }), ibtn('close', '閉じる', close)), body);
-  dlg.addEventListener('close', () => { if (popover && dlg.contains(popover.el)) closePopover(); dlg.remove(); onclose?.(); });
-  dlg.addEventListener('mousedown', (e) => { if (e.target === dlg) close(); });
-  document.body.append(dlg);
-  dlg.showModal();
-  build(body, close, dlg);
-  return { dlg, close, body };
-}
-
-// ───────────────────────── popover helper ─────────────────────────
-let popover = null; // { el, anchor, place }
-function closePopover() {
-  if (!popover) return;
-  const { el, anchor } = popover;
-  popover = null;
-  el.remove();
-  anchor.setAttribute('aria-expanded', 'false');
-}
-/**
- * Opens a floating panel above the anchor (`below`: true = under it, 'auto' = whichever side has room; bottom sheet on phones).
- * Toggles when the same anchor is clicked again.
- */
-function openPopover(anchor, content, { cls = '', align = 'end', below = false } = {}) {
-  const again = popover?.anchor === anchor;
-  closePopover();
-  if (again) return null;
-  const el = h('div', { class: `popover ${cls}`, role: 'dialog' }, content);
-  // a modal <dialog> sits in the top layer: anything mounted outside it is hidden behind it and inert
-  (anchor.closest('dialog') || document.body).append(el);
-  const place = () => {
-    if (matchMedia('(max-width: 640px)').matches) { el.classList.add('sheet'); el.style.cssText = ''; return; }
-    el.classList.remove('sheet');
-    el.style.cssText = '';
-    const r = anchor.getBoundingClientRect();
-    const w = el.offsetWidth;
-    const left = align === 'end' ? r.right - w : align === 'center' ? r.left + (r.width - w) / 2 : r.left;
-    el.style.left = `${Math.max(8, Math.min(left, innerWidth - w - 8))}px`;
-    const under = below === 'auto' ? el.offsetHeight <= innerHeight - r.bottom - 16 || innerHeight - r.bottom >= r.top : below;
-    if (under) {
-      el.style.top = `${r.bottom + 6}px`;
-      el.style.maxHeight = `${Math.max(160, Math.min(460, innerHeight - r.bottom - 16))}px`;
-    } else {
-      el.style.bottom = `${Math.max(8, innerHeight - r.top + 8)}px`;
-      el.style.maxHeight = `${Math.max(220, r.top - 20)}px`;
-    }
-  };
-  popover = { el, anchor, place };
-  anchor.setAttribute('aria-expanded', 'true');
-  place();
-  return el;
-}
-document.addEventListener('pointerdown', (e) => {
-  if (popover && !popover.el.contains(e.target) && !popover.anchor.contains(e.target)) closePopover();
-}, true);
-addEventListener('resize', () => popover?.place());
 
 // ───────────────────────── theme ─────────────────────────
 const darkQuery = matchMedia('(prefers-color-scheme: dark)');
@@ -402,7 +306,7 @@ function permPanel({ mode, plan, maxMode = 'full-access', planForced = false, co
           h('button', { type: 'button', class: 'btn xs', text: 'キャンセル', onclick: () => { confirmBox.hidden = true; } }),
           h('button', { type: 'button', class: 'btn xs warn', text: 'フルアクセスにする', onclick: () => { confirmBox.hidden = true; apply('full-access'); } })));
       confirmBox.hidden = false;
-      popover?.place();
+      placePopover();
       return;
     }
     apply(v);
@@ -465,7 +369,7 @@ function openModelPopover(anchor, initialQuery = '') {
     panel.search.value = initialQuery;
     panel.search.dispatchEvent(new Event('input'));
   }
-  popover.place();
+  placePopover();
   if (!isCoarse()) panel.search.focus({ preventScroll: true });
 }
 
@@ -3247,7 +3151,7 @@ function limitDetail(p, w, now) {
       h('button', {
         type: 'button', class: 'btn sm', disabled: S.limits.redeeming, text: S.limits.redeeming ? '適用中…' : 'リセットを使用',
         onclick: () => {
-          const anchor = popover?.anchor;
+          const anchor = getPopover()?.anchor;
           closePopover();
           anchor?.focus(); // the confirm dialog hands focus back here when it closes
           confirmResetCredit(p);
@@ -3599,7 +3503,8 @@ function usageDialog(arg) {
     drawn = state;
     chart = null;
     const focused = top.contains(document.activeElement) ? document.activeElement.dataset.win : null;
-    const open = popover && top.contains(popover.anchor) ? { win: popover.anchor.dataset.win, focus: popover.el.contains(document.activeElement) } : null;
+    const curPop = getPopover();
+    const open = curPop && top.contains(curPop.anchor) ? { win: curPop.anchor.dataset.win, focus: curPop.el.contains(document.activeElement) } : null;
     if (open) closePopover();
     const banner = l.error && (d || !busy)
       ? errorBanner(`上限の${d ? '更新' : '取得'}に失敗しました: ${l.error}${d ? '（前回の結果を表示中）' : ''}`, () => loadUsageLimits({ refresh: true })) : null;
@@ -3642,7 +3547,7 @@ function usageDialog(arg) {
     const limits = inLimits();
     period.hidden = limits;
     breakdown.hidden = limits;
-    if (!limits && popover && top.contains(popover.anchor)) closePopover();
+    if (!limits && getPopover() && top.contains(getPopover().anchor)) closePopover();
     if (limits) renderLimits(); else { renderTop(); renderBreakdown(); }
   };
   const onchange = (days) => { if (days === u.days && !inLimits()) render(); };
@@ -4724,6 +4629,7 @@ function toggleSidebar() {
 // ───────────────────────── wiring ─────────────────────────
 function wire() {
   wireDesktop();
+  wireOverlayListeners();
   hydrateIcons();
   applyTheme();
   $$('[data-kbd]').forEach((el) => { el.title = `${el.dataset.title} (${kbd(el.dataset.kbd)})`; });
@@ -4948,7 +4854,7 @@ function wire() {
     const typing = !!e.target.closest?.('input, textarea, select, [contenteditable="true"]');
     if (e.key === 'Escape') {
       if (e.defaultPrevented) return;
-      if (popover) { e.preventDefault(); const a = popover.anchor; closePopover(); a.focus(); } else if ($('#app').dataset.drawer === 'open') closeDrawer();
+      if (getPopover()) { e.preventDefault(); const a = getPopover().anchor; closePopover(); a.focus(); } else if ($('#app').dataset.drawer === 'open') closeDrawer();
       else if (!$('dialog[open]') && shownRail() === 'swarm' && (swarmOverlay() || $('#swarm-panel').contains(e.target))) { e.preventDefault(); closeSwarm(); }
       else if (!$('dialog[open]') && shownRail() === 'context' && (swarmOverlay() || $('#context-panel').contains(e.target))) {
         e.preventDefault();
@@ -4963,7 +4869,7 @@ function wire() {
       } else if (!typing && !$('dialog[open]')) { e.preventDefault(); ta().focus(); }
       return;
     }
-    if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !typing && !popover && !$('dialog[open]')) {
+    if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !typing && !getPopover() && !$('dialog[open]')) {
       e.preventDefault();
       const inp = ta();
       inp.focus();
