@@ -1,4 +1,11 @@
-import { $, h, ls } from './util.js';
+import { $, h, ls, resolveTheme } from './util.js';
+
+// Use the theme chosen in the main app; 'system' follows the OS.
+const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+const applyTheme = () => { document.documentElement.dataset.theme = resolveTheme(ls.get('t3.theme', 'system'), darkQuery.matches); };
+applyTheme();
+darkQuery.addEventListener('change', applyTheme);
+addEventListener('storage', (e) => { if (e.key === 't3.theme') applyTheme(); });
 
 const lanes = [
   ['todo', '未着手'],

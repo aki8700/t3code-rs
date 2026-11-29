@@ -303,3 +303,8 @@ export const THEMES = [
   ['grove', 'Grove'],
   ['iris', 'Iris'],
 ];
+// 'system' and unknown ids follow the OS color scheme.
+export const resolveTheme = (stored, prefersDark) => {
+  const id = THEMES.some(([t]) => t === stored) ? stored : 'system';
+  return id === 'system' ? (prefersDark ? 'dark' : 'light') : id;
+};

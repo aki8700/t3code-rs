@@ -13,7 +13,7 @@ function element() {
 }
 
 test('manual and visible refresh recover after errors while hidden timer ticks do not fetch', async () => {
-  const originalGlobals = Object.fromEntries(['document', 'navigator', 'localStorage', 'fetch'].map((key) =>
+  const originalGlobals = Object.fromEntries(['document', 'navigator', 'localStorage', 'fetch', 'matchMedia', 'addEventListener'].map((key) =>
     [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const selectors = new Map(['#filter-board', '#filter-owner', '#task-columns', '#board-status', '#refresh-board', '#drive-board']
     .map((selector) => [selector, element()]));
@@ -24,7 +24,10 @@ test('manual and visible refresh recover after errors while hidden timer ticks d
     createElement() { return element(); },
     createTextNode(text) { return { nodeType: 3, textContent: text }; },
     addEventListener(name, callback) { documentListeners.set(name, callback); },
+    documentElement: { dataset: {} },
   };
+  globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+  globalThis.addEventListener = () => {};
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { platform: '', userAgent: '' } });
   globalThis.localStorage = { getItem() { return null; } };
 
@@ -41,6 +44,7 @@ test('manual and visible refresh recover after errors while hidden timer ticks d
 
   try {
     await import(`./task-board.js?fixture=${Date.now()}`);
+    assert.equal(globalThis.document.documentElement.dataset.theme, 'light');
     const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
     await flush();
     const status = selectors.get('#board-status');

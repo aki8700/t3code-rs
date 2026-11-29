@@ -5,7 +5,7 @@ import {
   debounce, rafThrottle, clip, oneLine, pretty, isCoarse, isNarrow, hashNum, compactPath, kindLetter,
   cleanTitle, resolveThreadId, pstr, textOf, toast, copyText, isDesktop, ipc, wireDesktop,
   PROVIDER_FALLBACK, provLabel, provClass, provDot, TIERS, EFFORT_FALLBACK, STATUS_LABEL, REL_LABEL,
-  MODES, MODE_LABEL, MODE_HINT, TERMINAL_RUN, isBusy, authLabel, THEMES,
+  MODES, MODE_LABEL, MODE_HINT, TERMINAL_RUN, isBusy, authLabel, THEMES, resolveTheme,
 } from './js/util.js';
 import { md, mdEl } from './js/markdown.js';
 import {
@@ -159,7 +159,7 @@ function promptToken() {
 
 // ───────────────────────── theme ─────────────────────────
 const darkQuery = matchMedia('(prefers-color-scheme: dark)');
-const resolvedTheme = () => (S.theme === 'system' ? (darkQuery.matches ? 'dark' : 'light') : S.theme);
+const resolvedTheme = () => resolveTheme(S.theme, darkQuery.matches);
 function applyTheme() {
   if (!THEMES.some(([id]) => id === S.theme)) S.theme = 'system';
   const root = document.documentElement;
