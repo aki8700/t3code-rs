@@ -27,10 +27,18 @@ pub(crate) async fn named(Path(name): Path<String>) -> Response {
 }
 
 pub(crate) async fn js_module(Path(name): Path<String>) -> Response {
-    if name.contains(['/', '\\']) || name.starts_with('.') || !name.ends_with(".js") {
+    in_folder("js", ".js", &name)
+}
+
+pub(crate) async fn stylesheet(Path(name): Path<String>) -> Response {
+    in_folder("css", ".css", &name)
+}
+
+fn in_folder(folder: &str, extension: &str, name: &str) -> Response {
+    if name.contains(['/', '\\']) || name.starts_with('.') || !name.ends_with(extension) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    asset(&format!("js/{name}"))
+    asset(&format!("{folder}/{name}"))
 }
 
 fn asset(name: &str) -> Response {

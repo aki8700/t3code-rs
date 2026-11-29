@@ -3476,6 +3476,17 @@ async fn thread_detail_returns_context_and_items_breakdown() {
     )
     .await;
     assert_eq!(js_non.status(), StatusCode::NOT_FOUND);
+    let css_ok = request(
+        &app2,
+        Request::get("/css/tokens.css").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(css_ok.status(), StatusCode::OK);
+    assert_eq!(css_ok.headers()[header::CONTENT_TYPE], "text/css");
+    for bad in ["/css/..%2Findex.html", "/css/tokens.js"] {
+        let css_bad = request(&app2, Request::get(bad).body(Body::empty()).unwrap()).await;
+        assert_eq!(css_bad.status(), StatusCode::NOT_FOUND, "{bad}");
+    }
 }
 
 #[tokio::test]

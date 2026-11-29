@@ -38,6 +38,7 @@ pub fn router(state: ServerState) -> Router {
         .route("/", get(assets::index))
         .route("/board", get(assets::task_board))
         .route("/js/{name}", get(assets::js_module))
+        .route("/css/{name}", get(assets::stylesheet))
         .route("/{asset}", get(assets::named))
         .layer(middleware::from_fn(assets::security_headers))
 }
