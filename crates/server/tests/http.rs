@@ -2843,7 +2843,21 @@ printf '{"type":"result","subtype":"success","result":"noted"}\n'
             && prompt.contains("fourth"),
         "{prompt}"
     );
-    let board = json_req(&app, Method::GET, &format!("/api/threads/{id}/swarm"), None).await;
+    // The wake cursor is acknowledged after the run is persisted as completed, so a
+    // single board read can still see the previous cursor. Wait for the acknowledgement
+    // explicitly instead of depending on the timing between the two writes.
+    let board = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let board =
+                json_req(&app, Method::GET, &format!("/api/threads/{id}/swarm"), None).await;
+            if board["members"][0]["last_read_seq"] == last["seq"] {
+                return board;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("wake completion did not acknowledge the last post");
     assert_eq!(board["members"][0]["last_read_seq"], last["seq"]);
 }
 
