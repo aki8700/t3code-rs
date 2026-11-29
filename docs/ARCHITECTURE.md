@@ -21,6 +21,10 @@ Personal, zero-telemetry, high-performance Rust rewrite of T3 Code (`pingdotgg/t
 
 `crates/mcp/src/tool_catalog.rs` owns each tool's RPC name, schema, and worker eligibility. Discovery and calls use the same profile rule and schema. The RPC dispatcher matches the tool ID, and `code_tools.rs` owns the code-search and diff handlers.
 
+The CLI entry point selects the runtime and dispatches commands. `crates/cli/src/args.rs` owns the public arguments, `config.rs` owns daemon config, and `display.rs` owns terminal output. Local data operations, exports, and platform setup each have their own module.
+
+The web app passes rendering callbacks to `web/js/timeline-history.js` for completed runs and `web/js/live-tail.js` for streaming updates. Each module operates on the items or live state it receives from `web/app.js`.
+
 ## REST & WebSocket API Contract (`/api/...` and `/ws`)
 `crates/server/src/routes.rs` composes the public assets, health check, and feature routers. Under `routes/`, each feature registers its own methods and paths alongside its handlers. The composition layer applies authentication and `Cache-Control: no-store` to API and MCP routes. The internal MCP-only listener uses the same authentication and cache policy. Feature routers retain request-specific limits, such as the attachment upload limit.
 

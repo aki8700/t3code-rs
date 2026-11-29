@@ -24,19 +24,19 @@ type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> ExitCode {
     let cli = <Cli as clap::Parser>::parse();
-    match tokio::runtime::Builder::new_multi_thread()
+    let mut builder = match &cli.command {
+        Command::Serve(_) => tokio::runtime::Builder::new_multi_thread(),
+        _ => tokio::runtime::Builder::new_current_thread(),
+    };
+    let result = builder
         .enable_all()
         .build()
-    {
-        Ok(runtime) => match runtime.block_on(run(cli)) {
-            Ok(code) => code,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        Err(err) => {
-            eprintln!("error: could not start Tokio runtime: {err}");
+        .map_err(Into::into)
+        .and_then(|runtime| runtime.block_on(run(cli)));
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("t3d: {error}");
             ExitCode::FAILURE
         }
     }
