@@ -17,7 +17,7 @@ Personal, zero-telemetry, high-performance Rust rewrite of T3 Code (`pingdotgg/t
 - `crates/mcp` (`t3-mcp`): JSON-RPC 2.0 MCP server (stdio + HTTP handler) exposing `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_cancel`, `thread_list`, `thread_read`, `thread_send`, `thread_fork`, `orch_stats`.
 - `crates/server` (`t3-server`): Axum HTTP/WS server, Cloudflare Access RS256 JWKS JWT auth (header `Cf-Access-Jwt-Assertion` + cookie `CF_Authorization`), loopback-only Tailscale header auth (`Tailscale-User-Login`), Bearer token, LocalOnly, attachment upload/download, embedded `web/` assets.
 - `crates/cli` (`t3d`): Binary entrypoint (`serve`, `mcp`, `status`, `stats`, `import-projects`, `audit-privacy`, `cf-tunnel`, `launchd-plist`).
-- `web/`: Self-contained Japanese-first PWA (`index.html`, `styles.css`, `app.js`, `manifest.json`), zero npm runtime dependency required to serve.
+- `web/`: Self-contained Japanese-first PWA (`index.html`, `css/`, `app.js`, `manifest.json`), zero npm runtime dependency required to serve.
 
 `crates/mcp/src/tool_catalog.rs` owns each tool's RPC name, schema, and worker eligibility. Discovery and calls use the same profile rule and schema. The RPC dispatcher matches the tool ID, and `code_tools.rs` owns the code-search and diff handlers.
 

@@ -156,7 +156,7 @@ t3d launchd-plist --port 3774               # Generate macOS LaunchAgent plist
 
 ### Frontend (`web/` — Zero-Build ES Modules)
 
-- `web/index.html`, `web/styles.css`, `web/manifest.json`
+- `web/index.html`, `web/css/`, `web/manifest.json`
 - `web/app.js` — Main application state, API/WebSocket client, sidebar, timeline, composer, Usage/Limits, Swarm
 - `web/js/util.js` — DOM helpers, SVG icons, formatters, desktop IPC, domain constants
 - `web/js/highlight.js` — Zero-dependency XSS-safe syntax highlighter (Rust, JS/TS, Python, Go, Shell, JSON, TOML, YAML, SQL, CSS, HTML, C-like)
