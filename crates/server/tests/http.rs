@@ -5626,3 +5626,145 @@ fi
     assert!(started.timestamp() >= reset);
     runs.clone()
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn swarm_oversize_action_identifies_the_report_for_retry() {
+    const DRIVER: &str = r#"#!/usr/bin/env python3
+import json
+import re
+import sys
+from pathlib import Path
+
+prompt = sys.stdin.readline()
+response = "noted"
+if "t313-retry-only" in prompt:
+    text = "@coordinator [done] result: synthetic summary verified: fixture blockers: none files: synthetic-result.md"
+elif "Your swarm brief from coordinator:" in prompt:
+    text = Path("t313-payload.txt").read_text(encoding="utf-8")
+else:
+    text = None
+if text is not None:
+    marker = re.search(r"T3_SWARM_ACTION [0-9a-f-]{36}", prompt).group(0)
+    response = marker + " " + json.dumps({"tool": "swarm_post_message", "text": text}, ensure_ascii=False)
+print(json.dumps({"type": "result", "subtype": "success", "result": response}, ensure_ascii=False))
+"#;
+
+    for bytes in [4_096, 4_097] {
+        let tmp = TempDir::new();
+        let prefix = "@coordinator [done] result: ";
+        let suffix = " verified: fixture blockers: none files: synthetic-tail.md";
+        let padding = bytes - prefix.len() - suffix.len();
+        let payload = format!(
+            "{prefix}{}{}{suffix}",
+            "長".repeat(padding / 3),
+            "x".repeat(padding % 3),
+        );
+        assert_eq!(payload.len(), bytes);
+        assert!(payload.chars().count() < 1_500);
+        std::fs::write(tmp.0.join("t313-payload.txt"), &payload).unwrap();
+
+        let (app, id) = swarm_fixture(&tmp, DRIVER).await;
+        start_swarm(&app, id).await;
+        wait_for_runs(&app, id, 1).await;
+        let worker = mcp_tool(
+            &app,
+            "swarm_add_worker",
+            json!({
+                "thread_id": id, "name": "actionworker", "brief": "Synthetic boundary probe",
+                "provider": "claude", "model": "fixture", "isolation": "shared"
+            }),
+        )
+        .await;
+        let worker_id = worker["thread_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
+        let worker_detail = wait_for_runs(&app, worker_id, 1).await;
+        assert_eq!(worker_detail["runs"][0]["status"], "completed");
+        let coordinator_detail = wait_for_runs(&app, id, 2).await;
+        let board = json_req(&app, Method::GET, &format!("/api/threads/{id}/swarm"), None).await;
+        let messages = board["messages"].as_array().unwrap();
+        let posts: Vec<_> = messages
+            .iter()
+            .filter(|message| message["sender"] == "actionworker")
+            .collect();
+        let failure = messages.iter().find(|message| {
+            message["sender"] == "system"
+                && message["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Swarm action(s)")
+        });
+
+        if bytes <= 4_096 {
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["text"], payload);
+            assert!(failure.is_none());
+            println!("{bytes} bytes: full action post accepted");
+            continue;
+        }
+
+        assert!(posts.is_empty());
+        let notice = failure.expect("coordinator should receive a failure notice");
+        assert_eq!(notice["mentions"], json!(["coordinator"]));
+        let notice_text = notice["text"].as_str().unwrap();
+        let run_id = worker_detail["runs"][0]["id"].as_str().unwrap();
+        for expected in ["actionworker", run_id, "4097", "4096", "shortened resend"] {
+            assert!(
+                notice_text.contains(expected),
+                "missing {expected} in {notice_text}"
+            );
+        }
+        assert!(!notice_text.contains("synthetic-tail.md"));
+        assert!(
+            coordinator_detail["runs"][1]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains(run_id)
+        );
+        assert!(messages.iter().all(|message| {
+            !message["text"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic-tail.md")
+        }));
+        assert!(
+            worker_detail["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| {
+                    item["kind"] == "assistant_message"
+                        && item["payload"]["text"].as_str().unwrap().contains(&payload)
+                })
+        );
+        let worker_after_notice = wait_for_runs(&app, worker_id, 1).await;
+        assert_eq!(worker_after_notice["runs"].as_array().unwrap().len(), 1);
+        println!("{bytes} bytes: coordinator notified only, original retained in worker thread");
+
+        json_req(
+            &app,
+            Method::POST,
+            &format!("/api/threads/{id}/swarm/messages"),
+            Some(json!({"text": "@actionworker t313-retry-only"})),
+        )
+        .await;
+        let retried = wait_for_runs(&app, worker_id, 2).await;
+        assert_eq!(retried["runs"][1]["status"], "completed");
+        let board = json_req(&app, Method::GET, &format!("/api/threads/{id}/swarm"), None).await;
+        let posts: Vec<_> = board["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["sender"] == "actionworker")
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0]["text"],
+            "@coordinator [done] result: synthetic summary verified: fixture blockers: none files: synthetic-result.md",
+        );
+        println!("manual wake: one shortened action accepted");
+    }
+}

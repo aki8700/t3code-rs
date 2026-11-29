@@ -543,7 +543,9 @@ impl RunCoordinator {
         if status == RunStatus::Completed
             && verify_passed
             && !actions.is_empty()
-            && let Err(failure) = self.apply_swarm_actions(&guard, thread_id, actions).await
+            && let Err(failure) = self
+                .apply_swarm_actions(&guard, thread_id, run_id, actions)
+                .await
         {
             status = RunStatus::Failed;
             error = Some(failure.to_string());

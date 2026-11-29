@@ -1158,6 +1158,7 @@ impl RunCoordinator {
         &self,
         guard: &ThreadGuard,
         thread_id: Uuid,
+        run_id: Uuid,
         actions: Vec<Action>,
     ) -> CoreResult<()> {
         // These actions run after the coordinator's turn ended, so it cannot see
@@ -1171,6 +1172,32 @@ impl RunCoordinator {
                         .await
                         .map(drop),
                 ),
+                Action::Post { text } if text.len() > MAX_MESSAGE_BYTES => {
+                    let sender = self
+                        .get_board(thread_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|board| {
+                            board
+                                .members
+                                .into_iter()
+                                .find(|member| member.thread_id == thread_id)
+                        })
+                        .map(|member| member.name)
+                        .unwrap_or_else(|| thread_id.to_string());
+                    let resend = if sender == "coordinator" {
+                        "Send one shortened resend from the original response."
+                    } else {
+                        "Ask the sender for one shortened resend through a regular mention."
+                    };
+                    let _ = writeln!(
+                        failures,
+                        "- swarm_post_message: sender {sender}, run {run_id}, {} UTF-8 bytes (limit {MAX_MESSAGE_BYTES}). The original response is in the sender's thread. {resend}",
+                        text.len()
+                    );
+                    continue;
+                }
                 Action::Post { text } => {
                     let depth = self.wake_depth(thread_id);
                     (
@@ -1189,15 +1216,17 @@ impl RunCoordinator {
             };
             if let Err(error) = result {
                 let error: String = error.to_string().chars().take(ENDED_ERROR_CHARS).collect();
-                let _ = writeln!(failures, "- {label}: {error}");
+                let _ = writeln!(
+                    failures,
+                    "- {label}: {error}. Fix the action and emit it again."
+                );
             }
         }
         if failures.is_empty() {
             return Ok(());
         }
-        let text = format!(
-            "@coordinator Swarm action(s) from your last turn failed:\n{failures}Fix the action and emit it again."
-        );
+        let text = format!("@coordinator Swarm action(s) failed:\n{failures}");
+        let (text, _) = t3_maki::cap_section_utf8(&text, MAX_MESSAGE_BYTES);
         let depth = self.wake_depth(thread_id);
         self.post_locked(guard, thread_id, Some(("system", None)), text, depth)
             .await
