@@ -1,3 +1,4 @@
+use super::ToolId;
 use crate::decode;
 use serde::Deserialize;
 use serde_json::Value;
@@ -87,20 +88,18 @@ pub(crate) fn argument_fields() -> [(&'static str, Vec<&'static str>); 4] {
 }
 
 pub(crate) async fn call(
-    name: String,
+    id: ToolId,
     args: Value,
     workspace: Option<PathBuf>,
     project: Option<PathBuf>,
 ) -> CoreResult<Value> {
-    tokio::task::spawn_blocking(move || {
-        execute(&name, args, workspace.as_deref(), project.as_deref())
-    })
-    .await
-    .map_err(|error| CoreError::Internal(error.to_string()))?
+    tokio::task::spawn_blocking(move || execute(id, args, workspace.as_deref(), project.as_deref()))
+        .await
+        .map_err(|error| CoreError::Internal(error.to_string()))?
 }
 
 fn execute(
-    name: &str,
+    id: ToolId,
     args: Value,
     workspace: Option<&Path>,
     project: Option<&Path>,
@@ -111,8 +110,8 @@ fn execute(
         .map_err(|error| {
             CoreError::InvalidArgument(format!("cannot resolve caller workspace: {error}"))
         })?;
-    let result = match name {
-        "code_index" => {
+    let result = match id {
+        ToolId::CodeIndex => {
             let args: IndexArgs = decode(args)?;
             let path = scoped_path(args.path, workspace.as_deref())?;
             code_index(
@@ -121,7 +120,7 @@ fn execute(
                 args.max_lines.unwrap_or(DEFAULT_MAX_LINES),
             )
         }
-        "code_slice" => {
+        ToolId::CodeSlice => {
             let args: SliceArgs = decode(args)?;
             let path = scoped_path(args.path, workspace.as_deref())?;
             code_slice(
@@ -132,7 +131,7 @@ fn execute(
                 args.max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
             )
         }
-        "code_grep" => {
+        ToolId::CodeGrep => {
             let args: GrepArgs = decode(args)?;
             let path = scoped_path(args.path, workspace.as_deref())?;
             code_grep(
@@ -143,7 +142,7 @@ fn execute(
                 args.max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
             )
         }
-        "code_diff" => {
+        ToolId::CodeDiff => {
             let args: DiffArgs = decode(args)?;
             let cwd = scoped_path(args.cwd, workspace.as_deref())?;
             let rev = args.rev.as_deref();
@@ -157,7 +156,7 @@ fn execute(
                 (None, _) => code_diff(&cwd, rev, path, max_bytes),
             }
         }
-        _ => return Err(CoreError::InvalidArgument(format!("unknown tool: {name}"))),
+        _ => return Err(CoreError::InvalidArgument("not a code tool".into())),
     };
     result.map_err(CoreError::InvalidArgument)
 }

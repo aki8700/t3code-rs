@@ -209,16 +209,39 @@ struct PauseAllInput {
     paused: bool,
 }
 
-pub const WORKER_ALLOWED_TOOLS: &[&str] = &[
-    "swarm_status",
-    "swarm_post_message",
-    "swarm_read_board",
-    "code_index",
-    "code_slice",
-    "code_grep",
-    "code_diff",
-    "compaction_econ",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolId {
+    OrchestratorCapabilities,
+    PauseAll,
+    SwarmStatus,
+    SwarmAddWorker,
+    SwarmPostMessage,
+    SwarmReadBoard,
+    SwarmKillWorker,
+    DelegateTask,
+    TaskStatus,
+    TaskCancel,
+    TaskDiff,
+    TaskMerge,
+    ThreadList,
+    ThreadRead,
+    ThreadSend,
+    ThreadFork,
+    OrchStats,
+    CodeIndex,
+    CodeSlice,
+    CodeGrep,
+    CodeDiff,
+    CompactionEcon,
+}
+
+struct ToolRegistration {
+    id: ToolId,
+    worker: bool,
+    name: &'static str,
+    input_schema: Value,
+    listing: Value,
+}
 
 #[async_trait]
 pub trait OrchestratorBackend: Send + Sync {
@@ -406,14 +429,10 @@ impl<B: OrchestratorBackend> McpServer<B> {
             "tools/list" => {
                 let profile = self.caller_profile(context).await;
                 let listed: Vec<Value> = if profile == McpToolProfile::Worker {
-                    tools()
+                    tool_registry()
                         .iter()
-                        .filter(|tool| {
-                            tool.get("name")
-                                .and_then(Value::as_str)
-                                .is_some_and(|name| WORKER_ALLOWED_TOOLS.contains(&name))
-                        })
-                        .cloned()
+                        .filter(|tool| tool.worker)
+                        .map(|tool| tool.listing.clone())
                         .collect()
                 } else {
                     tools().to_vec()
@@ -444,23 +463,25 @@ impl<B: OrchestratorBackend> McpServer<B> {
     }
 
     async fn call(&self, name: &str, args: Value, context: CallContext<'_>) -> CoreResult<Value> {
-        if self.caller_profile(context).await == McpToolProfile::Worker
-            && !WORKER_ALLOWED_TOOLS.contains(&name)
-        {
+        let registration = tool_registry()
+            .iter()
+            .find(|tool| tool.name == name)
+            .ok_or_else(|| CoreError::InvalidArgument(format!("unknown tool: {name}")))?;
+        if self.caller_profile(context).await == McpToolProfile::Worker && !registration.worker {
             return Err(CoreError::InvalidArgument(format!(
                 "tool `{name}` is not available in worker profile"
             )));
         }
-        validate_argument_keys(name, &args)?;
+        validate_argument_keys(registration, &args)?;
         let backend = &self.backend;
         let CallContext { thread_id, caller } = context;
-        match name {
-            "orchestrator_capabilities" => encode(backend.capabilities().await?),
-            "pause_all" => {
+        match registration.id {
+            ToolId::OrchestratorCapabilities => encode(backend.capabilities().await?),
+            ToolId::PauseAll => {
                 let args: PauseAllInput = decode(args)?;
                 encode(backend.pause_all(args.paused).await?)
             }
-            "swarm_status" => {
+            ToolId::SwarmStatus => {
                 let args: SwarmStatus = decode(args)?;
                 encode(
                     backend
@@ -468,7 +489,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
                         .await?,
                 )
             }
-            "swarm_add_worker" => {
+            ToolId::SwarmAddWorker => {
                 let args: SwarmArgs<SwarmWorkerSpec> = decode(args)?;
                 encode(
                     backend
@@ -476,7 +497,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
                         .await?,
                 )
             }
-            "swarm_post_message" => {
+            ToolId::SwarmPostMessage => {
                 let args: SwarmArgs<SwarmPost> = decode(args)?;
                 encode(
                     backend
@@ -484,7 +505,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
                         .await?,
                 )
             }
-            "swarm_read_board" => {
+            ToolId::SwarmReadBoard => {
                 let args: SwarmArgs<SwarmRead> = decode(args)?;
                 encode(
                     backend
@@ -497,7 +518,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
                         .await?,
                 )
             }
-            "swarm_kill_worker" => {
+            ToolId::SwarmKillWorker => {
                 let args: SwarmArgs<SwarmKill> = decode(args)?;
                 encode(
                     backend
@@ -505,7 +526,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
                         .await?,
                 )
             }
-            "delegate_task" => {
+            ToolId::DelegateTask => {
                 let args: DelegateArgs = decode(args)?;
                 let parent_thread_id = resolve_thread(args.parent_thread_id, thread_id)?;
                 let parent = self.scoped_thread(parent_thread_id, caller).await?;
@@ -543,22 +564,22 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 }
                 encode(backend.delegate(spec, args.mode).await?)
             }
-            "task_status" | "task_cancel" => {
+            ToolId::TaskStatus | ToolId::TaskCancel => {
                 let id = decode::<TaskArgs>(args)?.task_id;
                 self.scoped_thread(id, caller).await?;
-                if name == "task_status" {
+                if matches!(registration.id, ToolId::TaskStatus) {
                     encode(backend.task_status(id).await?)
                 } else {
                     encode(backend.task_cancel(id).await?)
                 }
             }
-            "task_diff" => {
+            ToolId::TaskDiff => {
                 let args: TaskDiffArgs = decode(args)?;
                 let caller_id = resolve_caller_thread(args.parent_thread_id, context)?;
                 self.scoped_thread(args.child_thread_id, caller).await?;
                 encode(backend.task_diff(caller_id, args.child_thread_id).await?)
             }
-            "task_merge" => {
+            ToolId::TaskMerge => {
                 let args: TaskMergeArgs = decode(args)?;
                 let caller_id = resolve_caller_thread(args.parent_thread_id, context)?;
                 let is_plan = if let Some(caller) = caller {
@@ -584,7 +605,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
                         .await?,
                 )
             }
-            "thread_list" => {
+            ToolId::ThreadList => {
                 let args: ListArgs = decode(args)?;
                 let project_id = if let Some(caller) = caller {
                     if args.project_id.is_some_and(|id| id != caller.project_id) {
@@ -600,20 +621,20 @@ impl<B: OrchestratorBackend> McpServer<B> {
                         .await?,
                 )
             }
-            "thread_read" => {
+            ToolId::ThreadRead => {
                 let args: ReadArgs = decode(args)?;
                 let id = resolve_thread(args.thread_id, thread_id)?;
                 self.scoped_thread(id, caller).await?;
                 encode(backend.thread_read(id, args.limit).await?)
             }
-            "thread_send" => {
+            ToolId::ThreadSend => {
                 let args: SendArgs = decode(args)?;
                 let id = resolve_thread(args.thread_id, thread_id)?;
                 self.check_target_permissions(id, caller).await?;
                 let run_id = backend.thread_send(id, args.prompt, args.behavior).await?;
                 Ok(json!({"thread_id": id, "run_id": run_id}))
             }
-            "thread_fork" => {
+            ToolId::ThreadFork => {
                 let args: ForkArgs = decode(args)?;
                 let id = resolve_thread(args.thread_id, thread_id)?;
                 self.check_target_permissions(id, caller).await?;
@@ -635,9 +656,9 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 }
                 encode(backend.thread_fork(id, options).await?)
             }
-            "orch_stats" => encode(backend.orch_stats().await?),
-            "compaction_econ" => encode(t3_maki::compaction_econ(decode(args)?)),
-            "code_index" | "code_slice" | "code_grep" | "code_diff" => {
+            ToolId::OrchStats => encode(backend.orch_stats().await?),
+            ToolId::CompactionEcon => encode(t3_maki::compaction_econ(decode(args)?)),
+            ToolId::CodeIndex | ToolId::CodeSlice | ToolId::CodeGrep | ToolId::CodeDiff => {
                 let thread = match (caller, thread_id) {
                     (Some(caller), _) => Some(caller.clone()),
                     (None, Some(id)) => Some(backend.get_thread(id).await?),
@@ -646,7 +667,9 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 let mut project = None;
                 let workspace = if let Some(mut thread) = thread {
                     let workspace = backend.workspace_root(&thread).await?;
-                    if name == "code_diff" && thread.worktree_path.take().is_some() {
+                    if matches!(registration.id, ToolId::CodeDiff)
+                        && thread.worktree_path.take().is_some()
+                    {
                         // A linked checkout can use the registered project's Git metadata.
                         match backend.workspace_root(&thread).await {
                             Ok(root) => project = Some(root),
@@ -658,9 +681,8 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 } else {
                     None
                 };
-                code_tools::call(name.to_owned(), args, workspace, project).await
+                code_tools::call(registration.id, args, workspace, project).await
             }
-            _ => Err(CoreError::InvalidArgument(format!("unknown tool: {name}"))),
         }
     }
 
@@ -735,19 +757,12 @@ fn empty_object() -> Value {
     json!({})
 }
 
-fn validate_argument_keys(name: &str, args: &Value) -> CoreResult<()> {
-    let Some(schema) = tools()
-        .iter()
-        .find(|tool| tool["name"] == name)
-        .map(|tool| &tool["inputSchema"])
-    else {
-        return Ok(());
-    };
-    let aliases: &[&str] = match name {
-        "task_diff" | "task_merge" => &["task_id"],
+fn validate_argument_keys(registration: &ToolRegistration, args: &Value) -> CoreResult<()> {
+    let aliases: &[&str] = match registration.id {
+        ToolId::TaskDiff | ToolId::TaskMerge => &["task_id"],
         _ => &[],
     };
-    validate_schema_argument_keys(schema, args, name, aliases)
+    validate_schema_argument_keys(&registration.input_schema, args, registration.name, aliases)
 }
 
 fn validate_schema_argument_keys(
@@ -928,44 +943,76 @@ fn parse_provider<E: serde::de::Error>(id: &str) -> Result<ProviderId, E> {
     }
 }
 
-fn tools() -> &'static [Value] {
-    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-    TOOLS.get_or_init(build_tools).as_slice()
+fn tool_registry() -> &'static [ToolRegistration] {
+    static REGISTRY: OnceLock<Vec<ToolRegistration>> = OnceLock::new();
+    REGISTRY.get_or_init(build_tool_registry).as_slice()
 }
 
-fn build_tools() -> Vec<Value> {
+fn tools() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS
+        .get_or_init(|| {
+            tool_registry()
+                .iter()
+                .map(|tool| tool.listing.clone())
+                .collect()
+        })
+        .as_slice()
+}
+
+fn build_tool_registry() -> Vec<ToolRegistration> {
     let string = json!({"type": "string"});
     let uuid = json!({"type": "string", "format": "uuid"});
     let limit = json!({"type": "integer", "minimum": 0});
     let swarm_limit = json!({"type": "integer", "minimum": 0, "default": 20});
     let provider =
         json!({"enum": ["claude", "codex", "antigravity", "open-code", "opencode", "mock"]});
-    let make = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({"name": name, "description": description, "inputSchema": {
+    let make = |id,
+                worker,
+                name: &'static str,
+                description: &str,
+                properties: Value,
+                required: &[&str]| {
+        let input_schema = json!({
             "type": "object", "properties": properties, "required": required,
             "additionalProperties": false
-        }})
+        });
+        ToolRegistration {
+            id,
+            worker,
+            name,
+            listing: json!({"name": name, "description": description, "inputSchema": input_schema}),
+            input_schema,
+        }
     };
     vec![
         make(
+            ToolId::OrchestratorCapabilities,
+            false,
             "orchestrator_capabilities",
             "List provider health and curated models by tier.",
             json!({}),
             &[],
         ),
         make(
+            ToolId::PauseAll,
+            false,
             "pause_all",
             "Pause or resume unattended run dispatch for this server. Running turns finish and direct user messages can still start.",
             json!({"paused": {"type": "boolean"}}),
             &["paused"],
         ),
         make(
+            ToolId::SwarmStatus,
+            true,
             "swarm_status",
             "Get compact swarm status with live member records (killed members only as killed_count), worktree changed files, commits behind each base branch, and files shared by multiple workers.",
             json!({"thread_id": uuid}),
             &[],
         ),
         make(
+            ToolId::SwarmAddWorker,
+            false,
             "swarm_add_worker",
             "Start a named worker and return its member record with brief_chars (not the brief text). The brief states the objective, expected output, boundaries, effort budget and stop condition.",
             json!({"thread_id": uuid, "name": string, "brief": string, "provider": {"enum":["claude","codex","antigravity","open-code","opencode","mock","gemini-app"]},
@@ -973,12 +1020,16 @@ fn build_tools() -> Vec<Value> {
             &["name", "brief"],
         ),
         make(
+            ToolId::SwarmPostMessage,
+            true,
             "swarm_post_message",
             "Post to this swarm and return seq, board_id, and names of members woken. @name, @all, and @coordinator wake addressed members, up to a wake depth limit. At most 4096 bytes: report once and pass longer details as a file path.",
             json!({"thread_id": uuid, "text": string}),
             &["text"],
         ),
         make(
+            ToolId::SwarmReadBoard,
+            true,
             "swarm_read_board",
             "Read messages after since_seq (defaults to the caller's last_read_seq), up to 20 by default. Text is limited to 2,000 characters; provide seq to fetch one message with full text.",
             json!({"thread_id": uuid, "since_seq": {"type": "integer", "minimum": 0}, "limit": swarm_limit,
@@ -986,12 +1037,16 @@ fn build_tools() -> Vec<Value> {
             &[],
         ),
         make(
+            ToolId::SwarmKillWorker,
+            false,
             "swarm_kill_worker",
             "Stop a worker and cancel its queued follow-ups. Return the affected member record.",
             json!({"thread_id": uuid, "name": string}),
             &["name"],
         ),
         make(
+            ToolId::DelegateTask,
+            false,
             "delegate_task",
             "Start a child task, optionally in a separate Git worktree. The parent defaults to the current thread.",
             json!({
@@ -1004,24 +1059,32 @@ fn build_tools() -> Vec<Value> {
             &["title", "task", "provider", "model"],
         ),
         make(
+            ToolId::TaskStatus,
+            false,
             "task_status",
             "Read a delegated task's status, summary, worktree changed files, commits behind its base, and overlapping workers.",
             json!({"task_id": uuid}),
             &["task_id"],
         ),
         make(
+            ToolId::TaskCancel,
+            false,
             "task_cancel",
             "Interrupt a delegated task.",
             json!({"task_id": uuid}),
             &["task_id"],
         ),
         make(
+            ToolId::TaskDiff,
+            false,
             "task_diff",
             "Inspect the Git diff of a delegated child worktree branch relative to its parent.",
             json!({"child_thread_id": uuid, "parent_thread_id": uuid}),
             &["child_thread_id"],
         ),
         make(
+            ToolId::TaskMerge,
+            false,
             "task_merge",
             "Merge a delegated child worktree branch into its parent workspace, optionally cleaning up the worktree and t3rs/* branch.",
             json!({
@@ -1033,24 +1096,32 @@ fn build_tools() -> Vec<Value> {
             &["child_thread_id"],
         ),
         make(
+            ToolId::ThreadList,
+            false,
             "thread_list",
             "List recent threads.",
             json!({"project_id": uuid, "include_archived": {"type": "boolean"}, "limit": limit}),
             &[],
         ),
         make(
+            ToolId::ThreadRead,
+            false,
             "thread_read",
             "Read thread metadata and recent turn items.",
             json!({"thread_id": uuid, "limit": limit}),
             &[],
         ),
         make(
+            ToolId::ThreadSend,
+            false,
             "thread_send",
             "Send a follow-up prompt to a thread.",
             json!({"thread_id": uuid, "prompt": string, "behavior": {"enum": ["steer", "queue"]}}),
             &["prompt"],
         ),
         make(
+            ToolId::ThreadFork,
+            false,
             "thread_fork",
             "Fork a thread with a compact context handoff.",
             json!({
@@ -1063,18 +1134,24 @@ fn build_tools() -> Vec<Value> {
             &[],
         ),
         make(
+            ToolId::OrchStats,
+            false,
             "orch_stats",
             "Read run and token statistics per provider and model.",
             json!({}),
             &[],
         ),
         make(
+            ToolId::CodeIndex,
+            true,
             "code_index",
             "List source declarations and their line ranges for a file or directory.",
             json!({"path": string, "max_depth": limit, "max_lines": limit}),
             &["path"],
         ),
         make(
+            ToolId::CodeSlice,
+            true,
             "code_slice",
             "Read a named symbol or a 1-based inclusive line range.",
             json!({
@@ -1084,18 +1161,24 @@ fn build_tools() -> Vec<Value> {
             &["path"],
         ),
         make(
+            ToolId::CodeGrep,
+            true,
             "code_grep",
             "Search source lines with a regex and show their enclosing symbols. A glob without a slash matches file names at any depth.",
             json!({"path": string, "pattern": string, "glob": string, "max_hits": limit, "max_bytes": limit}),
             &["pattern", "path"],
         ),
         make(
+            ToolId::CodeDiff,
+            true,
             "code_diff",
             "Show compact tracked Git changes. The optional path is literal and relative to cwd. Pass a revision such as HEAD to compare against it.",
             json!({"cwd": string, "rev": string, "path": string, "max_bytes": limit}),
             &["cwd"],
         ),
         make(
+            ToolId::CompactionEcon,
+            true,
             "compaction_econ",
             "Estimate prompt-cache compaction cost, per-turn savings, and break-even turns using prices in a common unit.",
             json!({
@@ -1889,6 +1972,16 @@ pub(crate) mod tests {
         let worker_id = Uuid::new_v4();
         let full_id = Uuid::new_v4();
         let server = McpServer::new(WorkerProfileBackend { worker_id });
+        let expected_worker_tools = [
+            "swarm_status",
+            "swarm_post_message",
+            "swarm_read_board",
+            "code_index",
+            "code_slice",
+            "code_grep",
+            "code_diff",
+            "compaction_econ",
+        ];
         let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
 
         let full_res = server
@@ -1896,17 +1989,17 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let full_len = full_res["result"]["tools"].as_array().unwrap().len();
-        assert!(full_len > WORKER_ALLOWED_TOOLS.len());
+        assert!(full_len > expected_worker_tools.len());
 
         let worker_res = server.handle(list_req, Some(worker_id)).await.unwrap();
         let worker_tools = worker_res["result"]["tools"].as_array().unwrap();
-        assert_eq!(worker_tools.len(), WORKER_ALLOWED_TOOLS.len());
+        assert_eq!(worker_tools.len(), expected_worker_tools.len());
         let names: Vec<&str> = worker_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        for allowed in WORKER_ALLOWED_TOOLS {
-            assert!(names.contains(allowed), "missing allowed tool {allowed}");
+        for allowed in expected_worker_tools {
+            assert!(names.contains(&allowed), "missing allowed tool {allowed}");
         }
 
         for forbidden in ["swarm_add_worker", "pause_all", "delegate_task"] {
