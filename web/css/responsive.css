@@ -1,0 +1,70 @@
+/* ───────────────────────── responsive ───────────────────────── */
+@media (max-width: 1180px) {
+  .rail-resizer { display: none; }
+  .app:not([data-rail="none"])[data-sb="open"] .tb-actions .lbl { display: none; }
+  .app:not([data-rail="none"]) .proj-pill { display: none; }
+  .rail-panel { position: fixed; z-index: 25; top: 0; right: 0; bottom: 0; width: min(var(--overlay-width), 100vw); box-shadow: var(--shadow-popover); }
+  .context-panel { --overlay-width: 360px; }
+  .diff-panel { --overlay-width: 480px; }
+  .swarm-panel { --overlay-width: 440px; }
+}
+@media (max-width: 860px) {
+  .sidebar, .app[data-sb="collapsed"] .sidebar { display: flex; position: fixed; z-index: 30; top: 0; bottom: 0; left: 0; width: min(300px, 86vw); padding-top: env(safe-area-inset-top); transform: translateX(-102%); visibility: hidden; transition: transform .18s ease, visibility .18s; }
+  .app[data-drawer="open"] .sidebar { transform: none; visibility: visible; }
+  #btn-sb-collapse .ic { transform: scaleX(-1); }
+  .sb-open { display: inline-flex; }
+  .topbar { padding-left: 12px; gap: 6px; }
+  html.t3-desktop .topbar, html.t3-desktop .app[data-sb] .topbar { padding-left: 78px; }
+  html.t3-desktop .sb-open { margin-left: 0; }
+  .tb-actions .lbl, .wide-only, .proj-pill, .branch-pill, .crumb { display: none !important; }
+  .tbtn { padding: 0 8px; min-width: 30px; justify-content: center; }
+  #btn-children { gap: 3px; }
+  .main[data-view="hero"] .proj-pill { display: inline-flex !important; }
+  .timeline { padding: 16px 14px; font-size: 14.5px; }
+  .dock { padding-left: 10px; padding-right: 10px; }
+  .hero-keys { display: none; }
+  .s-body { padding-left: 11px; }
+  .sbytes { display: none; }
+}
+@media (max-width: 640px) {
+  .rail-panel { width: 100vw; }
+  html.t3-desktop .dp-head { padding-left: 78px; }
+  html.t3-desktop .diff-panel .dp-sum { display: none; }
+  .cbar { flex-wrap: wrap; row-gap: 6px; }
+  .chip-btn { padding: 0 6px; }
+  .modal.search { margin-top: 10px; }
+  .tier { display: none; }
+  .popover.sheet .tier { display: inline-block; }
+  .dbrow { grid-template-columns: 68px 1fr 72px; }
+}
+@media (max-width: 440px) {
+  .chip-btn.perm span:not(.iw) { display: none; }
+  .tbtn .diff-badge { font-size: 10px; }
+}
+@media (pointer: coarse) {
+  #prompt, .inp, .mp-search, .srch-input, .title-edit { font-size: 16px; }
+  .ibtn, .ibtn.sm, .ibtn.xs, .round-btn { width: 40px; height: 40px; }
+  .btn, .btn.sm, .btn.xs, .tbtn, .chip-btn, .model-pill, .seg button, .seg.mini button, .mp-effort .seg button { min-height: 40px; }
+  .chip-btn, .model-pill { min-width: 40px; justify-content: center; }
+  .tbtn { min-width: 40px; justify-content: center; }
+  .inp, .inp.sm, .switch, .brand, .bubble-toggle, .link.notice-open, .load-older, .ckpt, .jump { min-height: 40px; }
+  .foot-row, .usage-row, .menu-item, .mp-row, .pg-toggle, .more, .add-project, .empty-toggle, .proj-chip, .recent-chip { min-height: 40px; }
+  .mp-pills button, .cb-head button, .steps-more, .title-btn, .att-file, .fchip, .sw-chip, .swarm-cta, .sw-post-row .inp { min-height: 40px; }
+  .sw-post-row .inp { font-size: 16px; }
+  .step > summary, .finline > summary, .dfile > summary, .work-fold > summary, .reasoning > summary, .sub-prompt > summary, .handoff-in > summary, .notice { min-height: 40px; }
+  .cb-head { height: 44px; }
+  .dock > .stat-pill { min-height: 40px; }
+  .u-reset, .limit-pill, .limit-switch { min-height: 40px; }
+  .u-lwin-bar::after { content: ""; position: absolute; inset: -7px 0; } /* a 40px touch target around the bar */
+  .thread-chip, .path-chip { padding-top: .3em; padding-bottom: .3em; }
+  .trow-main { height: 44px; padding-left: 34px; }
+  .shelf .trow-main { padding-left: 8px; }
+  .caret, .tkids > .trow > .trow-main > .caret { left: -6px; right: auto; width: 40px; height: 40px; background: transparent; }
+  .tkids > .trow > .trow-main { padding-left: 34px; }
+  .tkids > .trow::after { top: 22px; }
+  .tkids > .trow:last-child::before { height: 23px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .shimmer { color: var(--text-muted); }
+}
