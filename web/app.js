@@ -2,7 +2,7 @@
 import {
   $, $$, h, ls, svgNode, iconEl, hydrateIcons, ibtn,
   IS_MAC, kbd, fmtAgo, fmtDur, fmtBytes, fmtNum, fmtTok, fmtCompact, fmtShare, fmtUsd, 
-  debounce, clip, oneLine, isCoarse, isNarrow, compactPath,
+  debounce, clip, oneLine, isCoarse,
   cleanTitle, pstr, toast, copyText, isDesktop, ipc, wireDesktop,
   PROVIDER_FALLBACK, provLabel, provDot, TIERS, EFFORT_FALLBACK, STATUS_LABEL,
   MODES, MODE_LABEL, MODE_HINT, TERMINAL_RUN, isBusy, authLabel, THEMES, resolveTheme,
@@ -17,10 +17,7 @@ import { wireRailResizer } from './js/rail.js';
 import {
   ctxSection,
 } from './js/context-ui.js';
-import {
-  allCommands, GROUP_LABEL, parseShellInput, parseSlashInput, findCommand,
-  getPaletteSuggestions, loadShellHistory, pushShellHistory,
-} from './js/commands.js';
+import { loadShellHistory } from './js/commands.js';
 import {
   createGenerationFence, createNotificationGate,
 } from './js/ui-guards.js';
@@ -35,6 +32,7 @@ import { createWsClient } from './js/ws-client.js';
 import { createDiffPanel } from './js/diff-panel.js';
 import { createContextPanel } from './js/context-panel.js';
 import { createSidebarView } from './js/sidebar-view.js';
+import { createComposerShell } from './js/composer-shell.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -403,17 +401,6 @@ const {
 } = sidebarView;
 
 // ───────────────────────── navigation ─────────────────────────
-const draftKey = () => S.threadId || 'new';
-function stashDraft() {
-  const text = ta().value;
-  if (text || S.atts.length) S.drafts.set(draftKey(), { text, atts: S.atts }); else S.drafts.delete(draftKey());
-}
-function restoreDraft() {
-  const d = S.drafts.get(draftKey());
-  ta().value = d?.text || '';
-  S.atts = d?.atts || [];
-  autosize(); renderAtts();
-}
 function setHash(hash) {
   try { history.replaceState(null, '', hash || location.pathname + location.search); } catch { location.hash = hash; }
 }
@@ -803,802 +790,69 @@ const {
 setInterval(() => { if (isBusy(curThread()?.status)) tickTimer(); }, 1000);
 
 // ───────────────────────── composer ─────────────────────────
-const ta = () => $('#prompt');
-let sending = false;
-
-function renderComposer() {
-  const t = curThread();
-  const busy = t ? isBusy(t.status) : false;
-  $$('.run-only').forEach((el) => { el.hidden = !busy; });
-  $$('#behavior button').forEach((b) => { const on = b.dataset.b === S.behavior; b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on)); });
-  const mode = t ? t.runtime_mode : S.compose.mode;
-  const plan = t ? t.interaction_mode === 'plan' : S.compose.plan;
-  const perm = $('#btn-perm');
-  perm.className = `chip-btn perm m-${mode}`;
-  perm.title = `実行権限: ${MODE_LABEL[mode] || mode} — ${MODE_HINT[mode] || ''}`;
-  perm.replaceChildren(iconEl(mode === 'full-access' ? 'alert' : 'shield'), h('span', { text: MODE_LABEL[mode] || mode }));
-  $('#btn-plan-chip').hidden = !plan;
-  const sel = S.compose.sel;
-  const pill = $('#btn-model');
-  pill.title = sel ? `${provLabel(sel.provider)} / ${sel.model}${sel.effort ? ` · effort ${sel.effort}` : ''}` : 'モデルを選択';
-  pill.replaceChildren(...[
-    provDot(sel?.provider),
-    h('span', { class: 'mname', text: modelLabel(sel).replace(/^[\w-]+\//, '') }),
-    sel?.effort ? h('span', { class: `effort e-${sel.effort}` }, h('i'), h('span', { text: sel.effort })) : null,
-    iconEl('chevDown', 'mchev'),
-  ].filter(Boolean));
-  ta().placeholder = isNarrow() ? (busy ? '追加の指示…' : t ? '追加の指示（/ コマンド · ! シェル）' : '依頼内容（/ コマンド · ! シェル）')
-    : busy ? (S.behavior === 'steer' ? '実行中のターンに指示を割り込ませる（/ コマンド · ! シェル）…' : '次のターンに予約する指示（/ コマンド · ! シェル）…')
-      : t ? '追加の指示を入力（/ コマンド · ! シェル実行 · Shift+Enter で改行）' : 'やりたいことを入力（/ コマンド · ! シェル実行 · Enter で送信）';
-  const send = $('#btn-send');
-  const shellOn = isShellModeInput(ta().value);
-  const label = shellOn ? 'シェルコマンドを実行' : !busy ? '送信' : S.behavior === 'steer' ? '割り込み送信 (Steer)' : '予約送信 (Queue)';
-  send.title = label; send.setAttribute('aria-label', label);
-  send.disabled = sending || (!ta().value.trim() && !S.atts.length);
-  $('#btn-stop').disabled = !t || !busy;
-  syncComposerHints();
-  syncLimitAlert();
-  renderContextMeters();
-  renderQueueStrip();
-}
-const syncSendEnabled = () => {
-  $('#btn-send').disabled = sending || (!ta().value.trim() && !S.atts.length);
-  syncComposerHints();
-  updateCommandPalette();
-};
-
-/** Queued prompts for the current thread, with per-item cancel. Lives next to #swarm-hint. */
-function renderQueueStrip() {
-  const hint = $('#swarm-hint');
-  if (!hint) return;
-  let strip = $('#queue-strip');
-  if (!strip) { strip = h('div', { id: 'queue-strip', class: 'queue-strip', role: 'status' }); hint.after(strip); }
-  const queue = S.detail?.queue || [];
-  if (!queue.length) { strip.replaceChildren(); return; }
-  strip.replaceChildren(
-    h('span', { class: 'q-label', text: `予約中 (${queue.length})` }),
-    ...queue.map((q) => h('span', { class: 'q-item' },
-      h('span', { class: 'q-text', text: oneLine(q.prompt, 70) }),
-      h('button', {
-        class: 'q-cancel', type: 'button', text: '×', title: 'この予約をキャンセル', 'aria-label': '予約をキャンセル',
-        onclick: async (e) => {
-          const b = e.currentTarget; b.disabled = true;
-          try {
-            await api(`/api/threads/${S.threadId}/queue/${q.id}`, { method: 'DELETE' });
-            loadDetailSoon();
-            toast('予約をキャンセルしました');
-          } catch (err) { toast(`予約をキャンセルできません: ${err.message}`, 'err'); b.disabled = false; }
-        },
-      }))),
-  );
-}
-
-const SWARM_COMMAND = /^\s*\/swarm(\s|$)/i;
-const isShellModeInput = (val) => !!parseShellInput(val) || /^\s*\/(sh|shell|bash|run)(\s|$)/i.test(val || '');
-/** Pill above the textarea for /swarm or ! shell command mode. Touches the DOM only on a change. */
-function syncComposerHints() {
-  const box = $('#swarm-hint');
-  const val = ta().value;
-  const shellOn = isShellModeInput(val);
-  const swarmOn = !shellOn && SWARM_COMMAND.test(val);
-  $('#composer').classList.toggle('shell-mode', shellOn);
-  const sendBtn = $('#btn-send');
-  if (shellOn) {
-    sendBtn.title = 'シェルコマンドを実行';
-    sendBtn.setAttribute('aria-label', 'シェルコマンドを実行');
-  }
-  const t = curThread();
-  const proj = projectById(t?.project_id || S.projectId);
-  const where = t?.worktree_path ? compactPath(t.worktree_path) : proj?.title || '作業ディレクトリ';
-  const key = shellOn ? `shell:${where}` : swarmOn ? 'swarm' : '';
-  if ((box.dataset.key || '') === key) return;
-  box.dataset.key = key;
-  if (shellOn) {
-    box.replaceChildren(h('span', { class: 'shell-pill' }, iconEl('terminal'), h('span', { text: `シェル実行 · ${where} · Enter で実行` })));
-  } else if (swarmOn) {
-    box.replaceChildren(h('span', { class: 'swarm-pill' }, iconEl('swarm'), h('span', { text: 'Swarm モード · マルチエージェント協調ボードを起動' })));
-  } else {
-    box.replaceChildren();
-  }
-}
-function insertSwarmCommand() {
-  const input = ta();
-  if (!SWARM_COMMAND.test(input.value)) input.value = `/swarm ${input.value}`;
-  else if (input.value.trim() === '/swarm') input.value = '/swarm ';
-  cmdDismissed = false;
-  autosize(); syncSendEnabled();
-  input.focus();
-  input.setSelectionRange(input.value.length, input.value.length);
-}
-
-// ───────────────────────── slash & shell command palette ─────────────────────────
-let cmdMenu = null; // { mode, items, index }
-let cmdDismissed = false;
-
-function hideCommandPalette() {
-  cmdMenu = null;
-  const el = $('#cmd-palette');
-  if (el) { el.hidden = true; el.replaceChildren(); }
-  ta()?.setAttribute('aria-expanded', 'false');
-}
-
-function commandPaletteContext() {
-  const models = [];
-  for (const p of S.providers) {
-    const providerLabel = provLabel(p.provider);
-    for (const m of p.models || []) models.push({ provider: p.provider, providerLabel, id: m.id, label: m.label || m.id });
-  }
-  const meta = workspaceMetaFor(curThread()?.project_id || S.projectId);
-  return {
-    provider: S.compose.sel?.provider || curThread()?.model_selection?.provider,
-    hasThread: !!curThread(),
-    isBusy: isBusy(curThread()?.status),
-    effortLevels: effortLevels(S.compose.sel),
-    models,
-    themes: THEMES,
-    shellHistory: S.shellHistory,
-    workspaceCommands: meta.commands,
-    workspaceFiles: meta.files,
-  };
-}
-
-function updateCommandPalette() {
-  if (cmdDismissed || sending) { hideCommandPalette(); return; }
-  const res = getPaletteSuggestions(ta().value, commandPaletteContext());
-  if (!res || !res.items.length) { hideCommandPalette(); return; }
-  // Shell history starts unselected (-1) so Enter always runs what the user typed unless they navigate with arrows.
-  const defIdx = res.mode === 'shell' ? -1 : 0;
-  const prevIdx = cmdMenu && cmdMenu.mode === res.mode
-    ? (cmdMenu.index < 0 ? defIdx : Math.min(cmdMenu.index, res.items.length - 1))
-    : defIdx;
-  cmdMenu = { ...res, index: prevIdx };
-  renderCommandPalette();
-}
-
-function renderCommandPalette() {
-  const box = $('#cmd-palette');
-  if (!box || !cmdMenu || !cmdMenu.items.length) { hideCommandPalette(); return; }
-  const headerText = cmdMenu.mode === 'shell' ? '最近のシェルコマンド（↑↓ 選択 · Tab 補完 · Enter 実行）'
-    : cmdMenu.mode === 'file' ? 'ファイル参照（↑↓ 選択 · Tab 補完 · Enter 補完）'
-    : cmdMenu.mode === 'arg' ? `/${cmdMenu.command.name} の引数候補（↑↓ 選択 · Tab 補完 · Enter 実行）`
-      : 'スラッシュコマンド（↑↓ 選択 · Tab 補完 · Enter 実行 · Esc 閉じる）';
-  const list = h('div', { class: 'cmd-list' }, cmdMenu.items.map((item, i) => {
-    const sel = i === cmdMenu.index;
-    return h('button', {
-      type: 'button',
-      role: 'option',
-      class: `cmd-opt${sel ? ' sel' : ''}`,
-      'aria-selected': String(sel),
-      onmousedown: (e) => { e.preventDefault(); },
-      onmousemove: () => { if (cmdMenu && cmdMenu.index !== i) moveCommandSelection(i); },
-      onclick: () => applyCommandChoice(item, { execute: item.execute }),
-    },
-    item.provider ? provDot(item.provider) : iconEl(item.icon || 'terminal', 'cmd-ic'),
-    h('span', { class: 'cmd-name' }, h('b', { text: item.label }), item.args ? h('em', { text: item.args }) : null),
-    h('span', { class: 'cmd-desc', text: item.desc }),
-    item.fuzzy ? h('span', { class: 'cmd-tag warn', text: '候補' })
-      : item.group ? h('span', { class: 'cmd-tag', text: item.provider ? provLabel(item.provider) : item.group }) : null);
-  }));
-  box.replaceChildren(h('div', { class: 'cmd-head', text: headerText }), list);
-  box.hidden = false;
-  ta().setAttribute('aria-expanded', 'true');
-  $('.cmd-opt.sel', box)?.scrollIntoView({ block: 'nearest' });
-}
-
-function moveCommandSelection(nextIdx) {
-  if (!cmdMenu || !cmdMenu.items.length) return;
-  const n = cmdMenu.items.length;
-  cmdMenu.index = ((nextIdx % n) + n) % n;
-  const opts = $$('#cmd-palette .cmd-opt');
-  opts.forEach((el, i) => {
-    const on = i === cmdMenu.index;
-    el.classList.toggle('sel', on);
-    el.setAttribute('aria-selected', String(on));
-    if (on) el.scrollIntoView({ block: 'nearest' });
-  });
-}
-
-function applyCommandChoice(item, { execute = false } = {}) {
-  if (!item) return;
-  const input = ta();
-  if (item.kind === 'file') {
-    // Replace only the trailing `@<query>` token; keep the rest of the input and keep typing (never sends).
-    const m = /@([^\s@]{0,80})$/.exec(input.value);
-    input.value = m ? input.value.slice(0, input.value.length - m[0].length) + item.insert : `${input.value}${item.insert}`;
-    cmdDismissed = false;
-    hideCommandPalette();
-    autosize();
-    syncSendEnabled();
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
-    return;
-  }
-  if (execute) {
-    input.value = item.insert.trim();
-    hideCommandPalette();
-    autosize();
-    send();
-    return;
-  }
-  input.value = item.insert;
-  cmdDismissed = false;
-  autosize();
-  syncSendEnabled();
-  input.focus();
-  input.setSelectionRange(input.value.length, input.value.length);
-}
-
-async function runShellCommand(command) {
-  const cmd = String(command || '').trim();
-  if (!cmd) { toast('実行するコマンドを入力してください（例: !git status）', 'warn'); return; }
-  const t = curThread();
-  const project = projectById(t?.project_id || S.projectId);
-  if (!t && !project) { toast('先にプロジェクトを追加してください', 'err'); projectDialog(); return; }
-  S.shellHistory = pushShellHistory(ls, cmd);
-  const input = ta();
-  input.value = '';
-  hideCommandPalette();
-  autosize();
-  syncSendEnabled();
-  // コンポーザはロックしない: 実行中も別メッセージ送信や ! 連続実行ができる。
-  const label = oneLine(cmd, 56);
-  const streamPath = t ? `/api/threads/${t.id}/exec/stream` : `/api/projects/${project.id}/exec/stream`;
-  let res;
-  try {
-    res = await api(streamPath, { method: 'POST', json: { command: cmd } });
-  } catch (e) {
-    if (e.status === 404 || e.status === 405) { await runShellCommandSync(t, project, cmd, label); return; }
-    input.value = `!${cmd}`;
-    autosize();
-    toast(`コマンド実行に失敗: ${e.message}`, 'err', 6000);
-    return;
-  }
-  const execId = res?.exec_id;
-  if (!execId) { await runShellCommandSync(t, project, cmd, label); return; }
-  shellStartCard({ execId, threadId: t?.id || null, command: res.command || cmd, cwd: res.cwd || '' });
-  if (!isCoarse() && !$('dialog[open]')) ta().focus();
-}
-
-/** 旧サーバー向けの同期 /exec フォールバック（/exec/stream が 404/405 の場合のみ）。 */
-async function runShellCommandSync(t, project, cmd, label) {
-  try {
-    if (t) {
-      const res = await api(`/api/threads/${t.id}/exec`, { method: 'POST', json: { command: cmd } });
-      loadDetailSoon();
-      refreshDiffSoon();
-      if (res.timed_out) toast(`タイムアウトしました: $ ${label}`, 'warn', 5000);
-      else if (res.exit_code !== 0) toast(`exit ${res.exit_code}: $ ${label}`, 'warn', 4000);
-      else toast(`完了 (${fmtDur(res.duration_ms)}): $ ${label}`, 'ok', 2200);
-    } else {
-      const res = await api(`/api/projects/${project.id}/exec`, { method: 'POST', json: { command: cmd } });
-      shellResultDialog(res);
-    }
-  } catch (e) {
-    const input = ta();
-    input.value = `!${cmd}`;
-    autosize();
-    toast(`コマンド実行に失敗: ${e.message}`, 'err', 6000);
-  }
-}
-
-// ── ライブシェル出力カード（Tier 4 Item 3） ──
-const liveShells = new Map(); // exec_id -> { execId, threadId, command, el, out, status, stopBtn, chars }
-const SHELL_LIVE_MAX_CHARS = 200000;
-
-function shellStartCard({ execId, threadId, command, cwd }) {
-  const out = h('pre', { class: 'shell-live-out', 'aria-live': 'polite' });
-  const status = h('span', { class: 'shell-live-status' }, h('span', { class: 'pulse', 'aria-hidden': 'true' }), h('span', { text: '実行中' }));
-  const stopBtn = h('button', {
-    type: 'button', class: 'btn xs danger-ghost', text: '停止', title: 'このシェル実行を停止する',
-    onclick: async () => {
-      stopBtn.disabled = true;
-      try { await api(`/api/exec/${encodeURIComponent(execId)}/cancel`, { method: 'POST' }); }
-      catch (e) { toast(`停止に失敗: ${e.message}`, 'err'); stopBtn.disabled = false; }
-    },
-  });
-  const card = h('div', { class: 'shell-live', dataset: { exec: execId } },
-    h('div', { class: 'shell-live-head' }, iconEl('terminal'), h('code', { class: 'shell-live-cmd', text: `$ ${command}` }), h('span', { class: 'grow' }), status, stopBtn),
-    cwd ? h('div', { class: 'muted mono shell-live-cwd', text: cwd }) : null,
-    out);
-  const live = $('#live');
-  if (threadId && live?.isConnected) live.before(card);
-  else $('#approval')?.after(card);
-  liveShells.set(execId, { execId, threadId, command, el: card, out, status, stopBtn, chars: 0 });
-  scrollBottom();
-}
-
-function shellAppendChunk(execId, stream, chunk) {
-  const s = liveShells.get(execId);
-  if (!s || !s.el.isConnected) return;
-  const text = String(chunk ?? '');
-  if (!text) return;
-  s.out.append(h('span', { class: stream === 'stderr' ? 'sh-err' : 'sh-out', text }));
-  s.chars += text.length;
-  while (s.chars > SHELL_LIVE_MAX_CHARS && s.out.firstChild) {
-    s.chars -= (s.out.firstChild.textContent || '').length;
-    s.out.firstChild.remove();
-  }
-  if (S.stick) scrollBottom();
-}
-
-function shellFinish(m) {
-  const s = liveShells.get(m.exec_id);
-  if (!s) return;
-  liveShells.delete(m.exec_id);
-  const label = oneLine(s.command, 56);
-  // スレッド実行はサーバーが CommandExecution を永続化して turn_item_added を配信する:
-  // ライブカードを片付けて二重表示を防ぐ（item_id が無いエラー時のみカードに最終結果を残す）。
-  if (m.thread_id != null && m.item_id) {
-    s.el.remove();
-    if (m.thread_id === S.threadId) loadDetailSoon();
-    return;
-  }
-  const bad = m.timed_out || m.cancelled || (m.exit_code != null && m.exit_code !== 0);
-  if (m.thread_id != null && !m.item_id && bad) {
-    toast(m.timed_out ? `タイムアウトしました: $ ${label}` : m.cancelled ? `キャンセルしました: $ ${label}` : `exit ${m.exit_code}: $ ${label}`, 'warn', 5000);
-  }
-  s.el.classList.add('done');
-  s.status.replaceChildren(
-    m.timed_out ? badge('timeout', 'bad') : badge(`exit ${m.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
-    badge(fmtDur(m.duration_ms)),
-    m.truncated ? badge('一部省略', 'warn') : null,
-    m.cancelled ? badge('キャンセル済み', 'warn') : null,
-  );
-  s.stopBtn.replaceWith(h('button', {
-    type: 'button', class: 'btn xs', text: '閉じる',
-    onclick: () => s.el.remove(),
-  }));
-  if (S.stick) scrollBottom();
-}
-
-function shellResultDialog(res) {
-  const out = [res.stdout, res.stderr].filter(Boolean).join(res.stdout && !res.stdout.endsWith('\n') ? '\n' : '');
-  const bad = res.timed_out || (res.exit_code != null && res.exit_code !== 0);
-  openModal('シェル実行結果', (body, close) => {
-    const badges = [
-      res.timed_out ? badge('timeout', 'bad') : badge(`exit ${res.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
-      badge(fmtDur(res.duration_ms)),
-      res.truncated ? badge('一部省略', 'warn') : null,
-    ].filter(Boolean);
-    body.append(
-      h('div', { class: 'shell-res' },
-        h('div', { class: 'shell-res-meta' },
-          h('code', { class: 'shell-res-cmd', text: `$ ${res.command}` }),
-          h('div', { class: 'shell-res-badges' }, badges)),
-        h('div', { class: 'muted mono shell-res-cwd', text: res.cwd }),
-        out ? outputBlock(out) : h('div', { class: 'muted', text: '出力はありません' }),
-        h('div', { class: 'actions' },
-          h('button', { type: 'button', class: 'btn sm', text: '出力をコピー', onclick: () => copyText(out || `$ ${res.command}`, 'コピーしました') }),
-          h('button', {
-            type: 'button', class: 'btn sm primary', text: 'この出力を AI に渡す',
-            onclick: () => {
-              close();
-              const snippet = `コマンド実行結果:\n\`\`\`sh\n$ ${res.command}\n${(out || '(出力なし)').slice(0, 6000)}\n\`\`\`\n\n`;
-              ta().value = snippet;
-              autosize(); syncSendEnabled(); ta().focus();
-            },
-          }))));
-  }, { cls: 'wide' });
-}
-
-function commandHelpDialog() {
-  const provider = S.compose.sel?.provider || curThread()?.model_selection?.provider;
-  const cmds = allCommands(provider);
-  const groups = new Map();
-  for (const c of cmds) {
-    const label = c.provider ? `${provLabel(c.provider)} コマンド` : (GROUP_LABEL[c.group] || c.group);
-    if (!groups.has(label)) groups.set(label, []);
-    groups.get(label).push(c);
-  }
-  openModal('コマンド一覧（入力欄）', (body, close) => {
-    const runOrInsert = (c) => {
-      close();
-      applyCommandChoice({
-        insert: c.needsArg || c.args ? `/${c.name} ` : `/${c.name}`,
-        execute: !c.needsArg && !c.args && (!c.requiresThread || !!curThread()),
-      }, { execute: !c.needsArg && !c.args && (!c.requiresThread || !!curThread()) });
-    };
-    body.append(
-      h('div', { class: 'help-banner' },
-        iconEl('terminal'),
-        h('div', {},
-          h('b', { text: '直接シェル実行: !<コマンド>' }),
-          h('p', { class: 'muted', text: '先頭に ! を付けて入力すると（例: !git status / !cargo test）、現在の作業ディレクトリで直接実行し、結果をタイムラインに記録します。' }))),
-      ...[...groups.entries()].map(([title, list]) => h('section', { class: 'help-sec' },
-        h('h3', { class: 'sec-h', text: title }),
-        h('div', { class: 'help-cmds' }, list.map((c) => h('button', {
-          type: 'button', class: 'help-row',
-          onclick: () => runOrInsert(c),
-        },
-        h('code', { class: 'help-cmd', text: `/${c.name}${c.args ? ` ${c.args}` : ''}` }),
-        h('span', { class: 'help-desc', text: c.desc })))))));
-  }, { cls: 'wide' });
-}
-
-/**
- * Executes built-in local slash commands.
- * Returns `{ handled: true }` if consumed locally, or `{ handled: false, overrideText? }` to send to the provider CLI.
- */
-async function executeSlashCommand(parsed) {
-  const provider = S.compose.sel?.provider || curThread()?.model_selection?.provider;
-  const cmd = findCommand(parsed.name, provider);
-  if (!cmd || cmd.sendToProvider) return { handled: false };
-
-  const t = curThread();
-  const arg = parsed.arg;
-  const clearInput = () => { ta().value = ''; hideCommandPalette(); autosize(); syncSendEnabled(); };
-
-  if (cmd.requiresThread && !t) {
-    clearInput();
-    toast(`/${cmd.name} はスレッドを開いた状態で実行してください`, 'warn');
-    return { handled: true };
-  }
-
-  switch (cmd.name) {
-    case 'help':
-      clearInput();
-      commandHelpDialog();
-      return { handled: true };
-    case 'new':
-      clearInput();
-      goHome(S.projectId);
-      toast('新規スレッドを開きました', 'ok', 1800);
-      return { handled: true };
-    case 'gemini': {
-      if (!arg || S.atts.length) {
-        toast(S.atts.length ? '/gemini はテキストのみ受け付けます' : '/gemini に続けて質問を入力してください', 'info');
-        return { handled: true };
-      }
-      if (!t && !projectById(S.projectId)) {
-        toast('先にプロジェクトを追加してください', 'err');
-        return { handled: true };
-      }
-      const flags = /^(?:(?:--new|--(?:model|effort) [^\s]+)\s+)*/.exec(arg)[0];
-      const newThread = flags.split(/\s+/).includes('--new');
-      if (!arg.slice(flags.length).trim()) {
-        toast('/gemini のオプションに続けて質問を入力してください', 'info');
-        return { handled: true };
-      }
-      const input = ta();
-      sending = true;
-      syncSendEnabled();
-      let target = newThread ? null : t;
-      try {
-        if (!target) {
-          target = await createThread({ title: oneLine(arg.slice(flags.length).replace(/^--\s+/, ''), 40), model_selection: S.compose.sel });
-          clearInput();
-          await openThread(target.id);
-        } else {
-          clearInput();
-        }
-        toast('Gemini の回答を待っています', 'info');
-        await api(`/api/threads/${target.id}/gemini-app`, { method: 'POST', json: { prompt: arg } });
-        if (S.threadId === target.id) loadDetailSoon();
-        toast('Gemini の回答を保存しました', 'ok');
-      } catch (e) {
-        if ((!target || S.threadId === target.id) && !input.value) input.value = `/gemini ${arg}`;
-        toast(e.message, 'err', 6500);
-      } finally {
-        sending = false;
-        autosize();
-        renderComposer();
-      }
-      return { handled: true };
-    }
-    case 'sh':
-      if (!arg) {
-        ta().value = '/sh ';
-        autosize(); syncSendEnabled(); ta().focus();
-        toast('実行するシェルコマンドを入力してください（例: /sh git status）', 'info');
-        return { handled: true };
-      }
-      await runShellCommand(arg);
-      return { handled: true };
-    case 'compact': {
-      // Claude Code and Antigravity support native in-place /compact on the active CLI session.
-      const p = t.model_selection?.provider;
-      if (p === 'antigravity' || p === 'claude') {
-        return { handled: false, overrideText: arg ? `/compact ${arg}` : '/compact' };
-      }
-      clearInput();
-      sending = true; syncSendEnabled();
-      try {
-        if (p === 'codex') {
-          // `codex exec resume` would send "/compact" to the model as plain text, so the server
-          // compacts the session through the app-server instead. The thread stays the same.
-          // thread/compact/start takes no instruction, so a custom [方針] is not used.
-          await api(`/api/threads/${t.id}/compact`, { method: 'POST' });
-          toast('会話を圧縮しました', 'ok');
-          await loadDetail(t.id);
-          return { handled: true };
-        }
-        // OpenCode / Mock: compact by forking with an automatic handoff summary.
-        const req = {
-          title: `${cleanTitle(t.title)} (圧縮)`,
-          target_model: S.compose.sel || t.model_selection,
-        };
-        if (arg) req.handoff_summary = arg;
-        const r = await api(`/api/threads/${t.id}/fork`, { method: 'POST', json: req });
-        const nt = r.thread || r;
-        toast('会話を要約して新しいスレッドに圧縮しました', 'ok');
-        await loadThreads();
-        await openThread(nt.id);
-      } catch (e) {
-        toast(`圧縮に失敗: ${e.message}`, 'err');
-      } finally {
-        sending = false; renderComposer();
-      }
-      return { handled: true };
-    }
-    case 'model': {
-      clearInput();
-      if (!arg) { openModelPopover($('#btn-model')); return { handled: true }; }
-      const q = arg.toLowerCase();
-      const all = [];
-      for (const p of S.providers) {
-        for (const m of p.models || []) all.push({ provider: p.provider, id: m.id, label: m.label || m.id });
-      }
-      const exact = all.find((m) => `${m.provider}/${m.id}`.toLowerCase() === q || m.id.toLowerCase() === q || m.label.toLowerCase() === q);
-      const matches = exact ? [exact] : all.filter((m) => `${m.provider}/${m.id} ${m.label}`.toLowerCase().includes(q));
-      if (matches.length === 1) {
-        const m = matches[0];
-        setComposeSel(withEffort({ provider: m.provider, model: m.id }, S.compose.sel?.effort));
-        toast(`モデルを ${m.label} (${provLabel(m.provider)}) に変更しました`, 'ok', 2200);
-      } else {
-        openModelPopover($('#btn-model'), arg);
-      }
-      return { handled: true };
-    }
-    case 'effort': {
-      clearInput();
-      const levels = effortLevels(S.compose.sel);
-      if (!levels.length) { toast('現在のモデルでは Effort を変更できません', 'warn'); return { handled: true }; }
-      const v = arg.toLowerCase();
-      if (!v || !levels.includes(v)) {
-        toast(`Effort を指定してください: ${levels.join(' / ')}（現在: ${S.compose.sel?.effort || 'default'}）`, 'info', 4000);
-        return { handled: true };
-      }
-      setComposeSel({ ...S.compose.sel, effort: v });
-      toast(`Effort を ${v} に変更しました`, 'ok', 2000);
-      return { handled: true };
-    }
-    case 'plan': {
-      clearInput();
-      const cur = t ? t.interaction_mode === 'plan' : S.compose.plan;
-      const v = arg.toLowerCase();
-      const next = v === 'on' || v === 'true' || v === '1' ? true : v === 'off' || v === 'false' || v === '0' ? false : !cur;
-      if (t) await patchPerm(t.id, { interaction_mode: next ? 'plan' : 'default' });
-      else { S.compose.plan = next; renderComposer(); toast(`Plan モードを${next ? '有効' : '無効'}にしました`, 'ok', 2000); }
-      return { handled: true };
-    }
-    case 'mode': {
-      clearInput();
-      if (!arg) { openPopover($('#btn-perm'), composerPerm(), { cls: 'perm-pop', align: 'start' }); return { handled: true }; }
-      const map = {
-        approval: 'approval-required', 'approval-required': 'approval-required', default: 'approval-required',
-        auto: 'auto-accept-edits', edit: 'auto-accept-edits', edits: 'auto-accept-edits', 'auto-accept-edits': 'auto-accept-edits',
-        full: 'full-access', 'full-access': 'full-access',
-      };
-      const next = map[arg.toLowerCase()];
-      if (!next) { toast('権限モード: approval-required / auto-accept-edits / full-access', 'warn', 4000); return { handled: true }; }
-      if (t) await patchPerm(t.id, { runtime_mode: next });
-      else { S.compose.mode = next; renderComposer(); toast(`実行権限を「${MODE_LABEL[next]}」に変更しました`, 'ok', 2000); }
-      return { handled: true };
-    }
-    case 'settings':
-      clearInput();
-      settingsDialog();
-      return { handled: true };
-    case 'diff': {
-      clearInput();
-      const v = arg.toLowerCase();
-      if (v === 'latest' || v === 'all') {
-        S.diffScope = v;
-        ls.set('t3.diffScope', v);
-        setRail('diff');
-        loadDiff();
-      } else {
-        toggleDiff();
-      }
-      return { handled: true };
-    }
-    case 'context':
-      clearInput();
-      toggleContext();
-      return { handled: true };
-    case 'stop':
-      clearInput();
-      if (isBusy(t.status)) await interrupt();
-      else toast('実行中のターンはありません', 'info', 2000);
-      return { handled: true };
-    case 'fork':
-      clearInput();
-      if (arg) {
-        try {
-          const r = await api(`/api/threads/${t.id}/fork`, { method: 'POST', json: { title: arg, target_model: S.compose.sel || t.model_selection } });
-          const nt = r.thread || r;
-          toast('分岐しました', 'ok');
-          await loadThreads();
-          await openThread(nt.id);
-        } catch (e) { toast(`分岐に失敗: ${e.message}`, 'err'); }
-      } else {
-        forkDialog();
-      }
-      return { handled: true };
-    case 'delegate':
-      clearInput();
-      delegateDialog(arg);
-      return { handled: true };
-    case 'title':
-      if (!arg) {
-        ta().value = '/title ';
-        autosize(); syncSendEnabled(); ta().focus();
-        toast('新しいタイトルを入力してください', 'info');
-        return { handled: true };
-      }
-      clearInput();
-      await patchThread(t.id, { title: arg });
-      toast('タイトルを変更しました', 'ok', 2000);
-      return { handled: true };
-    case 'pin':
-      clearInput();
-      await patchThread(t.id, { pinned: !t.pinned });
-      toast(t.pinned ? 'ピン留めを解除しました' : 'ピン留めしました', 'ok', 1800);
-      return { handled: true };
-    case 'archive':
-      clearInput();
-      await patchThread(t.id, { archived: !t.archived });
-      toast(t.archived ? 'アーカイブを解除しました' : 'アーカイブしました', 'ok', 1800);
-      return { handled: true };
-    case 'export':
-      clearInput();
-      downloadThreadMarkdown(t);
-      return { handled: true };
-    case 'search':
-      clearInput();
-      searchDialog(arg);
-      return { handled: true };
-    case 'usage':
-      clearInput();
-      usageDialog();
-      return { handled: true };
-    case 'monitor':
-      clearInput();
-      monitorDialog();
-      return { handled: true };
-    case 'limits':
-      clearInput();
-      usageDialog({ metric: 'limits' });
-      return { handled: true };
-    case 'theme': {
-      clearInput();
-      if (!arg) { themeMenu($('#btn-theme')); return { handled: true }; }
-      const q = arg.toLowerCase();
-      const found = THEMES.find(([id, label]) => id.toLowerCase() === q || label.toLowerCase().includes(q));
-      if (!found) { toast(`テーマ: ${THEMES.map(([id]) => id).join(' / ')}`, 'warn', 4000); return { handled: true }; }
-      setTheme(found[0]);
-      toast(`テーマを「${found[1]}」に変更しました`, 'ok', 2000);
-      return { handled: true };
-    }
-    default:
-      return { handled: false };
-  }
-}
-
-function autosize() { const el = ta(); el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, Math.max(120, window.innerHeight * 0.36))}px`; }
-
-function removeAtt(a) {
-  S.atts = S.atts.filter((x) => x !== a);
-  for (const d of S.drafts.values()) d.atts = d.atts.filter((x) => x !== a);
-  if (a.local) URL.revokeObjectURL(a.local);
-  renderAtts();
-}
-function renderAtts() {
-  const box = $('#att-chips');
-  box.hidden = !S.atts.length;
-  box.replaceChildren(...S.atts.map((a) => h('span', { class: `achip${a.uploading ? ' up' : ''}`, title: a.name },
-    a.local ? h('img', { src: a.local, alt: '' }) : iconEl('file', 'aicon'),
-    h('span', { class: 'meta' }, h('span', { class: 'n', text: a.name }), h('small', { text: a.uploading ? 'アップロード中…' : fmtBytes(a.size) })),
-    ibtn('close', `${a.name} を削除`, () => removeAtt(a), 'xs'))));
-  syncSendEnabled();
-}
-
-async function addFiles(files) {
-  for (const f of files) {
-    const a = { name: f.name || 'clipboard.png', size: f.size, mime: f.type, uploading: true, id: null, local: /^image\//.test(f.type) ? URL.createObjectURL(f) : null };
-    S.atts = [...S.atts, a]; renderAtts();
-    const fd = new FormData();
-    fd.append('file', f, a.name);
-    if (S.threadId) fd.append('thread_id', S.threadId);
-    try {
-      const res = await api('/api/attachments', { method: 'POST', form: fd });
-      a.id = res.id; a.uploading = false;
-    } catch (e) {
-      removeAtt(a);
-      toast(`アップロード失敗 (${a.name}): ${e.message}`, 'err');
-    }
-    renderAtts();
-  }
-}
-
-async function send() {
-  if (sending) return;
-  const input = ta();
-  let text = input.value.trim();
-  if (!text && !S.atts.length) return;
-  hideCommandPalette();
-
-  // Direct shell command: `!<command>`
-  const shell = parseShellInput(text);
-  if (shell) {
-    await runShellCommand(shell.command);
-    return;
-  }
-
-  // Local slash commands: `/compact`, `/new`, `/diff`, `/model`, `/sh`, `/help`, etc.
-  const slash = parseSlashInput(text);
-  if (slash) {
-    const res = await executeSlashCommand(slash);
-    if (res.handled) return;
-    if (res.overrideText) text = res.overrideText;
-  }
-
-  if (S.atts.some((a) => a.uploading)) { toast('添付のアップロード完了を待っています…'); return; }
-  let t = curThread();
-  if (S.threadId && !t) return; // still loading
-  if (!t && !projectById(S.projectId)) { toast('先にプロジェクトを追加してください', 'err'); projectDialog(); return; }
-  const sel = { ...S.compose.sel };
-  if (!sel.model) { toast('モデルを選択してください', 'err'); openModelPopover($('#btn-model')); return; }
-  const atts = S.atts.slice();
-  sending = true; syncSendEnabled();
-  try {
-    if (!t) {
-      try {
-        t = await createThread({
-          title: oneLine(text.replace(/^[\s#>*`-]+/, ''), 40) || '新規スレッド', model_selection: sel, runtime_mode: S.compose.mode,
-          interaction_mode: S.compose.plan ? 'plan' : 'default', isolation: S.compose.isolation, base_ref: S.compose.baseRef.trim(),
-        });
-      } catch (e) { toast(`スレッド作成に失敗: ${e.message}`, 'err'); return; }
-      input.value = ''; S.atts = []; S.drafts.delete('new');
-      await openThread(t.id);
-      S.compose.sel = sel;
-    } else { input.value = ''; S.atts = []; }
-    autosize(); renderAtts();
-    const busy = isBusy(curThread()?.id === t.id ? curThread().status : t.status);
-    const body = { prompt: text };
-    if (busy) body.behavior = S.behavior;
-    if (atts.length) body.attachment_ids = atts.map((a) => a.id);
-    if (!sameSel(sel, t.model_selection)) body.model_selection = sel.provider === t.model_selection?.provider && t.model_selection.agent ? { ...sel, agent: t.model_selection.agent } : sel;
-    const key = String(Date.now());
-    const opt = { key, threadId: t.id, text: text || `📎 ${atts.length}件の添付` };
-    S.optimistic.push(opt);
-    if (S.threadId === t.id) { $('#timeline .blank')?.remove(); $('#live')?.before(optimisticEl(opt)); scrollBottom(true); }
-    try {
-      await api(`/api/threads/${t.id}/messages`, { method: 'POST', json: body });
-      atts.forEach((a) => { if (a.local) URL.revokeObjectURL(a.local); });
-      loadDetailSoon();
-      if (SWARM_COMMAND.test(text)) loadSwarm(t.id);
-    } catch (e) {
-      S.optimistic = S.optimistic.filter((o) => o.key !== key);
-      $(`[data-opt="${key}"]`)?.remove();
-      if (S.threadId === t.id) { input.value = text; S.atts = atts; autosize(); renderAtts(); } else S.drafts.set(t.id, { text, atts });
-      toast(`送信に失敗: ${e.message}`, 'err');
-    }
-  } finally { sending = false; renderComposer(); }
-}
-
-async function createThread(o) {
-  const body = {
-    project_id: S.projectId, title: o.title || '新規スレッド', model_selection: o.model_selection,
-    runtime_mode: o.runtime_mode || 'approval-required', interaction_mode: o.interaction_mode || 'default',
-    isolation: o.isolation || 'shared', base_ref: o.base_ref || null,
-  };
-  const r = await api('/api/threads', { method: 'POST', json: body });
-  const t = r.thread || r;
-  S.threads.unshift(t);
-  renderSidebarSoon();
-  return t;
-}
+const composerShell = createComposerShell({
+  state: S,
+  api,
+  curThread,
+  projectById,
+  workspaceMetaFor,
+  modelLabel,
+  effortLevels,
+  withEffort,
+  sameSel,
+  setComposeSel,
+  composerPerm,
+  patchPerm,
+  patchThread,
+  openPopover,
+  openModal,
+  openModelPopover,
+  projectDialog,
+  settingsDialog,
+  forkDialog,
+  delegateDialog,
+  searchDialog,
+  usageDialog,
+  monitorDialog,
+  themeMenu,
+  setTheme,
+  goHome,
+  openThread,
+  loadThreads,
+  loadDetail,
+  loadDetailSoon,
+  refreshDiffSoon: () => refreshDiffSoon(),
+  renderSidebarSoon,
+  loadSwarm: (...args) => loadSwarm(...args),
+  setRail: (...args) => setRail(...args),
+  loadDiff: (...args) => loadDiff(...args),
+  toggleDiff: () => toggleDiff(),
+  toggleContext: () => toggleContext(),
+  syncLimitAlert,
+  renderContextMeters: () => renderContextMeters(),
+  scrollBottom,
+  optimisticEl,
+  badge,
+  outputBlock,
+  interrupt,
+  downloadThreadMarkdown,
+  copyThreadMarkdown,
+});
+const {
+  ta,
+  autosize,
+  stashDraft,
+  restoreDraft,
+  renderComposer,
+  syncSendEnabled,
+  renderQueueStrip,
+  insertSwarmCommand,
+  hideCommandPalette,
+  shellAppendChunk,
+  shellFinish,
+  focusSlashPalette,
+  wireComposer,
+} = composerShell;
 
 async function interrupt() {
   const t = curThread(); if (!t) return;
@@ -3263,7 +2517,6 @@ function wire() {
   const permPop = (e) => openPopover(e.currentTarget, composerPerm(), { cls: 'perm-pop', align: 'start' });
   $('#btn-perm').onclick = permPop;
   $('#btn-plan-chip').onclick = permPop;
-  $$('#behavior button').forEach((b) => { b.onclick = () => { S.behavior = b.dataset.b; ls.set('t3.behavior', S.behavior); renderComposer(); }; });
 
   // keep pinned to the bottom when layout changes (approval banner, composer growth, late image loads)
   if (typeof ResizeObserver === 'function') {
@@ -3280,73 +2533,7 @@ function wire() {
 
   // composer
   $('#swarm-hint').after(h('div', { id: 'limit-alert', class: 'limit-alert', role: 'status' }));
-  const input = ta();
-  input.addEventListener('input', () => { cmdDismissed = false; autosize(); syncSendEnabled(); });
-  input.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return; // never act while IME is composing
-    if (cmdMenu && cmdMenu.items.length) {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        const next = cmdMenu.index < 0
-          ? (e.key === 'ArrowDown' ? 0 : cmdMenu.items.length - 1)
-          : cmdMenu.index + (e.key === 'ArrowDown' ? 1 : -1);
-        moveCommandSelection(next);
-        return;
-      }
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        const idx = cmdMenu.index < 0 ? 0 : cmdMenu.index;
-        applyCommandChoice(cmdMenu.items[idx], { execute: false });
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        cmdDismissed = true;
-        hideCommandPalette();
-        return;
-      }
-      if (e.key === 'Enter' && !e.shiftKey && !e.altKey && cmdMenu.index >= 0) {
-        if (isCoarse() && !(e.metaKey || e.ctrlKey)) return;
-        e.preventDefault();
-        const choice = cmdMenu.items[cmdMenu.index];
-        applyCommandChoice(choice, { execute: choice.execute });
-        return;
-      }
-    }
-    if (e.key !== 'Enter') return;
-    if (e.shiftKey || e.altKey) return;
-    if (isCoarse() && !(e.metaKey || e.ctrlKey)) return; // phones: Enter = newline, use the send button
-    e.preventDefault(); send();
-  });
-  document.addEventListener('pointerdown', (e) => {
-    if (cmdMenu && !$('#composer').contains(e.target)) hideCommandPalette();
-  }, true);
-  input.addEventListener('paste', (e) => {
-    const files = [...(e.clipboardData?.files || [])];
-    if (files.length) { e.preventDefault(); addFiles(files); }
-  });
-  $('#composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
-  $('#composer').addEventListener('mousedown', (e) => { if (e.target.id === 'composer' || e.target.classList.contains('cbar')) { e.preventDefault(); input.focus(); } });
-  $('#btn-attach').onclick = () => $('#file-input').click();
-  $('#file-input').onchange = (e) => { addFiles([...e.target.files]); e.target.value = ''; };
-
-  // drag & drop anywhere on the main column
-  const main = $('#main'); const hint = $('#drop-hint');
-  const hasFiles = (e) => !!e.dataTransfer?.types?.includes('Files');
-  let hideHint = null;
-  addEventListener('dragover', (e) => {
-    if (!hasFiles(e)) return;
-    e.preventDefault(); // never let a stray drop navigate away from the app
-    const inside = main.contains(e.target) && !$('dialog[open]');
-    e.dataTransfer.dropEffect = inside ? 'copy' : 'none';
-    hint.hidden = !inside;
-    clearTimeout(hideHint); hideHint = setTimeout(() => { hint.hidden = true; }, 160);
-  });
-  addEventListener('drop', (e) => {
-    if (!hasFiles(e)) return;
-    e.preventDefault(); hint.hidden = true;
-    if (main.contains(e.target) && e.dataTransfer.files.length) addFiles([...e.dataTransfer.files]);
-  });
+  wireComposer();
 
   // Markdown chips and code block copy (delegated; work for every rendered Markdown)
   document.addEventListener('click', async (e) => {
@@ -3389,14 +2576,7 @@ function wire() {
     }
     if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !typing && !getPopover() && !$('dialog[open]')) {
       e.preventDefault();
-      const inp = ta();
-      inp.focus();
-      if (!inp.value) {
-        inp.value = '/';
-        cmdDismissed = false;
-        autosize(); syncSendEnabled();
-        inp.setSelectionRange(1, 1);
-      }
+      focusSlashPalette();
       return;
     }
     // Alt+S (⌥S types "ß" on macOS, so match the physical key)
