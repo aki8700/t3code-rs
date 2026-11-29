@@ -782,6 +782,8 @@ const timelineView = createTimelineView({
   loadOlder: (...args) => loadOlder(...args),
 });
 const {
+  badge,
+  outputBlock,
   tl,
   scroller,
   nearBottom,
@@ -1080,21 +1082,6 @@ async function runShellCommandSync(t, project, cmd, label) {
 }
 
 // ── ライブシェル出力カード（Tier 4 Item 3） ──
-const shellBadge = (text, kind = '', title) => h('span', { class: `sbadge ${kind}`, text, title });
-function shellOutputBlock(text) {
-  const s = String(text ?? '');
-  const pre = (value, max = 40000) => {
-    const el = h('div', { class: 'outbox' }, h('pre', { text: value.length > max ? `${value.slice(0, max)}\n… （表示は先頭 ${fmtNum(max)} 文字。コピーで全文）` : value }));
-    el.append(ibtn('copy', 'コピー', () => copyText(s), 'xs ocopy'));
-    return el;
-  };
-  const lines = s.split('\n');
-  if (s.length <= 3000 && lines.length <= 40) return pre(s);
-  const preview = lines.slice(0, 40).join('\n').slice(0, 3000);
-  const box = h('div', { class: 'out-trunc' }, pre(`${preview}\n…`));
-  box.append(h('button', { type: 'button', class: 'btn xs out-more', text: `すべて表示（${fmtNum(s.length)} 文字・${fmtNum(lines.length)} 行）`, onclick: () => box.replaceChildren(pre(s, 200000)) }));
-  return box;
-}
 const liveShells = new Map(); // exec_id -> { execId, threadId, command, el, out, status, stopBtn, chars }
 const SHELL_LIVE_MAX_CHARS = 200000;
 
@@ -1152,10 +1139,10 @@ function shellFinish(m) {
   }
   s.el.classList.add('done');
   s.status.replaceChildren(
-    m.timed_out ? shellBadge('timeout', 'bad') : shellBadge(`exit ${m.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
-    shellBadge(fmtDur(m.duration_ms)),
-    m.truncated ? shellBadge('一部省略', 'warn') : null,
-    m.cancelled ? shellBadge('キャンセル済み', 'warn') : null,
+    m.timed_out ? badge('timeout', 'bad') : badge(`exit ${m.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
+    badge(fmtDur(m.duration_ms)),
+    m.truncated ? badge('一部省略', 'warn') : null,
+    m.cancelled ? badge('キャンセル済み', 'warn') : null,
   );
   s.stopBtn.replaceWith(h('button', {
     type: 'button', class: 'btn xs', text: '閉じる',
@@ -1169,9 +1156,9 @@ function shellResultDialog(res) {
   const bad = res.timed_out || (res.exit_code != null && res.exit_code !== 0);
   openModal('シェル実行結果', (body, close) => {
     const badges = [
-      res.timed_out ? shellBadge('timeout', 'bad') : shellBadge(`exit ${res.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
-      shellBadge(fmtDur(res.duration_ms)),
-      res.truncated ? shellBadge('一部省略', 'warn') : null,
+      res.timed_out ? badge('timeout', 'bad') : badge(`exit ${res.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
+      badge(fmtDur(res.duration_ms)),
+      res.truncated ? badge('一部省略', 'warn') : null,
     ].filter(Boolean);
     body.append(
       h('div', { class: 'shell-res' },
@@ -1179,7 +1166,7 @@ function shellResultDialog(res) {
           h('code', { class: 'shell-res-cmd', text: `$ ${res.command}` }),
           h('div', { class: 'shell-res-badges' }, badges)),
         h('div', { class: 'muted mono shell-res-cwd', text: res.cwd }),
-        out ? shellOutputBlock(out) : h('div', { class: 'muted', text: '出力はありません' }),
+        out ? outputBlock(out) : h('div', { class: 'muted', text: '出力はありません' }),
         h('div', { class: 'actions' },
           h('button', { type: 'button', class: 'btn sm', text: '出力をコピー', onclick: () => copyText(out || `$ ${res.command}`, 'コピーしました') }),
           h('button', {
