@@ -27,7 +27,7 @@ import {
   getPaletteSuggestions, loadShellHistory, pushShellHistory,
 } from './js/commands.js';
 import {
-  createGenerationFence, createDeltaCoalescer, createNotificationGate, createSeqTracker,
+  createGenerationFence, createNotificationGate,
 } from './js/ui-guards.js';
 import {
   threadCmp, buildTree, treeHas, orderProjects, threadsForProject, visibleProjectTree,
@@ -37,6 +37,7 @@ import {
 import { createSwarmPanel } from './js/swarm-panel.js';
 import { ApiError, createApiClient } from './js/api-client.js';
 import { createOverlays } from './js/ui-overlays.js';
+import { createWsClient } from './js/ws-client.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -94,8 +95,6 @@ const S = {
 // Wave 1 (P0-2 / P1-2 / P1-3): pure guards from web/js/ui-guards.js; app.js only wires them in.
 const uiFence = createGenerationFence();
 const notifyGate = createNotificationGate();
-// Wave 2 (P0-1): monotonic server seq tracker; handleWs() resyncs on a gap (see below).
-const seqTracker = createSeqTracker();
 
 const threadById = (id) => S.threads.find((t) => t.id === id) || (S.detail?.thread?.id === id ? S.detail.thread : null)
   || S.detail?.children?.find((t) => t.id === id) || null;
@@ -4345,6 +4344,42 @@ function diffCommitForm(t) {
   }, inp, btn);
 }
 
+// ───────────────────────── WebSocket ─────────────────────────
+function setConn(kind, text) {
+  const c = $('#conn');
+  c.className = `conn ${kind}`;
+  c.title = text;
+  $('#conn-text').textContent = text;
+}
+
+const wsClient = createWsClient({
+  state: S,
+  getCoordinatorThreadId: () => curBoard()?.coordinator_thread_id,
+  onEvent: (m) => handleWs(m),
+  onStatus: setConn,
+  onOpen: () => {
+    renderStatPill();
+    // catch up on anything missed while disconnected
+    loadThreadsSoon();
+    if (S.threadId) { loadDetailSoon(); loadSwarm(S.threadId); }
+  },
+  onClose: () => renderStatPill(),
+  onResync: () => { loadDetailSoon(); loadThreadsSoon(); },
+  onMessageError: (e) => console.error('ws handler', e),
+  onDeltaFlush: (chunks) => {
+    let touchedCurrent = false;
+    for (const c of chunks) {
+      let live = S.live.get(c.threadId);
+      if (!live) { live = { runId: c.runId, assistant: '', reasoning: '' }; S.live.set(c.threadId, live); }
+      const key = c.channel === 'reasoning' ? 'reasoning' : 'assistant';
+      live[key] = (live[key] + c.text).slice(-200000);
+      if (c.threadId === S.threadId) touchedCurrent = true;
+    }
+    if (touchedCurrent) { S.stick = nearBottom() || S.stick; renderLive(); }
+  },
+});
+const { connectWs, wsSend, syncSubscriptions, wireWsListeners, deltaCoalescer } = wsClient;
+
 // ───────────────────────── swarm board ─────────────────────────
 const swarmPanel = createSwarmPanel({
   state: S, api, ui: { $, $$, h, ibtn, fmtAgo, provDot, provLabel, toast }, isMac: IS_MAC, openThread, setRail, shownRail, syncSubscriptions,
@@ -4359,58 +4394,6 @@ const toggleSwarm = () => swarmPanel.toggle();
 const closeSwarm = () => swarmPanel.close();
 const wireSwarm = () => swarmPanel.wire();
 const tickSwarmTimes = () => swarmPanel.tickTimes();
-
-// ───────────────────────── WebSocket ─────────────────────────
-let backoff = 500; let reconnectTimer = null; let pingTimer = null;
-
-function setConn(kind, text) {
-  const c = $('#conn');
-  c.className = `conn ${kind}`;
-  c.title = text;
-  $('#conn-text').textContent = text;
-}
-function wsSend(obj) { if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(JSON.stringify(obj)); }
-
-function syncSubscriptions() {
-  const want = new Set();
-  if (S.threadId) want.add(S.threadId);
-  const coordinator = curBoard()?.coordinator_thread_id;
-  if (coordinator) want.add(coordinator);
-  for (const t of S.threads) if (isBusy(t.status)) want.add(t.id);
-  if (!S.wsOk) return;
-  for (const id of want) if (!S.subscribed.has(id)) { wsSend({ type: 'subscribe', thread_id: id }); S.subscribed.add(id); }
-  for (const id of [...S.subscribed]) if (!want.has(id)) { wsSend({ type: 'unsubscribe', thread_id: id }); S.subscribed.delete(id); }
-}
-
-function connectWs() {
-  clearTimeout(reconnectTimer);
-  if (S.ws && (S.ws.readyState === WebSocket.OPEN || S.ws.readyState === WebSocket.CONNECTING)) return;
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  let ws;
-  try { ws = new WebSocket(`${proto}://${location.host}/ws${S.token ? `?token=${encodeURIComponent(S.token)}` : ''}`); } catch { scheduleReconnect(); return; }
-  S.ws = ws;
-  setConn('retry', '接続中…');
-  ws.onopen = () => {
-    S.wsOk = true; backoff = 500; S.subscribed.clear();
-    setConn('ok', S.meta ? `接続済み · v${S.meta.version}` : '接続済み');
-    renderStatPill();
-    syncSubscriptions();
-    clearInterval(pingTimer);
-    pingTimer = setInterval(() => wsSend({ type: 'ping' }), 25000);
-    // catch up on anything missed while disconnected
-    loadThreadsSoon(); if (S.threadId) { loadDetailSoon(); loadSwarm(S.threadId); }
-  };
-  ws.onmessage = (ev) => { let m; try { m = JSON.parse(ev.data); } catch { return; } try { handleWs(m); } catch (e) { console.error('ws handler', e); } };
-  ws.onclose = () => { S.wsOk = false; S.subscribed.clear(); clearInterval(pingTimer); setConn('retry', `再接続中… (${(backoff / 1000).toFixed(1)}s)`); renderStatPill(); scheduleReconnect(); };
-  ws.onerror = () => { try { ws.close(); } catch { /* noop */ } };
-}
-function scheduleReconnect() {
-  clearTimeout(reconnectTimer);
-  reconnectTimer = setTimeout(connectWs, backoff + Math.random() * 250);
-  backoff = Math.min(backoff * 1.7, 10000);
-}
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !S.wsOk) { backoff = 500; connectWs(); } });
-addEventListener('online', () => { backoff = 500; connectWs(); });
 
 function setThreadStatus(id, status) {
   const t = S.threads.find((x) => x.id === id);
@@ -4442,29 +4425,8 @@ async function notifyRunOutcome(title, threadId, followup = false) {
   if (!t?.parent_thread_id || t.relationship === 'fork') notifyUser(title, cleanTitle(t?.title) || threadId, threadId, `run:${title}`);
 }
 
-// P1-2: WS deltas are buffered and applied once per animation frame.
-const deltaCoalescer = createDeltaCoalescer(
-  (cb) => requestAnimationFrame(cb),
-  (chunks) => {
-    let touchedCurrent = false;
-    for (const c of chunks) {
-      let live = S.live.get(c.threadId);
-      if (!live) { live = { runId: c.runId, assistant: '', reasoning: '' }; S.live.set(c.threadId, live); }
-      const key = c.channel === 'reasoning' ? 'reasoning' : 'assistant';
-      live[key] = (live[key] + c.text).slice(-200000);
-      if (c.threadId === S.threadId) touchedCurrent = true;
-    }
-    if (touchedCurrent) { S.stick = nearBottom() || S.stick; renderLive(); }
-  },
-);
-
 function handleWs(m) {
   const cur = S.threadId;
-  // Wave 2 (P0-1): track the monotonic server seq; a gap or an explicit
-  // events_lost means messages were dropped, so resync (debounced by *Soon).
-  // Messages without a seq (legacy events) are ignored by observe().
-  if (m.type === 'hello') seqTracker.reset();
-  else if (m.type === 'events_lost' || seqTracker.observe(m.seq).gap) { loadDetailSoon(); loadThreadsSoon(); }
   switch (m.type) {
     case 'hello':
       if (S.meta) S.meta.version = m.server_version;
@@ -4630,6 +4592,7 @@ function toggleSidebar() {
 function wire() {
   wireDesktop();
   wireOverlayListeners();
+  wireWsListeners();
   hydrateIcons();
   applyTheme();
   $$('[data-kbd]').forEach((el) => { el.title = `${el.dataset.title} (${kbd(el.dataset.kbd)})`; });
