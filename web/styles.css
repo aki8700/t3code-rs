@@ -334,6 +334,7 @@ textarea.inp { resize: vertical; line-height: 1.6; }
 .status-pill.s-rate-limited, .status-pill.s-interrupted { background: var(--warning-surface); color: var(--warning); }
 .tb-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .tbtn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--border); color: var(--text-muted); font-size: 12px; font-weight: 500; }
+.task-board-nav { text-decoration: none; }
 .tbtn .ic { width: 14px; height: 14px; }
 .tbtn:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
 .tbtn:disabled { opacity: .45; }

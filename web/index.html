@@ -46,7 +46,7 @@
       </section>
     </div>
     <div class="sb-foot">
-      <a class="foot-row" href="/board" data-icon="split"><span>タスクボード</span></a>
+      <a class="foot-row task-board-nav" href="/board" data-icon="ticket"><span>タスクボード</span></a>
       <button type="button" class="foot-row" id="btn-sb-search" data-icon="search"><span>検索</span><kbd data-kbd-label="K"></kbd></button>
       <button type="button" class="foot-row" id="btn-theme" data-icon="palette" aria-haspopup="true"><span>テーマ</span><small id="theme-name"></small></button>
       <button type="button" class="foot-row usage-row" id="btn-usage" data-icon="chart" aria-haspopup="dialog"><span>使用量</span><small class="usage-pill" id="usage-pill">…</small></button>
@@ -62,6 +62,7 @@
       <button type="button" class="ibtn sb-open" id="btn-sb-open" data-icon="panel" data-kbd="B" data-title="サイドバーを開く" aria-label="サイドバーを開く"></button>
       <div class="tb-title" id="tb-title"></div>
       <div class="tb-actions">
+        <a id="btn-task-board" class="tbtn task-board-nav" href="/board" data-icon="ticket" title="タスクボード" aria-label="タスクボード"><span class="lbl">タスクボード</span></a>
         <button type="button" class="tbtn" id="btn-pause-all" aria-pressed="false" title="実行中のターンを終えてから、自動実行を保留します">一時停止</button>
         <button type="button" class="tbtn" id="btn-children" aria-haspopup="dialog" aria-expanded="false" title="子スレッドの一覧" hidden><span class="lbl">子スレッド</span><b class="n">0</b><span class="caretdown" aria-hidden="true">▾</span></button>
         <button type="button" class="tbtn thread-only" id="btn-fork" data-icon="fork" title="別のプロバイダ／モデルへ文脈ごと分岐 (Fork / Handoff)"><span class="lbl">分岐</span></button>
