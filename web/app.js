@@ -32,9 +32,9 @@ import {
 import {
   threadCmp, buildTree, treeHas, orderProjects, threadsForProject, visibleProjectTree,
   searchTerms, plainSnippet, aroundMatch, groupHits,
-  swarmWorkers, bareName, normalizeBoard, swarmCounts, swarmSummaryText, swarmPillLabel,
   normalizeMonitor, limitsSummaryData, isWorktreeChild,
 } from './js/thread-helpers.js';
+import { createSwarmPanel } from './js/swarm-panel.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -713,9 +713,10 @@ async function openThread(id, { push = true } = {}) {
   if (push) setHash(`#/t/${id}`);
   if (id !== S.threadId) {
     // A newer thread retires every in-flight response for the old one.
-    uiFence.invalidate('detail'); uiFence.invalidate('diff'); uiFence.invalidate('swarm');
+    uiFence.invalidate('detail'); uiFence.invalidate('diff');
     stashDraft();
     S.threadId = id;
+    swarmPanel.activate(id);
     S.detail = null; S.diffStat = null; S.diffData = null; S.diffError = null; S.parentDiff = null;
     diffOpenFiles.clear();
     clearBlobCache();
@@ -4440,247 +4441,19 @@ function diffCommitForm(t) {
 }
 
 // ───────────────────────── swarm board ─────────────────────────
-const SWARM_STATE = { working: '稼働中', waiting: '待機', killed: '終了' };
-const curBoard = () => (S.threadId && S.swarms.get(S.threadId)) || null;
-const swarmOverlay = () => matchMedia('(max-width: 1180px)').matches;
-// bareName / swarmWorkers live in web/js/thread-helpers.js (Wave 2 / G-6).
-
-const swarmPushes = new Map();  // threadId -> count of boards pushed by WS / POST (outdates GETs in flight)
-const swarmKilling = new Set(); // `${board_id}:${name}`
-const swarmDrafts = new Map();  // board_id -> unsent quick post
-let swarmPosting = false;
-let swarmShownBoard = null;     // board_id the panel currently renders
-let swarmRosterSig = '';
-let swarmStick = true;          // the feed follows new posts until the reader scrolls up
-
-// normalizeBoard lives in web/js/thread-helpers.js (Wave 2 / G-6).
-/** Stores a snapshot for one thread. A snapshot older than the cached one (by head_seq) is ignored. */
-function storeSwarm(threadId, board) {
-  const prev = S.swarms.get(threadId);
-  if (board && prev?.board_id === board.board_id && board.head_seq < prev.head_seq) return;
-  if (board) S.swarms.set(threadId, board); else S.swarms.delete(threadId);
-  if (threadId === S.threadId) renderSwarm();
-}
-/** A pushed snapshot belongs to its thread and to every other cached view of the same board. */
-function pushSwarm(threadId, raw) {
-  const board = normalizeBoard(raw);
-  const ids = new Set([threadId]);
-  if (board) for (const [id, b] of S.swarms) if (b.board_id === board.board_id) ids.add(id);
-  for (const id of ids) {
-    swarmPushes.set(id, (swarmPushes.get(id) || 0) + 1);
-    storeSwarm(id, board);
-  }
-}
-async function loadSwarm(threadId, { manual = false } = {}) {
-  const token = uiFence.next('swarm');
-  const pushes = swarmPushes.get(threadId) || 0;
-  try {
-    const r = await api(`/api/threads/${threadId}/swarm`);
-    if (!uiFence.isCurrent('swarm', token) || (swarmPushes.get(threadId) || 0) !== pushes) return;
-    storeSwarm(threadId, normalizeBoard(r));
-  } catch (e) {
-    if (manual) toast(`Swarm ボードを取得できません: ${e.message}`, 'err'); // background fetches stay quiet
-  }
-}
-/** POST returning a snapshot. If something newer was pushed meanwhile, re-reads instead of going backwards. */
-async function postSwarm(path, json) {
-  const threadId = S.threadId;
-  const coordinator = curBoard().coordinator_thread_id;
-  const pushes = swarmPushes.get(threadId) || 0;
-  const next = normalizeBoard(await api(`/api/threads/${coordinator}/swarm/${path}`, { method: 'POST', json }));
-  const raced = (swarmPushes.get(threadId) || 0) !== pushes && next?.head_seq <= (S.swarms.get(threadId)?.head_seq ?? -1);
-  if (!next || raced) loadSwarm(threadId); else pushSwarm(threadId, next);
-}
-
-function renderSwarmPill(b) {
-  const btn = $('#btn-swarm');
-  btn.hidden = !b;
-  if (!b) return;
-  const counts = swarmCounts(b);
-  $('.swarm-count', btn).textContent = String(counts.alive);
-  $('.pulse', btn).hidden = !counts.working;
-  const label = swarmPillLabel(counts, IS_MAC);
-  btn.title = label; btn.setAttribute('aria-label', label);
-}
-
-function swarmCard(b, m) {
-  const name = bareName(m.name);
-  const state = Object.hasOwn(SWARM_STATE, m.state) ? m.state : 'waiting';
-  const here = m.thread_id === S.threadId;
-  const open = ibtn('open', here ? `@${name} のスレッドを表示中` : `@${name} のスレッドを開く`, () => {
-    if (swarmOverlay()) setRail(null); // the overlay would hide the thread that was asked for
-    openThread(m.thread_id);
-  }, 'sm sw-open');
-  open.disabled = !m.thread_id || here;
-  open.dataset.fk = `open:${name}`;
-  const stop = ibtn('stop', state === 'killed' ? `@${name} は終了しています` : `@${name} を停止`, () => confirmKill(name), 'sm sw-stop');
-  stop.disabled = state === 'killed' || swarmKilling.has(`${b.board_id}:${name}`);
-  stop.dataset.fk = `stop:${name}`;
-  return h('li', { class: `sw-card s-${state}`, dataset: { worker: name } },
-    h('div', { class: 'sw-row' },
-      provDot(m.provider, state === 'working' ? 'live' : ''),
-      h('span', { class: 'sw-name', title: `@${name}`, text: `@${name}` }),
-      h('span', { class: `sw-state s-${state}` }, state === 'working' ? h('span', { class: 'pulse', 'aria-hidden': 'true' }) : null, SWARM_STATE[state]),
-      h('span', { class: 'grow' }), open, stop),
-    h('div', { class: 'sw-meta' },
-      h('span', { class: 'sbadge', title: `${provLabel(m.provider)} / ${m.model || ''}`, text: m.model || provLabel(m.provider) }),
-      m.effort ? h('span', { class: 'sbadge', title: 'effort', text: m.effort }) : null,
-      m.role && m.role !== 'worker' ? h('span', { class: 'sbadge zip', text: m.role }) : null));
-}
-
-// in-app dialog: window.confirm is unavailable in some webviews
-function confirmKill(name) {
-  const board = curBoard(); if (!board) return;
-  openModal('ワーカーを停止', (body, close) => {
-    const cancel = h('button', { type: 'button', class: 'btn', text: 'キャンセル', onclick: close });
-    body.append(h('div', { class: 'form' },
-      h('p', { text: `@${name} を停止しますか？ 実行中の作業は中断されます。` }),
-      h('div', { class: 'actions' }, cancel,
-        h('button', { type: 'button', class: 'btn danger-ghost', id: 'btn-swarm-kill-ok', text: '停止する', onclick: () => { close(); killWorker(board.board_id, name); } }))));
-    setTimeout(() => cancel.focus(), 0);
-  }, { cls: 'form-modal' });
-}
-async function killWorker(boardId, name) {
-  if (curBoard()?.board_id !== boardId) return;
-  const key = `${boardId}:${name}`;
-  const redraw = () => { swarmRosterSig = ''; renderSwarm(); };
-  swarmKilling.add(key); redraw();
-  try {
-    await postSwarm(`workers/${encodeURIComponent(name)}/kill`);
-    toast(`@${name} の停止を要求しました`);
-  } catch (e) {
-    toast(`停止に失敗 (@${name}): ${e.message}`, 'err');
-  } finally { swarmKilling.delete(key); redraw(); }
-}
-
-/** Post body as text nodes, with @mentions and [done] wrapped in chips. Never parses HTML. */
-function swarmText(text) {
-  const parts = String(text ?? '').split(/((?<![A-Za-z0-9_.])@[A-Za-z0-9_][A-Za-z0-9_-]*|\[done\])/i);
-  return h('div', { class: 'sw-text' }, parts.map((part, i) => (i % 2
-    ? h('span', { class: part.startsWith('@') ? 'sw-mention' : 'sw-done', text: part })
-    : part)));
-}
-function swarmMessage(b, msg) {
-  const sender = bareName(msg.sender);
-  const member = b.members.find((m) => bareName(m.name) === sender);
-  const kind = sender === 'coordinator' || sender === 'user' ? sender : 'worker';
-  const at = new Date(msg.created_at);
-  return h('article', { class: 'sw-msg', dataset: { seq: String(msg.seq) } },
-    h('div', { class: 'sw-msg-head' },
-      h('span', { class: 'sw-seq', text: `#${msg.seq}` }),
-      h('span', { class: `sw-sender ${kind}` }, member ? provDot(member.provider) : null, h('span', { text: kind === 'worker' ? `@${sender}` : sender })),
-      h('time', { dateTime: String(msg.created_at ?? ''), title: Number.isNaN(at.getTime()) ? '' : at.toLocaleString('ja-JP'), text: fmtAgo(msg.created_at) })),
-    swarmText(msg.text));
-}
-/** Keyed by seq (posts are immutable), so a live update only appends and the log announces just the new ones. */
-function renderSwarmFeed(b) {
-  const feed = $('#swarm-feed');
-  if (b.messages.length) $('.sw-empty', feed)?.remove();
-  const have = new Map($$('.sw-msg', feed).map((el) => [el.dataset.seq, el]));
-  let at = $('.sw-msg', feed);
-  for (const msg of b.messages) {
-    const old = have.get(String(msg.seq));
-    have.delete(String(msg.seq));
-    if (old && old === at) at = at.nextElementSibling;
-    else feed.insertBefore(old || swarmMessage(b, msg), at);
-  }
-  have.forEach((el) => el.remove());
-  if (!b.messages.length && !$('.sw-empty', feed)) feed.append(h('div', { class: 'sw-empty', text: 'まだ投稿がありません' }));
-  if (swarmStick) feed.scrollTop = feed.scrollHeight;
-}
-function tickSwarmTimes() {
-  if ($('#swarm-panel').hidden) return;
-  $$('#swarm-feed time').forEach((el) => { el.textContent = fmtAgo(el.dateTime); });
-}
-
-const syncSwarmSend = () => { $('#btn-swarm-send').disabled = swarmPosting || !$('#swarm-input').value.trim(); };
-
-function renderSwarm() {
-  const b = curBoard();
-  const hadFocus = $('#swarm-panel').contains(document.activeElement);
-  renderSwarmPill(b);
-  renderRail();
-  syncSubscriptions();
-  if (!b) { if (hadFocus) ta().focus(); return; }
-
-  const input = $('#swarm-input');
-  if (swarmShownBoard !== b.board_id) {
-    swarmShownBoard = b.board_id; swarmRosterSig = ''; swarmStick = true;
-    $('#swarm-feed').replaceChildren();
-    input.value = swarmDrafts.get(b.board_id) || '';
-  }
-  const workers = swarmWorkers(b);
-  const counts = swarmCounts(b);
-  const title = $('#swarm-title');
-  title.textContent = b.title || 'Swarm ボード'; title.title = title.textContent;
-  const sum = swarmSummaryText(counts);
-  if ($('#swarm-sum').textContent !== sum) $('#swarm-sum').textContent = sum;
-  $('#swarm-head-seq').textContent = b.head_seq ? `#${b.head_seq}` : '';
-
-  // rebuilt only when a card would look different; keyboard focus stays on the same button
-  const sig = JSON.stringify([S.threadId, workers.map((m) => [m.name, m.thread_id, m.provider, m.model, m.effort, m.state, m.role])]);
-  if (sig !== swarmRosterSig) {
-    swarmRosterSig = sig;
-    const list = $('#swarm-roster');
-    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.fk : null;
-    list.replaceChildren(...(workers.length ? workers.map((m) => swarmCard(b, m)) : [h('li', { class: 'sw-empty', text: 'ワーカーはまだいません' })]));
-    if (focused) ($(`[data-fk="${CSS.escape(focused)}"]:not(:disabled)`, list) || $('#btn-swarm-close')).focus();
-  }
-  renderSwarmFeed(b);
-  syncSwarmSend();
-}
-
-function toggleSwarm() {
-  if (!curBoard()) { toast('このスレッドには Swarm ボードがありません。/swarm で起動できます'); return; }
-  if (shownRail() === 'swarm') { closeSwarm(); return; }
-  closePopover(); closeDrawer();
-  setRail('swarm');
-  if (swarmOverlay()) $('#btn-swarm-close').focus();
-}
-function closeSwarm() {
-  const hadFocus = $('#swarm-panel').contains(document.activeElement);
-  setRail(null);
-  if (hadFocus) $('#btn-swarm').focus();
-}
-
-function insertMention(name) {
-  const input = $('#swarm-input');
-  const before = input.value.slice(0, input.selectionStart);
-  const after = input.value.slice(input.selectionEnd);
-  const token = `${before && !/\s$/.test(before) ? ' ' : ''}@${name}${/^\s/.test(after) ? '' : ' '}`;
-  input.value = before + token + after;
-  input.focus();
-  input.setSelectionRange(before.length + token.length, before.length + token.length);
-  input.dispatchEvent(new Event('input'));
-}
-async function sendSwarmPost() {
-  const input = $('#swarm-input');
-  const text = input.value.trim();
-  const board = curBoard();
-  if (!text || !board || swarmPosting) return;
-  swarmPosting = true; swarmStick = true; syncSwarmSend();
-  try {
-    await postSwarm('messages', { text });
-    if (swarmDrafts.get(board.board_id)?.trim() === text) swarmDrafts.delete(board.board_id);
-    if (swarmShownBoard === board.board_id && input.value.trim() === text) input.value = '';
-  } catch (e) {
-    toast(`投稿に失敗: ${e.message}`, 'err'); // the text stays in the input
-  } finally { swarmPosting = false; syncSwarmSend(); }
-}
-
-function wireSwarm() {
-  $('#btn-swarm').onclick = toggleSwarm;
-  $('#btn-swarm-close').onclick = closeSwarm;
-  $('#btn-swarm-refresh').onclick = () => { if (S.threadId) loadSwarm(S.threadId, { manual: true }); };
-  $$('.sw-chip').forEach((b) => { b.onclick = () => insertMention(b.dataset.mention); });
-  const input = $('#swarm-input');
-  input.addEventListener('input', () => { if (swarmShownBoard) swarmDrafts.set(swarmShownBoard, input.value); syncSwarmSend(); });
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) e.preventDefault(); });
-  $('#swarm-post').addEventListener('submit', (e) => { e.preventDefault(); sendSwarmPost(); });
-  const feed = $('#swarm-feed');
-  feed.addEventListener('scroll', () => { if (feed.clientHeight) swarmStick = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60; }, { passive: true });
-  if (typeof ResizeObserver === 'function') new ResizeObserver(() => { if (swarmStick) feed.scrollTop = feed.scrollHeight; }).observe(feed);
-}
+const swarmPanel = createSwarmPanel({
+  state: S, api, ui: { $, $$, h, ibtn, fmtAgo, provDot, provLabel, toast }, isMac: IS_MAC, openThread, setRail, shownRail, syncSubscriptions,
+  renderRail, closePopover, closeDrawer, openModal, focusComposer: () => ta().focus(),
+  overlay: () => matchMedia('(max-width: 1180px)').matches,
+});
+const curBoard = () => swarmPanel.curBoard();
+const renderSwarm = () => swarmPanel.render();
+const loadSwarm = (...args) => swarmPanel.load(...args);
+const pushSwarm = (...args) => swarmPanel.push(...args);
+const toggleSwarm = () => swarmPanel.toggle();
+const closeSwarm = () => swarmPanel.close();
+const wireSwarm = () => swarmPanel.wire();
+const tickSwarmTimes = () => swarmPanel.tickTimes();
 
 // ───────────────────────── WebSocket ─────────────────────────
 let backoff = 500; let reconnectTimer = null; let pingTimer = null;

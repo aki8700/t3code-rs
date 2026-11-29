@@ -1,0 +1,65 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createSwarmPanel } from './swarm-panel.js';
+
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((yes) => { resolve = yes; });
+  return { promise, resolve };
+};
+const board = (id, seq) => ({ board_id: id, head_seq: seq, members: [], messages: [] });
+function panelFor(state, api) {
+  const noop = () => {};
+  return createSwarmPanel({
+    state, api, ui: {}, renderUi: noop, isMac: false,
+    openThread: noop, setRail: noop, shownRail: () => null, syncSubscriptions: noop,
+    renderRail: noop, closePopover: noop, closeDrawer: noop, openModal: noop,
+    focusComposer: noop, overlay: () => false,
+  });
+}
+
+describe('SwarmPanel request freshness', () => {
+  it('drops a GET response after switching to another thread', async () => {
+    const pending = deferred();
+    const state = { threadId: 'thread-a', swarms: new Map() };
+    const panel = panelFor(state, () => pending.promise);
+    const request = panel.load('thread-a');
+
+    state.threadId = 'thread-b';
+    panel.activate('thread-b');
+    pending.resolve(board('board-a', 1));
+    await request;
+
+    assert.equal(state.swarms.has('thread-a'), false);
+  });
+
+  it('keeps the newest GET when two refreshes resolve out of order', async () => {
+    const first = deferred();
+    const second = deferred();
+    const replies = [first, second];
+    const state = { threadId: 'thread-a', swarms: new Map() };
+    const panel = panelFor(state, () => replies.shift().promise);
+    const oldRequest = panel.load('thread-a');
+    const newRequest = panel.load('thread-a');
+
+    second.resolve(board('board-a', 9));
+    await newRequest;
+    first.resolve(board('board-a', 4));
+    await oldRequest;
+
+    assert.equal(state.swarms.get('thread-a').head_seq, 9);
+  });
+
+  it('ignores a GET superseded by a WebSocket snapshot', async () => {
+    const pending = deferred();
+    const state = { threadId: 'thread-a', swarms: new Map() };
+    const panel = panelFor(state, () => pending.promise);
+    const request = panel.load('thread-a');
+
+    panel.push('thread-a', board('board-a', 12));
+    pending.resolve(board('board-a', 8));
+    await request;
+
+    assert.equal(state.swarms.get('thread-a').head_seq, 12);
+  });
+});
