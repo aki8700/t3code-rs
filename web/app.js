@@ -17,6 +17,8 @@ import {
   fileEntries, changedFiles, patchLines, latestTurnChangedPaths, filterDiffFilesByPaths,
 } from './js/patch.js';
 import { wireRailResizer } from './js/rail.js';
+import { createFinishedHistory } from './js/timeline-history.js';
+import { createLiveTail } from './js/live-tail.js';
 import {
   CTX_SOURCE_LABEL, CTX_KIND_META, fallbackContextWindow, contextRingSvg, setContextRing, ctxSection,
 } from './js/context-ui.js';
@@ -1368,37 +1370,16 @@ function workFold(items, durationMs) {
 const isRunDone = (run, fallback) => (run ? !['queued', 'running', 'waiting-for-children', 'rate-limited'].includes(run.status) : fallback);
 
 /** Renders one finished stretch: user message(s) → work fold → final answer → trailing notes. */
-function appendFinished(items, group, durationMs) {
-  if (items.length === 1 && items[0].payload?.source === 'gemini_app') {
-    appendItem(items[0], group);
-    return;
-  }
-  const chunks = [{ users: [], rest: [] }];
-  for (const it of items) {
-    let c = chunks.at(-1);
-    if (it.kind === 'user_message') {
-      if (c.rest.length) { c = { users: [], rest: [] }; chunks.push(c); }
-      c.users.push(it);
-    } else c.rest.push(it);
-  }
-  for (const { users, rest } of chunks) {
-    users.forEach((it) => appendItem(it, group));
-    const final = rest.findLast((it) => it.kind === 'assistant_message');
-    const tail = []; const inner = [];
-    for (const it of rest) {
-      if (it === final) continue;
-      const type = noticeType(it);
-      if (type === 'checkpoint') { if (fileEntries(it.payload).length) tail.push(it); } else if (it.kind === 'system_notice' && !SEARCH_NOTICES.has(type) && isErrorNotice(it.payload)) tail.push(it); else inner.push(it);
-    }
-    const worked = inner.some((it) => it.kind !== 'assistant_message' && (it.kind !== 'system_notice' || isStep(it)));
-    if (!worked) { rest.forEach((it) => appendItem(it, group)); continue; }
-    const fold = workFold(inner, chunks.length === 1 ? durationMs : null);
-    if (inner.some((it) => keepOpen.has(it.id))) { fold.build(); fold.open = true; }
-    group.append(fold);
-    if (final) appendItem(final, group);
-    tail.forEach((it) => appendItem(it, group));
-  }
-}
+const appendFinished = createFinishedHistory({
+  appendItem,
+  workFold,
+  noticeType,
+  searchNotices: SEARCH_NOTICES,
+  fileEntries,
+  isStep,
+  isErrorNotice,
+  isKeptOpen: (id) => keepOpen.has(id),
+});
 
 // ── messages ──
 /** Rough visual line count, so that long prompts fold without forcing a layout. */
@@ -1681,67 +1662,14 @@ function renderKeepingAnchor() {
 
 function optimisticEl(o) { return h('div', { class: 'msg user pending', dataset: { opt: o.key } }, userBubble(o.text, `opt:${o.key}`)); }
 
-// Live Markdown repaint throttle: last md() render time + pending trailing timer.
-let liveMdLast = 0;
-let liveMdTimer = 0;
 // Structure of the #live container as last built (which of the reasoning /
 // assistant / working blocks exist, and in which host element). While the host
 // and the structure are unchanged, renderLive() only touches the tail text.
 let liveHost = null;
 let liveSig = '';
 
-const liveWorkingLabel = (t) => t.status === 'rate-limited' ? '制限中 — 自動再開を待っています' : t.status === 'waiting-for-children' ? '子スレッドの完了を待っています' : '作業中';
-function liveReasoningEl(live) {
-  const el = h('details', { class: 'reasoning live', open: true },
-    h('summary', {}, iconEl('brain'), h('span', { class: 'shimmer', text: '思考中…' }), h('small', { text: `${fmtNum(live.reasoning.length)}文字` }), iconEl('chevron', 's-chev')),
-    h('pre', { text: live.reasoning }));
-  const box = $('pre', el); box.scrollTop = box.scrollHeight;
-  return el;
-}
-function liveAssistantEl(live) {
-  const el = h('div', { class: 'msg assistant live' }, h('div', { class: 'md' }));
-  const text = live.assistant;
-  const now = performance.now();
-  if (text.length > 4000 && now - liveMdLast < 120) {
-    // Long reply, repainted just now: leave .md empty and let the next
-    // renderLive() tail update fill it in (dataset.len stays unset so the
-    // tail path knows it is pending).
-    if (!liveMdTimer) liveMdTimer = setTimeout(() => { liveMdTimer = 0; renderLive(); }, 120 - (now - liveMdLast));
-  } else {
-    el.firstChild.innerHTML = md(text);
-    el.dataset.len = String(text.length);
-    liveMdLast = now;
-  }
-  return el;
-}
-function liveWorkingEl(t) {
-  return h('div', { class: 'working' }, h('span', { class: 'dots' }, h('i'), h('i'), h('i')), h('span', { class: 'w-label', text: liveWorkingLabel(t) }), h('span', { class: 'w-time' }));
-}
-/** Tail-only update of the reasoning / assistant text inside #live. */
-function updateLiveTail(host, live, t) {
-  const reas = $('.reasoning', host);
-  if (live?.reasoning && reas) {
-    $('small', reas).textContent = `${fmtNum(live.reasoning.length)}文字`;
-    const box = $('pre', reas); box.textContent = live.reasoning; box.scrollTop = box.scrollHeight;
-  }
-  const asst = $('.msg.assistant', host);
-  if (live?.assistant && asst) {
-    const text = live.assistant;
-    if (asst.dataset.len !== String(text.length)) {
-      // Long replies re-parse Markdown on every frame; throttle those repaints.
-      const now = performance.now();
-      if (text.length > 4000 && now - liveMdLast < 120) {
-        if (!liveMdTimer) liveMdTimer = setTimeout(() => { liveMdTimer = 0; renderLive(); }, 120 - (now - liveMdLast));
-      } else {
-        liveMdLast = now;
-        asst.firstChild.innerHTML = md(text);
-        asst.dataset.len = String(text.length);
-      }
-    }
-  }
-  const work = $('.working', host);
-  if (work) { $('.w-label', work).textContent = liveWorkingLabel(t); tickTimer(); }
-}
+const liveTail = createLiveTail({ $, h, iconEl, fmtNum, md, tickTimer, renderLive: () => renderLive() });
+const { reasoningEl: liveReasoningEl, assistantEl: liveAssistantEl, workingEl: liveWorkingEl, update: updateLiveTail } = liveTail;
 
 const renderLive = rafThrottle(() => {
   const host = $('#live');
