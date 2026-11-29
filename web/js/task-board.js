@@ -95,4 +95,7 @@ ownerFilter.addEventListener('change', render);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && Date.now() - lastRefresh >= 30_000) load();
 });
+setInterval(() => {
+  if (!document.hidden) load();
+}, 30_000);
 load();

@@ -57,6 +57,7 @@ pub struct ServerState {
     shells: shell::ActiveShells,
     mcp: Arc<McpServer<RunCoordinator>>,
     daemon_lock: Arc<DaemonLock>,
+    task_board_cache: routes::TaskBoardSnapshotCache,
 }
 
 impl ServerState {
@@ -105,6 +106,7 @@ impl ServerState {
             usage_cache: Arc::new(Mutex::new(usage::UsageScanCache::default())),
             limits_cache,
             shells: shell::ActiveShells::default(),
+            task_board_cache: routes::TaskBoardSnapshotCache::default(),
         };
         Ok((state, recovered))
     }

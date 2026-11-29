@@ -10,6 +10,7 @@ mod threads;
 mod worktrees;
 
 pub(crate) use error::{ApiError, ApiResult};
+pub(crate) use task_board::TaskBoardSnapshotCache;
 
 use crate::{ServerState, assets, auth::authenticate};
 use axum::{
