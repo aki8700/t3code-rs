@@ -2,9 +2,9 @@
 import {
   $, $$, h, ls, svgNode, iconEl, hydrateIcons, ibtn,
   IS_MAC, kbd, fmtAgo, fmtDur, fmtBytes, fmtNum, fmtTok, fmtCompact, fmtShare, fmtUsd, 
-  debounce, rafThrottle, clip, oneLine, pretty, isCoarse, isNarrow, hashNum, compactPath, 
+  debounce, rafThrottle, clip, oneLine, pretty, isCoarse, isNarrow, compactPath,
   cleanTitle, resolveThreadId, pstr, textOf, toast, copyText, isDesktop, ipc, wireDesktop,
-  PROVIDER_FALLBACK, provLabel, provDot, TIERS, EFFORT_FALLBACK, STATUS_LABEL, REL_LABEL,
+  PROVIDER_FALLBACK, provLabel, provDot, TIERS, EFFORT_FALLBACK, STATUS_LABEL,
   MODES, MODE_LABEL, MODE_HINT, TERMINAL_RUN, isBusy, authLabel, THEMES, resolveTheme,
 } from './js/util.js';
 import { md, mdEl } from './js/markdown.js';
@@ -30,8 +30,7 @@ import {
   createGenerationFence, createNotificationGate,
 } from './js/ui-guards.js';
 import {
-  threadCmp, buildTree, treeHas, orderProjects, threadsForProject, visibleProjectTree,
-  searchTerms, groupHits,
+  threadCmp, searchTerms, groupHits,
   normalizeMonitor, limitsSummaryData, isWorktreeChild,
 } from './js/thread-helpers.js';
 import { createSwarmPanel } from './js/swarm-panel.js';
@@ -40,6 +39,7 @@ import { createOverlays } from './js/ui-overlays.js';
 import { createWsClient } from './js/ws-client.js';
 import { createDiffPanel } from './js/diff-panel.js';
 import { createContextPanel } from './js/context-panel.js';
+import { createSidebarView } from './js/sidebar-view.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -374,209 +374,38 @@ function openModelPopover(anchor, initialQuery = '') {
   if (!isCoarse()) panel.search.focus({ preventScroll: true });
 }
 
-// ───────────────────────── sidebar ─────────────────────────
-const MONO_HUES = [217, 265, 330, 12, 35, 150, 175, 195, 290, 95];
-function monogram(project, cls = '') {
-  const title = project?.title || '?';
-  const letters = [...title.replace(/^[\d\-_. ]+/, '') || title];
-  const el = h('span', { class: `mono-badge ${cls}`, 'aria-hidden': 'true', text: (letters[0] || '?').toUpperCase() });
-  el.style.setProperty('--hue', MONO_HUES[hashNum(title) % MONO_HUES.length]);
-  return el;
-}
-
-// Thread grouping / sorting (threadCmp, buildTree, treeHas) live in web/js/thread-helpers.js (Wave 2 / G-6).
-
-function threadRow(t, { shelf = false, kids = [] } = {}) {
-  const pend = (S.pending.get(t.id) || []).length;
-  const hasKids = !shelf && kids.length > 0;
-  const collapsed = !(S.kidsOpen.get(t.id) ?? (S.showKids || kids.some((k) => treeHas(k, S.threadId))));
-  const rel = t.parent_thread_id ? (REL_LABEL[t.relationship] || t.relationship || '子') : null;
-  const status = statusLabel(t.status);
-
-  const title = cleanTitle(t.title);
-  const act = (name, ic, label, fn, on) => { const b = ibtn(ic, label, (e) => { e.stopPropagation(); fn(); }, `xs${on ? ' on' : ''}`); b.dataset.act = name; return b; };
-  const main = h('div', {
-    class: 'trow-main', role: 'button', tabindex: 0,
-    title: `${title}\n${provLabel(t.model_selection?.provider)} / ${t.model_selection?.model} · ${status}${rel ? ` · ${rel}` : ''}`,
-    onclick: () => openThread(t.id),
-    onkeydown: (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); openThread(t.id); } },
-  },
-  hasKids ? h('button', {
-    class: `caret${collapsed ? '' : ' open'}`, type: 'button', 'aria-label': collapsed ? '子スレッドを展開' : '子スレッドを折りたたむ', 'aria-expanded': String(!collapsed),
-    onclick: (e) => { e.stopPropagation(); S.kidsOpen.set(t.id, collapsed); renderSidebar(); },
-  }, iconEl('chevron')) : null,
-  shelf ? monogram(projectById(t.project_id), 'sm') : null,
-  provDot(t.model_selection?.provider, `${t.status === 'running' ? 'live' : ''} s-${t.status}`),
-  h('span', { class: 'trow-title', text: title }),
-  t.pinned ? iconEl('pin', 'pinmark') : null,
-  hasKids && collapsed ? h('span', { class: 'kidcount', title: `子スレッド ${kids.length} 件`, text: String(kids.length) }) : null,
-  pend ? h('span', { class: 'flag warn', text: '承認待ち' })
-    : t.status === 'failed' ? h('span', { class: 'flag bad', text: '失敗' })
-      : t.status === 'rate-limited' ? h('span', { class: 'flag warn', text: '制限中' })
-        : t.status === 'waiting-for-children' ? h('span', { class: 'flag', text: '子待ち' }) : null,
-  h('span', { class: 'trow-time', text: fmtAgo(t.updated_at) }),
-  h('span', { class: 'trow-actions' },
-    act('pin', 'pin', t.pinned ? 'ピン留め解除' : 'ピン留め', () => patchThread(t.id, { pinned: !t.pinned }), t.pinned),
-    act('archive', 'archive', t.archived ? 'アーカイブ解除' : 'アーカイブ', () => patchThread(t.id, { archived: !t.archived }), t.archived)));
-
-  return h('li', { class: `trow${t.id === S.threadId ? ' active' : ''}${t.archived ? ' archived' : ''}`, dataset: { id: t.id } },
-    main, hasKids && !collapsed ? h('ul', { class: 'tkids' }, kids.map((k) => threadRow(k.t, { kids: k.kids }))) : null);
-}
-
-const THREADS_PER_PROJECT = 10;
-function projectGroup(p) {
-  const list = threadsForProject(S.threads, p.id, S.showArchived);
-  const tree = buildTree(list);
-  const collapsed = S.collapsedProjects.has(p.id);
-  const all = S.expandedProjects.has(p.id);
-  const shown = visibleProjectTree(tree, S.threadId, all, THREADS_PER_PROJECT);
-  const current = p.id === S.projectId;
-  return h('div', { class: `pgroup${current ? ' current' : ''}`, dataset: { project: p.id } },
-    h('div', { class: 'pg-head' },
-      h('button', {
-        type: 'button', class: 'pg-toggle', 'aria-expanded': String(!collapsed), title: p.workspace_root,
-        onclick: () => {
-          collapsed ? S.collapsedProjects.delete(p.id) : S.collapsedProjects.add(p.id);
-          ls.set('t3.pcollapsed', JSON.stringify([...S.collapsedProjects]));
-          renderSidebar();
-        },
-      }, monogram(p), h('span', { class: 'pg-title', text: p.title }), iconEl('chevron', `pg-chev${collapsed ? '' : ' open'}`),
-      h('span', { class: 'pg-count', text: list.length ? String(list.length) : '' })),
-      ibtn('plus', `${p.title} で新規スレッド`, () => goHome(p.id), 'xs pg-add')),
-    collapsed ? null : h('ul', { class: 'tlist' },
-      shown.map((n) => threadRow(n.t, { kids: n.kids })),
-      tree.length > shown.length || (all && tree.length > THREADS_PER_PROJECT) ? h('li', {}, h('button', {
-        type: 'button', class: 'more', dataset: { more: p.id }, text: all ? '折りたたむ' : `さらに ${tree.length - shown.length} 件を表示`,
-        onclick: () => { all ? S.expandedProjects.delete(p.id) : S.expandedProjects.add(p.id); renderSidebar(); },
-      })) : null));
-}
-
-/** Projects with threads, most recently active first; projects without threads separately. */
-function orderedProjects() {
-  return orderProjects(S.projects, S.threads, S.showArchived);
-}
-const hasThreads = (projectId) => S.threads.some((t) => t.project_id === projectId && !t.archived);
-/** New threads default to the current project, unless it is empty: then to the most recently active one. */
-function preferActiveProject() {
-  const top = orderedProjects().active[0];
-  if (top && !hasThreads(S.projectId)) { S.projectId = top.id; ls.set('t3.project', top.id); }
-}
-
-function projectList() {
-  if (!S.projects.length) return [h('div', { class: 'empty-note', text: 'プロジェクトを追加すると、ここにスレッドが並びます' })];
-  const { active, empty } = orderedProjects();
-  if (!active.length) return empty.map(projectGroup);
-  const open = S.showEmpty;
-  return [
-    ...active.map(projectGroup),
-    empty.length ? h('button', {
-      type: 'button', class: 'empty-toggle', 'aria-expanded': String(open),
-      onclick: () => { S.showEmpty = !open; ls.set('t3.pempty', S.showEmpty ? '1' : '0'); renderSidebar(); },
-    }, iconEl('chevron', `pg-chev${open ? ' open' : ''}`), h('span', { text: `スレッドなし (${empty.length})` })) : null,
-    ...(open ? empty.map(projectGroup) : []),
-  ].filter(Boolean);
-}
-
-/** Remembers which sidebar control had focus so that a re-render does not drop keyboard users to <body>. */
-function sidebarFocus() {
-  const a = document.activeElement;
-  if (!a || !$('#sidebar .sb-scroll').contains(a)) return null;
-  const row = a.closest('.trow');
-  if (row) {
-    const box = a.closest('#shelf') ? '#shelf-list' : '#project-groups';
-    const main = `${box} .trow[data-id="${CSS.escape(row.dataset.id)}"] > .trow-main`;
-    return a.classList.contains('trow-main') ? main : a.classList.contains('caret') ? `${main} > .caret` : `${main} [data-act="${a.dataset.act}"]`;
-  }
-  if (a.classList.contains('more')) return `.more[data-more="${CSS.escape(a.dataset.more)}"]`;
-  if (a.classList.contains('empty-toggle')) return '.empty-toggle';
-  const g = a.closest('.pgroup');
-  return g ? `.pgroup[data-project="${CSS.escape(g.dataset.project)}"] ${a.classList.contains('pg-add') ? '.pg-add' : '.pg-toggle'}` : null;
-}
-
-/** Unfolds whatever hides the open thread and scrolls its row into view. */
-function revealActiveRow() {
-  const t = curThread();
-  if (!t || (isNarrow() && $('#app').dataset.drawer !== 'open')) return;
-  S.collapsedProjects.delete(t.project_id);
-  for (let p = threadById(t.parent_thread_id), n = 0; p && n < 20; p = threadById(p.parent_thread_id), n++) S.kidsOpen.delete(p.id);
-  renderSidebar();
-  const activeRow = $('#project-groups .trow.active > .trow-main') || $('#shelf-list .trow.active > .trow-main');
-  activeRow?.scrollIntoView({ block: 'nearest' });
-}
-
-let sidebarSig = '';
-function renderSidebar() {
-  // skip DOM churn (and hover flicker) when nothing visible changed
-  const sig = JSON.stringify([Math.floor(Date.now() / 60000), S.threadId, S.projectId, S.showArchived, S.showKids, S.showEmpty, [...S.kidsOpen], [...S.collapsedProjects], [...S.expandedProjects],
-    [...S.pending].map(([k, v]) => [k, v.length]), S.projects.map((p) => [p.id, p.title]),
-    S.threads.map((t) => [t.id, t.title, t.status, t.pinned, t.archived, t.updated_at, t.project_id, t.parent_thread_id, t.model_selection?.provider])]);
-  const shelf = S.threads.filter((t) => !t.archived && (isBusy(t.status) && t.status !== 'waiting-for-children' || (S.pending.get(t.id) || []).length));
-  document.title = `${[...S.pending.values()].some((a) => a.length) ? '⚠ ' : shelf.length ? `● ${shelf.length} ` : ''}${curThread() ? `${cleanTitle(curThread().title)} — ` : ''}t3code-rs`;
-  if (sig === sidebarSig) return;
-  sidebarSig = sig;
-  const focus = sidebarFocus();
-  shelf.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
-  $('#shelf').hidden = !shelf.length;
-  $('#shelf-count').textContent = String(shelf.length);
-  $('#shelf-list').replaceChildren(...shelf.map((t) => threadRow(t, { shelf: true })));
-  $('#project-groups').replaceChildren(...projectList());
-  if (focus) $(`#sidebar ${focus}`)?.focus({ preventScroll: true });
-}
-const renderSidebarSoon = rafThrottle(renderSidebar);
-
-async function loadThreads() {
-  let list;
-  const q = 'include_archived=true&limit=500';
-  try {
-    list = await api(`/api/threads?${q}`);
-  } catch (e) {
-    if (e.status !== 400 && e.status !== 422) throw e;
-    list = (await Promise.all(S.projects.map((p) => api(`/api/threads?project_id=${p.id}&${q}`)))).flat();
-  }
-  S.threads = Array.isArray(list) ? list : [];
-  syncSubscriptions();
-  renderSidebar();
-  if (!S.threadId) renderHeroRecent();
-}
-const loadThreadsSoon = debounce(() => loadThreads().catch(() => {}), 300);
-
-async function loadProjects() {
-  S.projects = await api('/api/projects');
-  if (!projectById(S.projectId)) S.projectId = S.projects[0]?.id || '';
-  ls.set('t3.project', S.projectId);
-  renderSidebar();
-  if (!S.threadId) { renderHeader(); renderHero(); }
-  loadWorkspaceMeta(S.projectId);
-}
-
-/** Cached workspace metadata (local skills + file list) for `/` and `@file` completion. Failures stay silent and yield an empty set. */
-async function loadWorkspaceMeta(projectId) {
-  if (!projectId) return { commands: [], files: [] };
-  const hit = S.workspaceMeta.get(projectId);
-  if (hit) return hit;
-  try {
-    const meta = await api(`/api/projects/${projectId}/workspace-meta`);
-    const out = { commands: Array.isArray(meta?.commands) ? meta.commands : [], files: Array.isArray(meta?.files) ? meta.files : [] };
-    S.workspaceMeta.set(projectId, out);
-    return out;
-  } catch { /* silent: completion simply offers nothing extra */
-    const empty = { commands: [], files: [] };
-    S.workspaceMeta.set(projectId, empty);
-    return empty;
-  }
-}
-const workspaceMetaFor = (projectId) => S.workspaceMeta.get(projectId) || { commands: [], files: [] };
-
-async function patchThread(id, body) {
-  try {
-    const t = await api(`/api/threads/${id}`, { method: 'PATCH', json: body });
-    const i = S.threads.findIndex((x) => x.id === id);
-    if (i >= 0 && t?.id) S.threads[i] = t;
-    if (S.detail?.thread?.id === id && t?.id) S.detail.thread = t;
-    renderSidebar(); renderHeader();
-    await loadThreads();
-  } catch (e) { toast(`更新に失敗: ${e.message}`, 'err'); }
-}
+const sidebarView = createSidebarView({
+  state: S,
+  api,
+  curThread,
+  projectById,
+  threadById,
+  statusLabel,
+  openThread: (...args) => openThread(...args),
+  goHome: (...args) => goHome(...args),
+  syncSubscriptions: () => syncSubscriptions(),
+  closePopover,
+  onRenderHeader: () => renderHeader(),
+  onRenderHero: () => renderHero(),
+  onRenderHeroRecent: () => renderHeroRecent(),
+});
+const {
+  monogram,
+  orderedProjects,
+  preferActiveProject,
+  revealActiveRow,
+  renderSidebar,
+  renderSidebarSoon,
+  loadThreads,
+  loadThreadsSoon,
+  loadProjects,
+  loadWorkspaceMeta,
+  workspaceMetaFor,
+  patchThread,
+  closeDrawer,
+  toggleSidebar,
+  wireSidebar,
+} = sidebarView;
 
 // ───────────────────────── navigation ─────────────────────────
 const draftKey = () => S.threadId || 'new';
@@ -4003,17 +3832,6 @@ function handleWs(m) {
   }
 }
 
-// ───────────────────────── sidebar visibility ─────────────────────────
-function openDrawer() { $('#app').dataset.drawer = 'open'; $('#scrim').hidden = false; revealActiveRow(); }
-function closeDrawer() { $('#app').dataset.drawer = 'closed'; $('#scrim').hidden = true; }
-function toggleSidebar() {
-  closePopover();
-  const app = $('#app');
-  if (isNarrow()) { app.dataset.drawer === 'open' ? closeDrawer() : openDrawer(); return; }
-  app.dataset.sb = app.dataset.sb === 'collapsed' ? 'open' : 'collapsed';
-  ls.set('t3.sb', app.dataset.sb);
-}
-
 // ───────────────────────── wiring ─────────────────────────
 function wire() {
   wireDesktop();
@@ -4021,16 +3839,12 @@ function wire() {
   wireWsListeners();
   hydrateIcons();
   applyTheme();
+  wireSidebar();
   $$('[data-kbd]').forEach((el) => { el.title = `${el.dataset.title} (${kbd(el.dataset.kbd)})`; });
   $$('[data-kbd-label]').forEach((el) => { el.textContent = kbd(el.dataset.kbdLabel); });
-  $('#app').dataset.sb = ls.get('t3.sb', 'open') === 'collapsed' ? 'collapsed' : 'open';
   $('#chk-ws').checked = S.ignoreWs;
-  $('#btn-archived').setAttribute('aria-pressed', String(S.showArchived));
 
   $('#btn-theme').onclick = (e) => themeMenu(e.currentTarget);
-  $('#btn-sb-open').onclick = toggleSidebar;
-  $('#btn-sb-collapse').onclick = toggleSidebar;
-  $('#scrim').onclick = closeDrawer;
   $('#btn-home').onclick = () => goHome();
   $('#btn-new-thread').onclick = () => goHome();
   $('#btn-pause-all').onclick = async (e) => {
@@ -4053,18 +3867,7 @@ function wire() {
   $('#btn-top-usage').onclick = () => usageDialog();
   $('#btn-monitor').onclick = () => monitorDialog();
   $('#stat-pill').onclick = (e) => usageDialog(e.target.closest('[data-utab]')?.dataset.utab || 'model');
-  $('#btn-kids').setAttribute('aria-pressed', String(S.showKids));
-  $('#btn-kids').onclick = (e) => {
-    S.showKids = !S.showKids; ls.set('t3.kids', S.showKids ? '1' : '0'); S.kidsOpen.clear();
-    e.currentTarget.setAttribute('aria-pressed', String(S.showKids));
-    renderSidebar();
-  };
   renderUsagePill();
-  $('#btn-archived').onclick = (e) => {
-    S.showArchived = !S.showArchived; ls.set('t3.archived', S.showArchived ? '1' : '0');
-    e.currentTarget.setAttribute('aria-pressed', String(S.showArchived));
-    renderSidebar(); loadThreads().catch(() => {});
-  };
   $('#btn-diff').onclick = toggleDiff;
   $('#btn-diff-close').onclick = () => setRail(null);
   $('#btn-context').onclick = toggleContext;
@@ -4204,19 +4007,6 @@ function wire() {
     if (!hasFiles(e)) return;
     e.preventDefault(); hint.hidden = true;
     if (main.contains(e.target) && e.dataTransfer.files.length) addFiles([...e.dataTransfer.files]);
-  });
-
-  // sidebar: arrow keys walk the visible rows
-  $('#sidebar').addEventListener('keydown', (e) => {
-    if ((e.key !== 'ArrowDown' && e.key !== 'ArrowUp') || e.altKey || e.metaKey || e.ctrlKey) return;
-    const rows = $$('.sb-scroll .trow-main, .sb-scroll .pg-toggle, .sb-scroll .more, .sb-scroll .empty-toggle').filter((el) => el.offsetParent);
-    if (!rows.length) return;
-    const from = e.target.closest('.trow-main') || e.target.closest('.pg-head')?.querySelector('.pg-toggle') || e.target;
-    const i = rows.indexOf(from);
-    const next = rows[i < 0 ? (e.key === 'ArrowDown' ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))];
-    e.preventDefault();
-    next.focus();
-    next.scrollIntoView({ block: 'nearest' });
   });
 
   // Markdown chips and code block copy (delegated; work for every rendered Markdown)
