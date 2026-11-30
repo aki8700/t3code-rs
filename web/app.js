@@ -27,6 +27,7 @@ import { createSidebarView } from './js/sidebar-view.js';
 import { createComposerShell } from './js/composer-shell.js';
 import { createUsageMonitor } from './js/usage-monitor.js';
 import { reconcilePending } from './js/pending-requests.js';
+import { createReconnectReconciler } from './js/reconnect-reconcile.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -84,9 +85,8 @@ const S = {
 // Wave 1 (P0-2 / P1-2 / P1-3): pure guards from web/js/ui-guards.js; app.js only wires them in.
 const uiFence = createGenerationFence();
 const notifyGate = createNotificationGate();
-let pendingSyncInFlight = false;
-let pendingSyncChanges = [];
-const markPendingChanged = (change) => { if (pendingSyncInFlight && change) pendingSyncChanges.push(change); };
+let pendingSyncChanges = null;
+const markPendingChanged = (change) => { if (pendingSyncChanges && change) pendingSyncChanges.push(change); };
 
 const threadById = (id) => S.threads.find((t) => t.id === id) || (S.detail?.thread?.id === id ? S.detail.thread : null)
   || S.detail?.children?.find((t) => t.id === id) || null;
@@ -1296,17 +1296,21 @@ function setConn(kind, text) {
   $('#conn-text').textContent = text;
 }
 
-async function reconcilePendingAfterReconnect() {
-  if (pendingSyncInFlight) return;
-  pendingSyncInFlight = true;
-  pendingSyncChanges = [];
-  try {
-    const snapshot = await api('/api/monitor');
+const reconcilePendingSnapshot = createReconnectReconciler(
+  () => api('/api/monitor'),
+  (snapshot) => {
     reconcilePending(S.pending, snapshot.pending_requests, pendingSyncChanges);
     renderApprovals();
     renderSidebarSoon();
+  },
+);
+async function reconcilePendingAfterReconnect() {
+  const changes = [];
+  pendingSyncChanges = changes;
+  try {
+    await reconcilePendingSnapshot();
   } catch { /* Keep the last known approvals until a later reconnect succeeds. */ }
-  finally { pendingSyncInFlight = false; pendingSyncChanges = []; }
+  finally { if (pendingSyncChanges === changes) pendingSyncChanges = []; }
 }
 
 const wsClient = createWsClient({
