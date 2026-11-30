@@ -45,7 +45,7 @@ impl RunCoordinator {
         let thread_id = guard.id;
         let cancelled = self.0.store.cancel_queued_run(thread_id, run_id).await?;
         if cancelled {
-            self.drop_wake_deliveries(thread_id, &[run_id]).await;
+            self.clear_wake_delivery_cache(thread_id, run_id);
             self.clear_user_run(run_id);
             self.complete_queued_ticket(run_id);
             self.emit(WsServerMessage::RunStatusChanged {

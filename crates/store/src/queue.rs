@@ -303,6 +303,11 @@ impl SqliteStore {
                     [run_id.to_string()],
                 )
                 .map_err(storage_error)?;
+                tx.execute(
+                    "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id = ?2",
+                    params![thread_id.to_string(), run_id.to_string()],
+                )
+                .map_err(storage_error)?;
             }
             tx.commit().map_err(storage_error)?;
             Ok(changed)
@@ -460,9 +465,15 @@ impl SqliteStore {
             )?;
             if !ids.is_empty() {
                 let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+                let encoded_ids = encode(&id_strings)?;
                 tx.execute(
                     "DELETE FROM queued_run_inputs WHERE run_id IN (SELECT value FROM json_each(?1))",
-                    [encode(&id_strings)?],
+                    [&encoded_ids],
+                )
+                .map_err(storage_error)?;
+                tx.execute(
+                    "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
+                    params![thread_id.to_string(), &encoded_ids],
                 )
                 .map_err(storage_error)?;
             }
@@ -1221,5 +1232,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining_inputs, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_or_recovering_runs_deletes_swarm_wake_deliveries() {
+        let (store, thread_id) = fixture().await;
+        let input = QueuedRunInput {
+            model_selection: mock_selection(),
+            attachment_ids: Vec::new(),
+            notify_parent: false,
+            wake_depth: 8,
+            mode_ceiling: None,
+            verify_fix_depth: 0,
+            last_verify_signature: None,
+            verify_dead_ends: Vec::new(),
+            fallback_attempts: 0,
+        };
+        let run_a = queued_run(thread_id);
+        let item_a = NewTurnItem {
+            thread_id,
+            run_id: run_a.id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: None,
+            payload: serde_json::json!({"text": "wake a"}),
+            searchable_text: None,
+        };
+        let (run_a, _) = store
+            .enqueue_run(run_a, item_a, input.clone())
+            .await
+            .unwrap();
+        let run_b = queued_run(thread_id);
+        let item_b = NewTurnItem {
+            thread_id,
+            run_id: run_b.id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: None,
+            payload: serde_json::json!({"text": "wake b"}),
+            searchable_text: None,
+        };
+        let (run_b, _) = store.enqueue_run(run_b, item_b, input).await.unwrap();
+
+        for (idx, run_id) in [run_a.id, run_b.id].into_iter().enumerate() {
+            store
+                .upsert_swarm_wake_delivery(SwarmWakeDeliveryRow {
+                    thread_id,
+                    run_id,
+                    from_seq: idx as i64,
+                    to_seq: (idx + 1) as i64,
+                    redeliveries: 0,
+                    wake_depth: 8,
+                    mode_ceiling: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .list_swarm_wake_deliveries(thread_id)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        assert!(store.cancel_queued_run(thread_id, run_a.id).await.unwrap());
+        let after_single = store.list_swarm_wake_deliveries(thread_id).await.unwrap();
+        assert_eq!(after_single.len(), 1);
+        assert_eq!(after_single[0].run_id, run_b.id);
+
+        let cancelled = store.cancel_queued_runs(thread_id).await.unwrap();
+        assert_eq!(cancelled, vec![run_b.id]);
+        assert!(
+            store
+                .list_swarm_wake_deliveries(thread_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let interrupted_id = running_run(&store, thread_id, None).await;
+        store
+            .upsert_swarm_wake_delivery(SwarmWakeDeliveryRow {
+                thread_id,
+                run_id: interrupted_id,
+                from_seq: 2,
+                to_seq: 3,
+                redeliveries: 0,
+                wake_depth: 8,
+                mode_ceiling: None,
+            })
+            .await
+            .unwrap();
+        let recovered = store.recover_interrupted_runs().unwrap();
+        assert_eq!(recovered.cancelled, vec![interrupted_id]);
+        assert!(
+            store
+                .list_swarm_wake_deliveries(thread_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

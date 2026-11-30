@@ -385,6 +385,7 @@ impl RunCoordinator {
                             Some(message.clone()),
                         )
                         .await?;
+                    self.discard_wake_delivery(thread.id, run_id).await;
                     self.emit(WsServerMessage::RunStatusChanged {
                         thread_id: thread.id,
                         run_id,

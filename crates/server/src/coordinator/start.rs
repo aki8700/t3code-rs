@@ -272,6 +272,7 @@ impl RunCoordinator {
                 Some(error.clone()),
             )
             .await?;
+        self.discard_wake_delivery(thread_id, run_id).await;
         self.emit(WsServerMessage::RunStatusChanged {
             thread_id,
             run_id,
@@ -313,11 +314,8 @@ impl RunCoordinator {
             run.stop_requested = true;
             self.cancel(run)
         });
-        let cancelled_runs = self.0.store.cancel_queued_runs(id).await?;
-        if !cancelled_runs.is_empty() {
-            self.drop_wake_deliveries(id, &cancelled_runs).await;
-        }
-        for run_id in cancelled_runs {
+        for run_id in self.0.store.cancel_queued_runs(id).await? {
+            self.clear_wake_delivery_cache(id, run_id);
             self.clear_user_run(run_id);
             self.complete_queued_ticket(run_id);
             self.emit(WsServerMessage::RunStatusChanged {
