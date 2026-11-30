@@ -53,6 +53,7 @@ export function createTimelineView({
   loadDetailSoon,
   refreshDiffSoon,
   renderSidebarSoon,
+  onPendingChange = () => {},
   loadOlder,
   ui = {},
   doc = typeof document !== 'undefined' ? document : null,
@@ -742,7 +743,10 @@ export function createTimelineView({
           await api(`/api/threads/${t.id}/respond`, { method: 'POST', json: { request_id: req.id, approved, payload: {} } });
           dropPending(t.id, req.id);
           toastFn(approved ? '承認しました' : '拒否しました', approved ? 'ok' : '');
-        } catch (e) { btns.forEach((b) => { b.disabled = false; }); toastFn(`応答に失敗: ${e.message}`, 'err'); }
+        } catch (e) {
+          if (e.status === 404) dropPending(t.id, req.id);
+          else { btns.forEach((b) => { b.disabled = false; }); toastFn(`応答に失敗: ${e.message}`, 'err'); }
+        }
       };
       const ok = hFn('button', { class: 'btn primary', type: 'button', text: '承認 (Approve)', onclick: () => act(true) });
       const no = hFn('button', { class: 'btn danger-ghost', type: 'button', text: '拒否 (Reject)', onclick: () => act(false) });
@@ -756,6 +760,7 @@ export function createTimelineView({
   function dropPending(threadId, reqId) {
     const a = (S.pending.get(threadId) || []).filter((r) => r.id !== reqId);
     if (a.length) S.pending.set(threadId, a); else S.pending.delete(threadId);
+    onPendingChange({ type: 'remove', threadId, requestId: reqId });
     renderApprovals(); renderSidebarSoon();
   }
 

@@ -26,6 +26,7 @@ import { createContextPanel } from './js/context-panel.js';
 import { createSidebarView } from './js/sidebar-view.js';
 import { createComposerShell } from './js/composer-shell.js';
 import { createUsageMonitor } from './js/usage-monitor.js';
+import { reconcilePending } from './js/pending-requests.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -83,6 +84,9 @@ const S = {
 // Wave 1 (P0-2 / P1-2 / P1-3): pure guards from web/js/ui-guards.js; app.js only wires them in.
 const uiFence = createGenerationFence();
 const notifyGate = createNotificationGate();
+let pendingSyncInFlight = false;
+let pendingSyncChanges = [];
+const markPendingChanged = (change) => { if (pendingSyncInFlight && change) pendingSyncChanges.push(change); };
 
 const threadById = (id) => S.threads.find((t) => t.id === id) || (S.detail?.thread?.id === id ? S.detail.thread : null)
   || S.detail?.children?.find((t) => t.id === id) || null;
@@ -759,6 +763,7 @@ const timelineView = createTimelineView({
   loadDetailSoon: () => loadDetailSoon(),
   refreshDiffSoon: () => refreshDiffSoon(),
   renderSidebarSoon: () => renderSidebarSoon(),
+  onPendingChange: markPendingChanged,
   loadOlder: (...args) => loadOlder(...args),
 });
 const {
@@ -1275,6 +1280,19 @@ function setConn(kind, text) {
   $('#conn-text').textContent = text;
 }
 
+async function reconcilePendingAfterReconnect() {
+  if (pendingSyncInFlight) return;
+  pendingSyncInFlight = true;
+  pendingSyncChanges = [];
+  try {
+    const snapshot = await api('/api/monitor');
+    reconcilePending(S.pending, snapshot.pending_requests, pendingSyncChanges);
+    renderApprovals();
+    renderSidebarSoon();
+  } catch { /* Keep the last known approvals until a later reconnect succeeds. */ }
+  finally { pendingSyncInFlight = false; pendingSyncChanges = []; }
+}
+
 const wsClient = createWsClient({
   state: S,
   getCoordinatorThreadId: () => curBoard()?.coordinator_thread_id,
@@ -1285,6 +1303,7 @@ const wsClient = createWsClient({
     // catch up on anything missed while disconnected
     loadThreadsSoon();
     if (S.threadId) { loadDetailSoon(); loadSwarm(S.threadId); }
+    reconcilePendingAfterReconnect();
   },
   onClose: () => renderStatPill(),
   onResync: () => { loadDetailSoon(); loadThreadsSoon(); },
@@ -1366,7 +1385,9 @@ function handleWs(m) {
         renderHeader(); renderComposer(); renderLive();
         if (isBusy(prev) && !isBusy(m.status)) { loadDetailSoon(); refreshDiffSoon(); }
       }
-      if (!isBusy(m.status) && S.pending.has(m.thread_id)) { S.pending.delete(m.thread_id); renderApprovals(); }
+      if (!isBusy(m.status) && S.pending.has(m.thread_id)) {
+        S.pending.delete(m.thread_id); markPendingChanged({ type: 'clear', threadId: m.thread_id }); renderApprovals();
+      }
       refreshMonitorSoon();
       break;
     }
@@ -1457,6 +1478,7 @@ function handleWs(m) {
       const a = S.pending.get(r.thread_id) || [];
       if (!a.some((x) => x.id === r.id)) a.push(r);
       S.pending.set(r.thread_id, a);
+      markPendingChanged({ type: 'put', request: r });
       if (r.thread_id === cur) { renderApprovals(); scrollBottom(); } else toast(`⚠ 承認待ち: ${r.title || r.kind}`, '', 5000);
       notifyUser('承認待ち', r.title || r.kind, r.thread_id, 'approval');
       renderSidebarSoon();

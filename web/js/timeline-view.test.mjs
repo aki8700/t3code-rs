@@ -265,3 +265,19 @@ test('renderApprovals sends approval response and clears pending state', async (
   assert.equal(state.pending.has('t1'), false);
   assert.equal(calls.sidebarSoon, 1);
 });
+
+test('renderApprovals removes a request when the server reports it is already gone', async () => {
+  const gone = Object.assign(new Error('not found: pending request'), { status: 404 });
+  const { view, state, els, calls } = makeHarness({
+    state: {
+      detail: { thread: { id: 't1', status: 'running' }, runs: [], items: [], has_more: false, total_items: 0 },
+      pending: new Map([['t1', [{ id: 'stale', kind: 'exec', title: 'Old request', payload: {} }]]]),
+    },
+    api: async () => { throw gone; },
+  });
+  view.renderApprovals();
+  await els.get('#approval').children[0].children[1].children[1].onclick();
+  assert.equal(state.pending.has('t1'), false);
+  assert.equal(els.get('#approval').children.length, 0);
+  assert.equal(calls.sidebarSoon, 1);
+});
