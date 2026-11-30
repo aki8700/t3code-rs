@@ -1543,6 +1543,21 @@ mod tests {
     }
 
     #[test]
+    fn unknown_provider_without_model_does_not_panic() {
+        let default = ModelSelection::default();
+        let spec = SwarmWorkerSpec {
+            name: "worker".into(),
+            brief: "work".into(),
+            provider: Some(ProviderId::Unknown("future-provider".into())),
+            model: None,
+            effort: None,
+            isolation: IsolationMode::Worktree,
+        };
+
+        assert!(std::panic::catch_unwind(|| worker_model(&default, &spec)).is_ok());
+    }
+
+    #[test]
     fn a_later_running_batch_does_not_skip_an_earlier_unacked_batch() {
         assert_eq!(skip_contiguous_running_range(0, (8, 16)), 0);
         assert_eq!(skip_contiguous_running_range(8, (8, 16)), 16);
