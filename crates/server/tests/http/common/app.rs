@@ -5,6 +5,12 @@ use uuid::Uuid;
 
 pub struct TempDir(pub PathBuf);
 
+impl Default for TempDir {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TempDir {
     pub fn new() -> Self {
         let path = std::env::temp_dir().join(format!("t3-server-test-{}", Uuid::new_v4()));
