@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::path::PathBuf;
-use t3_core::{CoreError, ModelSelection, Project, Store};
+use t3_core::{CoreError, ModelSelection, ModelSelectionInput, Project, Store};
 use uuid::Uuid;
 
 pub(super) fn router() -> Router<ServerState> {
@@ -64,10 +64,20 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_double_model_selection_input<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ModelSelection>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Option<ModelSelectionInput>>::deserialize(deserializer)
+        .map(|value| value.map(|selection| selection.map(Into::into)))
+}
+
 #[derive(Deserialize)]
 struct PatchProject {
     title: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, deserialize_with = "deserialize_double_model_selection_input")]
     default_model: Option<Option<ModelSelection>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     instructions: Option<Option<String>>,

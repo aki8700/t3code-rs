@@ -8,8 +8,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use t3_core::{
-    AuthIdentity, DbStats, OrchModelStat, ProviderHealth, RuntimeSettingsPatch, SearchHit, Store,
-    TELEMETRY_ENABLED,
+    AuthIdentity, DbStats, OrchModelStat, ProviderHealth, RuntimeSettingsPatchInput, SearchHit,
+    Store, TELEMETRY_ENABLED,
 };
 
 use t3_mcp::OrchestratorBackend;
@@ -60,11 +60,11 @@ async fn get_settings(State(state): State<ServerState>) -> Json<Value> {
 
 async fn patch_settings(
     State(state): State<ServerState>,
-    Json(patch): Json<RuntimeSettingsPatch>,
+    Json(patch): Json<RuntimeSettingsPatchInput>,
 ) -> ApiResult<Json<Value>> {
     let settings = state
         .settings
-        .patch(patch, &state.config.enabled_providers)?;
+        .patch(patch.into(), &state.config.enabled_providers)?;
     Ok(Json(json!({
         "settings": settings,
         "enabled_providers": &state.config.enabled_providers,

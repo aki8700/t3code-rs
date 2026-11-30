@@ -24,6 +24,7 @@ use uuid::Uuid;
 pub struct CreateThread {
     pub project_id: Uuid,
     pub title: String,
+    #[serde(default, deserialize_with = "deserialize_model_selection_input")]
     pub model_selection: Option<ModelSelection>,
     #[serde(default)]
     pub runtime_mode: RuntimeMode,
@@ -37,6 +38,7 @@ pub struct CreateThread {
 #[derive(Deserialize)]
 pub struct PatchThread {
     pub title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_model_selection_input")]
     pub model_selection: Option<ModelSelection>,
     #[serde(default)]
     pub runtime_mode: Option<RuntimeMode>,

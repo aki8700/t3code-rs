@@ -102,6 +102,29 @@ async fn json_req(app: &Router, method: Method, uri: &str, data: Option<Value>) 
     }
 }
 
+async fn json_response(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    data: Value,
+) -> (StatusCode, String) {
+    let response = request(
+        app,
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(data.to_string()))
+            .unwrap(),
+    )
+    .await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
 #[tokio::test]
 async fn bearer_tailscale_and_local_peer_checks() {
     let dir = TempDir::new();
@@ -644,6 +667,27 @@ async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
             .iter()
             .any(|row| row["provider"] == "antigravity")
     );
+    let settings = json_req(&restarted, Method::GET, "/api/settings", None).await;
+    assert_eq!(
+        settings["settings"]["default_model"]["provider"],
+        "antigravity"
+    );
+    let patched = json_req(
+        &restarted,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"follow_up_behavior":"queue"})),
+    )
+    .await;
+    assert_eq!(
+        patched["settings"]["default_model"]["provider"],
+        "antigravity"
+    );
+    let persisted = std::fs::read_to_string(config.runtime_settings_path()).unwrap();
+    assert!(
+        persisted.contains(r#""provider": "antigravity""#),
+        "{persisted}"
+    );
     let board = json_req(
         &restarted,
         Method::GET,
@@ -659,6 +703,82 @@ async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
             .iter()
             .any(|member| member["provider"] == "antigravity")
     );
+}
+
+#[tokio::test]
+async fn unknown_provider_is_rejected_at_api_and_mcp_input_boundaries() {
+    let tmp = TempDir::new();
+    let app = router(tmp.state(AuthConfig::LocalOnly));
+    let thread_id = create_parent(&app, &tmp.0).await;
+
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/threads".to_owned(),
+            json!({"project_id":Uuid::new_v4(),"title":"bad","model_selection":{"provider":"future-provider","model":"model"}}),
+        ),
+        (
+            Method::PATCH,
+            "/api/settings".to_owned(),
+            json!({"default_model":{"provider":"future-provider","model":"model"}}),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/projects/{}", Uuid::new_v4()),
+            json!({"default_model":{"provider":"future-provider","model":"model"}}),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/threads/{thread_id}"),
+            json!({"model_selection":{"provider":"future-provider","model":"model"}}),
+        ),
+        (
+            Method::POST,
+            format!("/api/threads/{thread_id}/fork"),
+            json!({"target_model":{"provider":"future-provider","model":"model"}}),
+        ),
+        (
+            Method::POST,
+            format!("/api/threads/{thread_id}/swarm/workers"),
+            json!({"name":"bad","brief":"work","provider":"future-provider"}),
+        ),
+    ] {
+        let (status, body) = json_response(&app, method, &path, body).await;
+        assert!(status.is_client_error(), "{path} returned {status}: {body}");
+        assert!(body.contains("unknown provider"), "{path}: {body}");
+    }
+
+    for (name, arguments) in [
+        (
+            "swarm_add_worker",
+            json!({"thread_id":thread_id,"name":"bad","brief":"work","provider":"future-provider"}),
+        ),
+        (
+            "delegate_task",
+            json!({"parent_thread_id":thread_id,"title":"bad","task":"work","provider":"future-provider","model":"model"}),
+        ),
+        (
+            "thread_fork",
+            json!({"thread_id":thread_id,"provider":"future-provider","model":"model"}),
+        ),
+        (
+            "thread_fork",
+            json!({"thread_id":thread_id,"target_model":{"provider":"future-provider","model":"model"}}),
+        ),
+    ] {
+        let response = json_req(
+            &app,
+            Method::POST,
+            "/mcp",
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+        assert!(
+            response.to_string().contains("unknown provider"),
+            "{name}: {response}"
+        );
+    }
 }
 
 #[tokio::test]

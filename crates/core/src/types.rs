@@ -68,6 +68,46 @@ impl<'de> Deserialize<'de> for ProviderId {
     }
 }
 
+/// Provider identifier accepted from new external inputs. Persisted [`ProviderId`] values stay
+/// permissive so data written by removed or newer versions can still be read and saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ProviderInput(ProviderId);
+
+impl ProviderInput {
+    pub fn into_provider_id(self) -> ProviderId {
+        self.0
+    }
+}
+
+impl From<ProviderInput> for ProviderId {
+    fn from(value: ProviderInput) -> Self {
+        value.into_provider_id()
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        let provider = match value.as_str() {
+            "claude" => ProviderId::Claude,
+            "codex" => ProviderId::Codex,
+            "opencode" | "open-code" => ProviderId::OpenCode,
+            "gemini-app" => ProviderId::GeminiApp,
+            "mock" => ProviderId::Mock,
+            _ => {
+                return Err(serde::de::Error::custom(format!(
+                    "unknown provider '{value}'"
+                )));
+            }
+        };
+        Ok(Self(provider))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelTier {
@@ -99,6 +139,43 @@ pub struct ModelSelection {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelectionInput {
+    pub provider: ProviderInput,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+impl From<ModelSelectionInput> for ModelSelection {
+    fn from(value: ModelSelectionInput) -> Self {
+        Self {
+            provider: value.provider.into(),
+            model: value.model,
+            effort: value.effort,
+            agent: value.agent,
+        }
+    }
+}
+
+pub fn deserialize_model_selection_input<'de, D>(
+    deserializer: D,
+) -> Result<Option<ModelSelection>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<ModelSelectionInput>::deserialize(deserializer).map(|value| value.map(Into::into))
+}
+
+pub fn deserialize_provider_input<'de, D>(deserializer: D) -> Result<ProviderId, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    ProviderInput::deserialize(deserializer).map(Into::into)
 }
 
 impl Default for ModelSelection {
@@ -695,6 +772,27 @@ mod tests {
     }
 
     #[test]
+    fn provider_input_accepts_supported_values_and_rejects_unknown_values() {
+        assert_eq!(
+            serde_json::from_str::<ProviderInput>("\"open-code\"")
+                .unwrap()
+                .into_provider_id(),
+            ProviderId::OpenCode
+        );
+        let error = serde_json::from_str::<ProviderInput>("\"future-provider\"")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown provider 'future-provider'"));
+    }
+
+    #[test]
+    fn model_selection_input_rejects_unknown_provider_without_changing_stored_type() {
+        let json = r#"{"provider":"future-provider","model":"future-model"}"#;
+        assert!(serde_json::from_str::<ModelSelectionInput>(json).is_err());
+        assert!(serde_json::from_str::<ModelSelection>(json).is_ok());
+    }
+
+    #[test]
     fn classify_diff_risk_tiers_by_undo_price() {
         let one_click = classify_diff_risk(&[DiffFile {
             path: "README.md".into(),
@@ -809,7 +907,7 @@ pub struct SwarmBoardSnapshot {
 pub struct SwarmWorkerSpec {
     pub name: String,
     pub brief: String,
-    pub provider: Option<ProviderId>,
+    pub provider: Option<ProviderInput>,
     pub model: Option<String>,
     pub effort: Option<String>,
     #[serde(default)]

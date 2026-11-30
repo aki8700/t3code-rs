@@ -157,14 +157,18 @@ fn validate_settings_providers(
     settings: &RuntimeSettings,
     enabled_providers: &[ProviderId],
 ) -> CoreResult<()> {
-    if !enabled_providers.contains(&settings.default_model.provider) {
+    if !matches!(settings.default_model.provider, ProviderId::Unknown(_))
+        && !enabled_providers.contains(&settings.default_model.provider)
+    {
         return Err(CoreError::InvalidArgument(format!(
             "provider '{}' is not enabled",
             settings.default_model.provider.as_str()
         )));
     }
     for sel in &settings.fallback_models {
-        if !enabled_providers.contains(&sel.provider) {
+        if !matches!(sel.provider, ProviderId::Unknown(_))
+            && !enabled_providers.contains(&sel.provider)
+        {
             return Err(CoreError::InvalidArgument(format!(
                 "fallback provider '{}' is not enabled",
                 sel.provider.as_str()

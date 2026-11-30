@@ -1,4 +1,4 @@
-use crate::types::{FollowUpBehavior, ModelSelection, ProviderId};
+use crate::types::{FollowUpBehavior, ModelSelection, ModelSelectionInput, ProviderId};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -139,6 +139,39 @@ pub struct RuntimeSettingsPatch {
     pub fallback_models: Option<Vec<ModelSelection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_max_auto_fixes: Option<u32>,
+}
+
+/// Strict request shape for runtime settings updates. The persisted patch above remains permissive
+/// so older values can be loaded and written back without loss.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeSettingsPatchInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelSelectionInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_behavior: Option<FollowUpBehavior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume_limited_threads: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_models: Option<Vec<ModelSelectionInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_max_auto_fixes: Option<u32>,
+}
+
+impl From<RuntimeSettingsPatchInput> for RuntimeSettingsPatch {
+    fn from(value: RuntimeSettingsPatchInput) -> Self {
+        Self {
+            default_model: value.default_model.map(Into::into),
+            follow_up_behavior: value.follow_up_behavior,
+            auto_resume_limited_threads: value.auto_resume_limited_threads,
+            rate_limit_max_retries: value.rate_limit_max_retries,
+            fallback_models: value
+                .fallback_models
+                .map(|models| models.into_iter().map(Into::into).collect()),
+            verify_max_auto_fixes: value.verify_max_auto_fixes,
+        }
+    }
 }
 
 impl RuntimeSettings {
@@ -305,6 +338,24 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        let validate_provider = |provider: &ProviderId| {
+            if let ProviderId::Unknown(value) = provider
+                && value != "antigravity"
+            {
+                return Err(ConfigError::InvalidRuntimeSetting {
+                    field: "provider",
+                    reason: format!("unknown provider '{value}'"),
+                });
+            }
+            Ok(())
+        };
+        validate_provider(&self.default_model.provider)?;
+        for provider in &self.enabled_providers {
+            validate_provider(provider)?;
+        }
+        for selection in &self.fallback_models {
+            validate_provider(&selection.provider)?;
+        }
         match &self.auth {
             AuthConfig::LocalOnly => {
                 if !self.is_loopback_host() {
@@ -431,6 +482,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(patch, RuntimeSettingsPatch::default());
+    }
+
+    #[test]
+    fn config_rejects_unknown_providers_but_accepts_legacy_antigravity() {
+        let config = ServerConfig {
+            enabled_providers: vec![ProviderId::Unknown("future-provider".into())],
+            ..ServerConfig::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("unknown provider")
+        );
+
+        let legacy_config = ServerConfig {
+            enabled_providers: vec![ProviderId::Unknown("antigravity".into())],
+            default_model: ModelSelection {
+                provider: ProviderId::Unknown("antigravity".into()),
+                ..ModelSelection::default()
+            },
+            ..ServerConfig::default()
+        };
+        assert!(legacy_config.validate().is_ok());
     }
 
     #[test]

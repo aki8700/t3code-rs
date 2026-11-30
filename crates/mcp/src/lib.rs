@@ -102,6 +102,10 @@ pub struct ThreadRead {
 #[derive(Debug, Default, Deserialize)]
 pub struct ForkOptions {
     pub title: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "t3_core::deserialize_model_selection_input"
+    )]
     pub target_model: Option<ModelSelection>,
     pub handoff_summary: Option<String>,
 }
@@ -841,11 +845,9 @@ fn provider_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ProviderId, D::
 }
 
 fn parse_provider<E: serde::de::Error>(id: &str) -> Result<ProviderId, E> {
-    if id == "opencode" {
-        Ok(ProviderId::OpenCode)
-    } else {
-        serde_json::from_value(json!(id)).map_err(E::custom)
-    }
+    serde_json::from_value::<t3_core::ProviderInput>(json!(id))
+        .map(Into::into)
+        .map_err(E::custom)
 }
 
 #[cfg(test)]

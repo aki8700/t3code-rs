@@ -332,7 +332,12 @@ impl RunCoordinator {
                 "swarm coordinator exceeds caller permissions or is archived".into(),
             ));
         }
-        let model_selection = worker_model(&parent.model_selection, &spec);
+        let model_selection = worker_model(
+            &parent.model_selection,
+            spec.provider.clone().map(Into::into),
+            spec.model.clone(),
+            spec.effort.clone(),
+        )?;
         let desktop = model_selection.provider == ProviderId::GeminiApp;
         let isolation = if desktop {
             IsolationMode::Shared
@@ -1451,27 +1456,34 @@ fn can_dispatch(caller: &Thread, target: &Thread) -> bool {
             || target.interaction_mode == InteractionMode::Plan)
 }
 
-fn worker_model(default: &ModelSelection, spec: &SwarmWorkerSpec) -> ModelSelection {
-    let provider = spec.provider.clone().unwrap_or(default.provider.clone());
-    let model = spec.model.clone().unwrap_or_else(|| {
-        if provider == default.provider {
-            default.model.clone()
-        } else {
-            ProviderRegistry::default_models(provider.clone())
-                .remove(0)
-                .id
-        }
-    });
+fn worker_model(
+    default: &ModelSelection,
+    provider: Option<ProviderId>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> CoreResult<ModelSelection> {
+    let provider = provider.unwrap_or(default.provider.clone());
+    let model = match model {
+        Some(model) => model,
+        None if provider == default.provider => default.model.clone(),
+        None => ProviderRegistry::default_models(provider.clone())
+            .into_iter()
+            .next()
+            .map(|model| model.id)
+            .ok_or_else(|| {
+                CoreError::InvalidArgument(format!(
+                    "provider '{}' has no default model; specify a model",
+                    provider.as_str()
+                ))
+            })?,
+    };
     let inherit = provider == default.provider && model == default.model;
-    ModelSelection {
+    Ok(ModelSelection {
         provider,
         model,
-        effort: spec
-            .effort
-            .clone()
-            .or_else(|| inherit.then(|| default.effort.clone()).flatten()),
+        effort: effort.or_else(|| inherit.then(|| default.effort.clone()).flatten()),
         agent: inherit.then(|| default.agent.clone()).flatten(),
-    }
+    })
 }
 
 fn validate_text(text: &str) -> CoreResult<()> {
@@ -1543,18 +1555,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_provider_without_model_does_not_panic() {
+    fn unknown_provider_without_model_returns_error_without_panicking() {
         let default = ModelSelection::default();
-        let spec = SwarmWorkerSpec {
-            name: "worker".into(),
-            brief: "work".into(),
-            provider: Some(ProviderId::Unknown("future-provider".into())),
-            model: None,
-            effort: None,
-            isolation: IsolationMode::Worktree,
-        };
-
-        assert!(std::panic::catch_unwind(|| worker_model(&default, &spec)).is_ok());
+        let provider = ProviderId::Unknown("future-provider".into());
+        let result =
+            std::panic::catch_unwind(|| worker_model(&default, Some(provider), None, None));
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_err());
     }
 
     #[test]
