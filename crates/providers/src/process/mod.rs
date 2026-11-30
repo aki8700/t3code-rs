@@ -31,8 +31,8 @@ use crate::{
     parsers::{Parser, provider_error},
     retry::TOOL_FAILURE_LOOP_ERROR_CODE,
     watchdog::{
-        BudgetAction, InFlightTools, RepetitionWatchdog, ToolFailureAction, ToolFailureWatchdog,
-        ToolLoopWatchdog, TurnBudgetWatchdog,
+        BudgetAction, RepetitionWatchdog, ToolFailureAction, ToolFailureWatchdog, ToolLoopWatchdog,
+        TurnBudgetWatchdog,
     },
 };
 #[allow(unused_imports)]
@@ -82,9 +82,6 @@ const LEGACY_IDLE_STDOUT_TIMEOUT_ENV: &str = "T3_IDLE_STDOUT_TIMEOUT_SECS";
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 60;
 const MIN_STARTUP_TIMEOUT_SECS: u64 = 15;
 const STARTUP_TIMEOUT_ENV: &str = "T3_STARTUP_TIMEOUT_SECS";
-/// While a tool step is running the idle limit is stretched by this factor
-/// (default 900 s -> 1 h), so a hung tool is still stopped eventually.
-const IN_FLIGHT_TOOL_IDLE_FACTOR: u32 = 4;
 const TOOL_FAILURE_LOOP_NOTICE: &str = "[automatic notice] This tool call has failed with the same result twice. Stop retrying it and change the command, inputs, or approach. One more identical failure will stop the run.";
 
 fn startup_timeout(idle_timeout: Duration) -> Duration {

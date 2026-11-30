@@ -16,11 +16,6 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
             ("gpt-6.1-terra", Tier2Review),
             ("gpt-6.2-astra", Tier3Arch),
         ],
-        Antigravity => &[
-            ("gemini-4-hydrogen", Tier1Fast),
-            ("gemini-4-argon", Tier2Review),
-            ("gemini-4-neon", Tier3Arch),
-        ],
         OpenCode => &[
             ("opencode/deepseek-v4.1-flash-free", Tier0FreeLocal),
             ("opencode/flint-40b-free", Tier0FreeLocal),
@@ -35,6 +30,7 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
             ("neon", Tier3Arch),
         ],
         Mock => &[("mock-fast", Tier0FreeLocal)],
+        _ => &[],
     };
     entries
         .iter()
@@ -70,7 +66,6 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
                 200_000
             }
         }
-        ProviderId::Antigravity => 1_000_000,
         ProviderId::OpenCode => {
             if lower.contains("9b")
                 || lower.contains("4b")
@@ -84,16 +79,18 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
         }
         ProviderId::GeminiApp => 0, // The app does not expose a context limit.
         ProviderId::Mock => 200_000,
+        _ => 0,
     }
 }
 
 fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
     let effort_levels: &[&str] = match provider {
-        ProviderId::Claude | ProviderId::Antigravity => &["low", "medium", "high", "xhigh", "max"],
+        ProviderId::Claude => &["low", "medium", "high", "xhigh", "max"],
         ProviderId::Codex => &["low", "medium", "high", "xhigh"],
         ProviderId::OpenCode => &["low", "medium", "high", "max"],
         ProviderId::GeminiApp => &["low", "standard", "high", "app"],
         ProviderId::Mock => &[],
+        _ => &[],
     };
     ModelSpec {
         provider,

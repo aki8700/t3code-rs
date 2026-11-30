@@ -1,5 +1,5 @@
 use super::*;
-use crate::{AntigravityDriver, ClaudeDriver, CodexDriver, OpenCodeDriver, test_request};
+use crate::{ClaudeDriver, CodexDriver, OpenCodeDriver, test_request};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use t3_core::{
     traits::ProviderDriver,
@@ -152,31 +152,6 @@ printf '{{"type":"system","session_id":"%s:%s"}}\n' "$$" "$!"
     assert!(receive(&mut rx).await.is_none());
     assert!(active.lock().unwrap().is_empty());
 }
-
-pub(super) async fn run_agy_fixture(script: &str, idle: Duration) -> Vec<StreamEvent> {
-    let fixture = Fixture::new(script);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    run_turn_with_idle_timeout(
-        &ActiveRunMap::default(),
-        Uuid::new_v4(),
-        ProviderId::Antigravity,
-        command(&fixture.binary()),
-        Input::None,
-        None,
-        tx,
-        idle,
-    )
-    .await
-    .unwrap();
-    let mut events = Vec::new();
-    while let Some(event) = receive(&mut rx).await {
-        events.push(event);
-    }
-    events
-}
-
-// agy holds every later step on stdout until an ACTIVE tool step finishes,
-// so a long background command looks silent even though the agent is working.
 
 pub(super) async fn run_claude_fixture(script: &str, idle: Duration) -> Vec<StreamEvent> {
     let fixture = Fixture::new(script);

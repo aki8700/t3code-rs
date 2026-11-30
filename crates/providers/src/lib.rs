@@ -9,7 +9,7 @@ mod retry;
 mod watchdog;
 
 pub use catalog::context_window_for;
-pub use cli_drivers::{AntigravityDriver, ClaudeDriver, CodexDriver, OpenCodeDriver};
+pub use cli_drivers::{ClaudeDriver, CodexDriver, OpenCodeDriver};
 pub use mock::MockDriver;
 #[cfg(unix)]
 pub use process::startup::with_spawn_hook;
@@ -47,17 +47,11 @@ impl ProviderRegistry {
                 ProviderId::GeminiApp => continue, // The desktop bridge is supplied by the server.
                 ProviderId::Claude => Arc::new(ClaudeDriver::new(cfg.providers.claude_bin.clone())),
                 ProviderId::Codex => Arc::new(CodexDriver::new(cfg.providers.codex_bin.clone())),
-                ProviderId::Antigravity => Arc::new(
-                    AntigravityDriver::with_data_dir(
-                        cfg.providers.antigravity_bin.clone(),
-                        cfg.antigravity_dir(),
-                    )
-                    .with_mcp(cfg.antigravity_mcp_enabled),
-                ),
                 ProviderId::OpenCode => {
                     Arc::new(OpenCodeDriver::new(cfg.providers.opencode_bin.clone()))
                 }
                 ProviderId::Mock => Arc::new(MockDriver::new()),
+                _ => continue,
             };
             registry.register(driver);
         }

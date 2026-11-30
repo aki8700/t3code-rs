@@ -106,49 +106,6 @@ fn codex_ndjson_handles_snapshots_and_completed_items() {
 }
 
 #[test]
-fn antigravity_ndjson_handles_conversation_chunks_and_tools() {
-    let events = fixture(
-        ProviderId::Antigravity,
-        r#"
-{"type":"init","conversation_id":"agy-s"}
-{"type":"assistant_delta","delta":{"text":"answer"}}
-{"type":"thinking","thinking":"consider"}
-{"type":"tool_call","name":"read","id":"c"}
-{"type":"tool_result","id":"c","output":"ok"}
-{"type":"command_execution","command":"pwd"}
-{"type":"file_change","path":"notes"}
-{"type":"result","status":"success","response":"answer","usage":{"inputTokens":8,"outputTokens":3}}
-"#,
-    );
-    assert_eq!(
-        event_types(&events),
-        [
-            "session_started",
-            "assistant_delta",
-            "reasoning_delta",
-            "item",
-            "item",
-            "item",
-            "item",
-            "usage",
-            "completed"
-        ]
-    );
-    assert_eq!(events[0]["provider_session_id"], "agy-s");
-    assert_eq!(events[1]["text"], "answer");
-    assert_eq!(events[2]["text"], "consider");
-    assert_eq!(events[3]["kind"], "tool_call");
-    assert_eq!(events[4]["kind"], "tool_result");
-    assert_eq!(events[5]["kind"], "command_execution");
-    assert_eq!(events[6]["kind"], "file_change");
-    assert_eq!(
-        events[7],
-        json!({"type":"usage","input_tokens":8,"output_tokens":3})
-    );
-    assert_eq!(events[8]["final_text"], "answer");
-}
-
-#[test]
 fn opencode_ndjson_emits_incremental_usage_until_end_of_stdout() {
     let events = fixture(
         ProviderId::OpenCode,
@@ -211,11 +168,6 @@ fn provider_specific_limit_and_error_events() {
             r#"{"type":"turn.failed","error":{"message":"fixture failure"}}"#,
         ),
         (
-            ProviderId::Antigravity,
-            r#"{"type":"error","error":{"code":"RESOURCE_EXHAUSTED","retry_after_ms":2500}}"#,
-            r#"{"type":"result","status":"failed","error":"fixture failure"}"#,
-        ),
-        (
             ProviderId::OpenCode,
             r#"{"type":"error","error":{"name":"APIError","data":{"message":"request failed","statusCode":429,"retry_after":3}}}"#,
             r#"{"type":"error","error":{"data":{"message":"fixture failure"}}}"#,
@@ -231,19 +183,6 @@ fn provider_specific_limit_and_error_events() {
             [json!({"type":"failed","message":"fixture failure"})]
         );
     }
-}
-
-#[test]
-fn antigravity_individual_quota_error_keeps_reset_time() {
-    let events = fixture(
-        ProviderId::Antigravity,
-        r#"{"type":"error","error":{"code":"USAGE_LIMIT_EXCEEDED","message":"Individual quota reached"},"reset_at":"2026-11-27T03:00:00Z"}"#,
-    );
-
-    assert_eq!(event_types(&events), ["rate_limited"]);
-    assert_eq!(events[0]["message"], "Individual quota reached");
-    assert_eq!(events[0]["reset_at"], "2026-11-27T03:00:00Z");
-    assert_eq!(events[0]["error_code"], "USAGE_LIMIT_EXCEEDED");
 }
 
 #[test]
@@ -299,49 +238,6 @@ fn codex_turn_totals_are_not_reported_as_context_size() {
             "reasoning_tokens":250
         })
     );
-}
-
-#[test]
-fn antigravity_event_envelope_parses_live_agy_stream_json() {
-    let lines = concat!(
-        r#"{"event":"init","conversation_id":"24110f9c-db50-4069-bfc0-db874b6832cb","init":{"model":"gemini-4-hydrogen"}}"#,
-        "\n",
-        r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK","usage":{"input_tokens":11126,"output_tokens":49}}}"#,
-        "\n",
-        r#"{"event":"result","result":{"conversation_id":"24110f9c-db50-4069-bfc0-db874b6832cb","status":"SUCCESS","response":"OK\n","usage":{"input_tokens":11126,"output_tokens":49}}}"#,
-    );
-    let events = fixture(ProviderId::Antigravity, lines);
-    assert_eq!(
-        event_types(&events),
-        [
-            "session_started",
-            "assistant_delta",
-            "context_usage",
-            "usage",
-            "completed"
-        ]
-    );
-    assert_eq!(
-        events[0]["provider_session_id"],
-        "24110f9c-db50-4069-bfc0-db874b6832cb"
-    );
-    assert_eq!(events[1]["text"], "OK");
-    assert_eq!(
-        events[2],
-        json!({
-            "type": "context_usage",
-            "context_tokens": 11175,
-            "input_tokens": 11126,
-            "output_tokens": 49,
-            "cache_read_tokens": 0,
-            "cache_write_tokens": 0
-        })
-    );
-    assert_eq!(
-        events[3],
-        json!({"type":"usage","input_tokens":11126,"output_tokens":49})
-    );
-    assert_eq!(events[4]["final_text"], "OK\n");
 }
 
 #[test]

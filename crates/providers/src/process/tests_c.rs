@@ -219,25 +219,6 @@ exit 37
     ));
 }
 #[tokio::test]
-async fn idle_timeout_waits_for_in_flight_agy_tool() {
-    let events = run_agy_fixture(
-            r#"
-printf '%s\n' '{"event":"init","conversation_id":"c"}' \
-  '{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"run_command"}}'
-/bin/sleep 2.5
-printf '%s\n' '{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"DONE","tool_name":"run_command"}}' \
-  '{"event":"result","result":{"status":"SUCCESS","response":"done"}}'
-"#,
-            Duration::from_secs(1),
-        )
-        .await;
-    assert!(
-        matches!(events.last(), Some(StreamEvent::Completed { final_text: Some(text) }) if text == "done"),
-        "{events:?}"
-    );
-}
-
-#[tokio::test]
 async fn provider_exit_failure_after_result_still_fails() {
     let events = run_claude_fixture(
         r#"

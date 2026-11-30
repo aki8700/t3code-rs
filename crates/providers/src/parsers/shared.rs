@@ -17,14 +17,6 @@ pub(super) fn first_string<'a>(value: &'a Value, fields: &[&str]) -> Option<&'a 
     fields.iter().find_map(|field| string(value, field))
 }
 
-pub(super) fn chunk_text(value: &Value) -> Option<&str> {
-    first_string(
-        value,
-        &["text", "thinking", "reasoning", "content", "delta"],
-    )
-    .or_else(|| first_string(&value["delta"], &["text", "thinking", "content"]))
-}
-
 pub(super) fn push_delta(out: &mut Vec<StreamEvent>, text: Option<&str>, reasoning: bool) -> bool {
     let Some(text) = text.filter(|text| !text.is_empty()) else {
         return false;
@@ -149,14 +141,6 @@ pub(super) fn push_context_usage(
     let cache_read_tokens = cache_read.unwrap_or(0);
     let cache_write_tokens = cache_write.unwrap_or(0);
     let (input_tokens, context_tokens) = match provider {
-        ProviderId::Antigravity if value["promptTokenCount"].is_u64() => {
-            // Gemini `promptTokenCount` already includes `cachedContentTokenCount`.
-            let fresh = raw_input.saturating_sub(cache_read_tokens);
-            let ctx = raw_input
-                .saturating_add(cache_write_tokens)
-                .saturating_add(output_tokens);
-            (fresh, ctx)
-        }
         _ => {
             let ctx = raw_input
                 .saturating_add(cache_read_tokens)
@@ -208,19 +192,6 @@ pub(super) fn push_usage_fields(
         output_tokens: fields.output_tokens,
         reasoning_tokens: fields.reasoning_tokens,
     });
-}
-
-pub(super) fn stream_json_result(provider: ProviderId, event: &Value, out: &mut Vec<StreamEvent>) {
-    push_usage(
-        out,
-        provider,
-        event
-            .get("usage")
-            .filter(|usage| usage_fields(usage).is_some())
-            .or_else(|| event.get("stats"))
-            .unwrap_or(&Value::Null),
-    );
-    complete_json_result(event, out);
 }
 
 pub(super) fn stream_json_result_without_usage(event: &Value, out: &mut Vec<StreamEvent>) {

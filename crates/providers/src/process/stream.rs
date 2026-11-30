@@ -103,17 +103,13 @@ pub(super) async fn read_events(
     let mut tool_loop = ToolLoopWatchdog::default();
     let mut failed_tools = ToolFailureWatchdog::default();
     let mut budget = TurnBudgetWatchdog::for_profile(tool_profile);
-    let mut in_flight = InFlightTools::default();
     let startup_limit = startup_timeout(idle_timeout);
     let mut saw_first_event = false;
     loop {
         let wait = if !saw_first_event {
             startup_limit.min(idle_timeout)
         } else {
-            match in_flight.oldest() {
-                Some(_) => idle_timeout * IN_FLIGHT_TOOL_IDLE_FACTOR,
-                None => idle_timeout,
-            }
+            idle_timeout
         };
         // A CLI waiting for the user's approval is silent by design, so an unanswered
         // request (or one answered during this wait) re-arms the idle limit.
@@ -137,14 +133,9 @@ pub(super) async fn read_events(
                         .into(),
                     ));
                 }
-                return Ok(ReadOutcome::Stopped(match in_flight.oldest() {
-                    Some(tool) => format!(
-                        "provider tool `{tool}` was still running with no stdout output after {}s",
-                        wait.as_secs()
-                    )
-                    .into(),
-                    None => "provider produced no stdout output before the idle timeout".into(),
-                }));
+                return Ok(ReadOutcome::Stopped(
+                    "provider produced no stdout output before the idle timeout".into(),
+                ));
             }
         };
         if chunk.is_empty() {
@@ -171,7 +162,6 @@ pub(super) async fn read_events(
             if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
                 redact_value(&mut value, secret);
             }
-            in_flight.observe(provider, &value);
             if value["type"] == "control_cancel_request"
                 && let Some(provider_request_id) = value["request_id"].as_str()
             {

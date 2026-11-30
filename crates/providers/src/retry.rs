@@ -475,14 +475,6 @@ mod tests {
             FailureClass::UsageLimit
         );
         assert_eq!(
-            classify_rate_limit(
-                ProviderId::Antigravity,
-                "Individual quota reached",
-                Some("RESOURCE_EXHAUSTED")
-            ),
-            FailureClass::UsageLimit
-        );
-        assert_eq!(
             classify_provider_failure(ProviderId::Claude, "invalid_api_key", None),
             FailureClass::Auth
         );
@@ -491,24 +483,12 @@ mod tests {
             FailureClass::ProviderError
         );
         assert_eq!(
-            classify_harness_failure(ProviderId::Antigravity, "CLI process: file not found", None),
-            FailureClass::HarnessError
-        );
-        assert_eq!(
             format_run_error(
                 FailureClass::UsageLimit,
                 "Individual quota reached",
                 Some("2026-11-27T03:00:00Z")
             ),
             "usage_limit: Individual quota reached (reset_at: 2026-11-27T03:00:00Z)"
-        );
-        assert_eq!(
-            format_delegated_error(
-                ProviderId::Antigravity,
-                "gemini-test",
-                "usage_limit: Individual quota reached (reset_at: 2026-11-27T03:00:00Z)"
-            ),
-            "usage_limit: provider=antigravity model=gemini-test reset_at=2026-11-27T03:00:00Z; re-run on another provider. Individual quota reached"
         );
     }
 
