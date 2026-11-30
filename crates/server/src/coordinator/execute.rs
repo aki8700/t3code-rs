@@ -156,15 +156,7 @@ impl RunCoordinator {
             tracing::warn!(%error, %run_id, "Could not clear finished provider process tracking");
         }
 
-        struct VerifyFailure {
-            command: String,
-            exit_code: Option<i32>,
-            timed_out: bool,
-            tail: String,
-            summary: String,
-            signature: String,
-        }
-        let mut verify_failure: Option<VerifyFailure> = None;
+        let mut verify_failure: Option<settle::VerifyFailure> = None;
         let mut verify_cancelled = false;
         let mut verify_failed_error: Option<String> = None;
         if !*cancellation.borrow()
@@ -252,7 +244,7 @@ impl RunCoordinator {
                                 out.timed_out,
                                 &tail,
                             );
-                            verify_failure = Some(VerifyFailure {
+                            verify_failure = Some(settle::VerifyFailure {
                                 command: out.command.clone(),
                                 exit_code: out.exit_code,
                                 timed_out: out.timed_out,
@@ -323,9 +315,8 @@ impl RunCoordinator {
                 .is_some_and(|r| !r.stop_requested);
         // Persist a provider-reported terminal limit even if shutdown races finalization.
         // Other in-flight turns keep their session and inputs for crash recovery.
-        let terminal_limit = matches!(outcome.terminal, Some((RunStatus::RateLimited, _)))
-            || (matches!(outcome.terminal, Some((RunStatus::Failed, _)))
-                && outcome.failure_class == Some(FailureClass::UsageLimit));
+        let terminal_limit =
+            settle::is_terminal_limit(outcome.terminal.as_ref(), outcome.failure_class);
         if shutting_down_run && !terminal_limit {
             if let Err(error) = self.flush_output(thread_id, run_id, &mut outcome).await {
                 tracing::error!(%error, %run_id, "Could not keep the interrupted output");
@@ -339,199 +330,51 @@ impl RunCoordinator {
             }
             return None;
         }
-        let mut error_class = None;
-        let (mut status, mut error) = if cancelled && !shutting_down_run {
-            (RunStatus::Cancelled, Some("Interrupted".into()))
-        } else if let Err(error) = result
-            && !shutting_down_run
-        {
-            let message = error.to_string();
-            error_class = Some(classify_harness_failure(
-                current_selection.provider.clone(),
-                &message,
-                None,
-            ));
-            (RunStatus::Failed, Some(message))
+        let fallback_candidate = if outcome.hard_rate_limited && !outcome.had_side_effects {
+            self.pick_fallback_model(&current_selection, fallback_attempts)
         } else {
-            match outcome.terminal.take() {
-                Some(terminal) => {
-                    error_class = outcome.failure_class;
-                    terminal
-                }
-                None => {
-                    error_class = Some(FailureClass::HarnessError);
-                    (
-                        RunStatus::Failed,
-                        Some("provider ended without a completion event".into()),
-                    )
-                }
-            }
+            None
         };
-
-        let mut scheduled_auto_followup: Option<(Message, QueuedMeta)> = None;
-        let mut verify_passed = true;
-        if status == RunStatus::Completed
-            && let Some(failure) = verify_failure
-        {
-            verify_passed = false;
-            let max_fixes = self.0.settings.get().verify_max_auto_fixes.min(10) as u8;
-            let repeated = crate::verify::is_repeated_outcome(
-                &failure.signature,
-                last_verify_signature.as_deref(),
-                &verify_dead_ends,
-            );
-            if verify_fix_depth < max_fixes && !repeated {
-                let next_depth = verify_fix_depth + 1;
-                let fix_prompt = crate::verify::build_fix_prompt(
-                    &failure.command,
-                    failure.exit_code,
-                    failure.timed_out,
-                    &failure.summary,
-                    &failure.tail,
-                    next_depth,
-                    max_fixes,
-                    &verify_dead_ends,
-                );
-                let next_dead_ends = crate::verify::record_dead_end(
-                    verify_dead_ends,
-                    next_depth,
-                    failure.signature.clone(),
-                    failure.exit_code,
-                    failure.timed_out,
-                    failure.summary.clone(),
-                );
-                let notice = format!(
-                    "verify_command が失敗したため自動修正を試行します ({next_depth}/{max_fixes})"
-                );
-                let _ = self
-                    .append(NewTurnItem {
-                        thread_id,
-                        run_id,
-                        kind: TurnItemKind::SystemNotice,
-                        summary: Some(notice.clone()),
-                        payload: json!({
-                            "message": notice,
-                            "verify_fix_depth": next_depth,
-                            "verify_max_auto_fixes": max_fixes,
-                            "saw": failure.summary,
-                            "dead_ends_count": next_dead_ends.len(),
-                        }),
-                        searchable_text: None,
-                    })
-                    .await;
-                scheduled_auto_followup = Some((
-                    Message {
-                        prompt: fix_prompt,
-                        behavior: None,
-                        attachment_ids: Vec::new(),
-                        model_selection: Some(current_selection.clone()),
-                        auto_wake: false,
-                        mode_ceiling: None,
-                    },
-                    QueuedMeta {
-                        notify_parent,
-                        wake_depth,
-                        mode_ceiling: Some(
-                            mode_ceiling.unwrap_or((thread.runtime_mode, thread.interaction_mode)),
-                        ),
-                        verify_fix_depth: next_depth,
-                        last_verify_signature: Some(failure.signature),
-                        verify_dead_ends: next_dead_ends,
-                        fallback_attempts,
-                    },
-                ));
-            } else {
-                let (reason, notice, err_msg) = if repeated {
-                    (
-                        "same_result_twice",
-                        format!(
-                            "verify_command が同じ失敗を繰り返したため自動修正を打ち切りエスカレーションします（{}）",
-                            failure.summary
-                        ),
-                        format!(
-                            "verify_command repeated the same failure (escalated): {}",
-                            failure.summary
-                        ),
-                    )
-                } else {
-                    (
-                        "max_attempts_reached",
-                        format!(
-                            "verify_command が自動修正上限（{max_fixes} 回）に達したためエスカレーションします（{}）",
-                            failure.summary
-                        ),
-                        verify_failed_error.unwrap_or_else(|| "verify_command failed".into()),
-                    )
-                };
-                if max_fixes > 0 {
-                    let _ = self
-                        .append(NewTurnItem {
-                            thread_id,
-                            run_id,
-                            kind: TurnItemKind::SystemNotice,
-                            summary: Some(notice.clone()),
-                            payload: json!({
-                                "message": notice,
-                                "reason": reason,
-                                "verify_fix_depth": verify_fix_depth,
-                                "verify_max_auto_fixes": max_fixes,
-                                "saw": failure.summary,
-                                "dead_ends": verify_dead_ends,
-                            }),
-                            searchable_text: None,
-                        })
-                        .await;
-                }
-                status = RunStatus::Failed;
-                error = Some(err_msg);
-                error_class = Some(FailureClass::HarnessError);
-            }
-        } else if status == RunStatus::RateLimited
-            && outcome.hard_rate_limited
-            && !outcome.had_side_effects
-            && let Some((fallback_model, next_fallback_idx)) =
-                self.pick_fallback_model(&current_selection, fallback_attempts)
-        {
-            let notice = format!(
-                "クォータ上限を検知したためフォールバックモデル {}/{} へ自動切替します",
-                fallback_model.provider.as_str(),
-                fallback_model.model
-            );
+        let decision = settle::decide_terminal(settle::SettleInput {
+            cancelled,
+            shutting_down_run,
+            result_error: result.err().map(|error| error.to_string()),
+            outcome_terminal: outcome.terminal.take(),
+            outcome_failure_class: outcome.failure_class,
+            outcome_hard_rate_limited: outcome.hard_rate_limited,
+            outcome_had_side_effects: outcome.had_side_effects,
+            current_selection: &current_selection,
+            thread_modes: (thread.runtime_mode, thread.interaction_mode),
+            mode_ceiling,
+            original_prompt,
+            attachment_ids: &attachment_ids,
+            notify_parent,
+            wake_depth,
+            verify_fix_depth,
+            last_verify_signature,
+            verify_dead_ends,
+            verify_max_auto_fixes: self.0.settings.get().verify_max_auto_fixes.min(10) as u8,
+            verify_failure,
+            verify_failed_error,
+            fallback_attempts,
+            fallback_candidate,
+        });
+        let mut status = decision.status;
+        let mut error = decision.error;
+        let mut error_class = decision.error_class;
+        let verify_passed = decision.verify_passed;
+        let scheduled_auto_followup = decision.scheduled_auto_followup;
+        for notice in decision.notices {
             let _ = self
                 .append(NewTurnItem {
                     thread_id,
                     run_id,
                     kind: TurnItemKind::SystemNotice,
-                    summary: Some(notice.clone()),
-                    payload: json!({
-                        "message": notice,
-                        "fallback_provider": fallback_model.provider,
-                        "fallback_model": fallback_model.model,
-                    }),
+                    summary: Some(notice.summary),
+                    payload: notice.payload,
                     searchable_text: None,
                 })
                 .await;
-            scheduled_auto_followup = Some((
-                Message {
-                    prompt: original_prompt,
-                    behavior: None,
-                    attachment_ids: attachment_ids.clone(),
-                    model_selection: Some(fallback_model),
-                    auto_wake: false,
-                    mode_ceiling: None,
-                },
-                QueuedMeta {
-                    notify_parent,
-                    wake_depth,
-                    mode_ceiling: Some(
-                        mode_ceiling.unwrap_or((thread.runtime_mode, thread.interaction_mode)),
-                    ),
-                    verify_fix_depth,
-                    last_verify_signature,
-                    verify_dead_ends,
-                    fallback_attempts: next_fallback_idx,
-                },
-            ));
         }
 
         if let Err(failure) = self.flush_output(thread_id, run_id, &mut outcome).await {
@@ -646,12 +489,7 @@ impl RunCoordinator {
         outcome.cache_read = tokens.cache_read;
         outcome.cache_creation = tokens.cache_creation;
         outcome.reasoning_tokens = tokens.reasoning;
-        let thread_status = match status {
-            RunStatus::Completed => ThreadStatus::Completed,
-            RunStatus::Cancelled => ThreadStatus::Interrupted,
-            RunStatus::RateLimited => ThreadStatus::RateLimited,
-            _ => ThreadStatus::Failed,
-        };
+        let thread_status = settle::thread_status_for_run(status);
         let store = &self.0.store;
         if let Err(error) = store
             .finish_run(
