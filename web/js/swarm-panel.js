@@ -55,20 +55,29 @@ export function createSwarmPanel({ state, api, ui, isMac, openThread, setRail, s
   const render = () => renderPanel();
   const renderAfterStore = () => { if (renderUi) renderUi(); else renderPanel(); };
 
-  function store(threadId, board) {
-    const prev = state.swarms.get(threadId);
-    if (board && prev?.board_id === board.board_id && board.head_seq < prev.head_seq) return;
-    if (board) state.swarms.set(threadId, board); else state.swarms.delete(threadId);
-    if (threadId === state.threadId) renderAfterStore();
+  function store(threadId, board, { pushed = false } = {}) {
+    const updates = new Map();
+    if (board) {
+      const coordinator = board.coordinator_thread_id || threadId;
+      const previous = state.swarms.get(coordinator);
+      if (previous?.board_id === board.board_id && board.head_seq < previous.head_seq) return;
+      for (const [id, cached] of state.swarms) {
+        if (cached.board_id === board.board_id) updates.set(id, null);
+      }
+      updates.set(coordinator, board);
+      for (const member of board.members) {
+        if (member.thread_id) updates.set(member.thread_id, board);
+      }
+    }
+    updates.set(threadId, board);
+    for (const [id, snapshot] of updates) {
+      if (pushed) pushes.set(id, (pushes.get(id) || 0) + 1);
+      if (snapshot) state.swarms.set(id, snapshot); else state.swarms.delete(id);
+    }
+    if (updates.has(state.threadId)) renderAfterStore();
   }
   function push(threadId, raw) {
-    const board = normalizeBoard(raw);
-    const ids = new Set([threadId]);
-    if (board) for (const [id, b] of state.swarms) if (b.board_id === board.board_id) ids.add(id);
-    for (const id of ids) {
-      pushes.set(id, (pushes.get(id) || 0) + 1);
-      store(id, board);
-    }
+    store(threadId, normalizeBoard(raw), { pushed: true });
   }
   async function load(threadId, { manual = false } = {}) {
     if (threadId !== state.threadId) return;

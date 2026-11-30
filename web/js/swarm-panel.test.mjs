@@ -62,4 +62,26 @@ describe('SwarmPanel request freshness', () => {
 
     assert.equal(state.swarms.get('thread-a').head_seq, 12);
   });
+
+  it('keeps a pushed worker status while first opening the worker thread', async () => {
+    const pending = deferred();
+    const state = { threadId: 'worker', swarms: new Map() };
+    const panel = panelFor(state, () => pending.promise);
+    const snapshot = (workerState) => ({
+      ...board('board-a', 12),
+      coordinator_thread_id: 'coordinator',
+      members: [
+        { thread_id: 'coordinator', role: 'coordinator' },
+        { thread_id: 'worker', role: 'worker', state: workerState },
+      ],
+    });
+    const request = panel.load('worker');
+
+    panel.push('coordinator', snapshot('working'));
+    pending.resolve(snapshot('waiting'));
+    await request;
+
+    assert.equal(panel.curBoard().members[1].state, 'working');
+    assert.equal(state.swarms.get('coordinator'), panel.curBoard());
+  });
 });
