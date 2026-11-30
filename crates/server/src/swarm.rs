@@ -752,6 +752,29 @@ impl RunCoordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(crate) async fn drop_wake_deliveries(&self, thread_id: Uuid, run_ids: &[Uuid]) {
+        if run_ids.is_empty() {
+            return;
+        }
+        {
+            let mut deliveries = self.deliveries();
+            if let Some(list) = deliveries.get_mut(&thread_id) {
+                list.retain(|delivery| !run_ids.contains(&delivery.run_id));
+                if list.is_empty() {
+                    deliveries.remove(&thread_id);
+                }
+            }
+        }
+        if let Err(error) = self
+            .0
+            .store
+            .delete_swarm_wake_deliveries(thread_id, run_ids)
+            .await
+        {
+            tracing::warn!(%error, %thread_id, "Could not delete cancelled swarm wake deliveries");
+        }
+    }
+
     async fn ensure_deliveries_loaded(&self, thread_id: Uuid) -> CoreResult<()> {
         let needs_load = {
             let deliveries = self.deliveries();
@@ -764,7 +787,30 @@ impl RunCoordinator {
         if rows.is_empty() {
             return Ok(());
         }
-        let loaded: Vec<WakeDelivery> = rows.into_iter().map(WakeDelivery::from_row).collect();
+        let active_run_id = self.active().get(&thread_id).map(|run| run.id);
+        let queued_ids: std::collections::HashSet<Uuid> = self
+            .0
+            .store
+            .list_queued_runs(thread_id)
+            .await?
+            .into_iter()
+            .map(|run| run.id)
+            .collect();
+        let live_rows: Vec<SwarmWakeDeliveryRow> = rows
+            .iter()
+            .filter(|row| Some(row.run_id) == active_run_id || queued_ids.contains(&row.run_id))
+            .cloned()
+            .collect();
+        if live_rows.len() != rows.len() {
+            self.0
+                .store
+                .replace_swarm_wake_deliveries(thread_id, live_rows.clone())
+                .await?;
+        }
+        if live_rows.is_empty() {
+            return Ok(());
+        }
+        let loaded: Vec<WakeDelivery> = live_rows.into_iter().map(WakeDelivery::from_row).collect();
         let mut deliveries = self.deliveries();
         let entry = deliveries.entry(thread_id).or_default();
         if entry.is_empty() {
@@ -2002,5 +2048,206 @@ mod tests {
         assert!(!msg.contains("@worker-2"));
         assert!(msg.len() <= MAX_MESSAGE_BYTES);
         validate_text(&msg).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_max_depth_wake_does_not_suppress_mentions_after_restart() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!("t3-swarm-wake-{}", Uuid::new_v4())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let make_state = || {
+            crate::ServerState::new(
+                ServerConfig {
+                    data_dir: dir.0.join("server"),
+                    enabled_providers: vec![ProviderId::Mock],
+                    default_model: ModelSelection {
+                        provider: ProviderId::Mock,
+                        model: "mock".into(),
+                        effort: None,
+                        agent: None,
+                    },
+                    ..Default::default()
+                },
+                "http://127.0.0.1:3774".into(),
+            )
+            .unwrap()
+        };
+
+        let (coord_id, worker_id) = {
+            let state = make_state();
+            let project = state
+                .store
+                .create_project("Swarm".into(), dir.0.clone())
+                .await
+                .unwrap();
+            let coord = state
+                .coordinator
+                .create_thread(CreateThread {
+                    project_id: project.id,
+                    title: "Coordinator".into(),
+                    model_selection: None,
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    isolation: IsolationMode::Shared,
+                    base_ref: None,
+                })
+                .await
+                .unwrap();
+            let worker = state
+                .coordinator
+                .create_thread(CreateThread {
+                    project_id: project.id,
+                    title: "w1".into(),
+                    model_selection: None,
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    isolation: IsolationMode::Shared,
+                    base_ref: None,
+                })
+                .await
+                .unwrap();
+            let board = state.store.ensure_swarm_board(coord.clone()).await.unwrap();
+            state
+                .store
+                .upsert_swarm_member(SwarmMember {
+                    board_id: board.board_id,
+                    name: "w1".into(),
+                    thread_id: worker.id,
+                    provider: ProviderId::Mock,
+                    model: "mock".into(),
+                    effort: None,
+                    state: "waiting".into(),
+                    role: "worker".into(),
+                    last_read_seq: 0,
+                    created_at: Utc::now(),
+                })
+                .await
+                .unwrap();
+
+            // Queue a max-depth wake on the coordinator and record its delivery row, then
+            // interrupt the thread so the queued run is cancelled while keeping members alive.
+            let queued_id = Uuid::new_v4();
+            let (queued_run, _) = state
+                .store
+                .enqueue_run(
+                    Run {
+                        id: queued_id,
+                        thread_id: coord.id,
+                        ordinal: 1,
+                        provider: ProviderId::Mock,
+                        model: "mock".into(),
+                        effort: None,
+                        status: RunStatus::Queued,
+                        prompt: "max-depth wake".into(),
+                        provider_session_id: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cache_read_tokens: None,
+                        cache_creation_tokens: None,
+                        reasoning_tokens: None,
+                        duration_ms: None,
+                        error_message: None,
+                        started_at: Utc::now(),
+                        completed_at: None,
+                    },
+                    NewTurnItem {
+                        thread_id: coord.id,
+                        run_id: queued_id,
+                        kind: TurnItemKind::UserMessage,
+                        summary: None,
+                        payload: serde_json::json!({"text": "max-depth wake"}),
+                        searchable_text: None,
+                    },
+                    t3_store::QueuedRunInput {
+                        model_selection: coord.model_selection.clone(),
+                        attachment_ids: Vec::new(),
+                        notify_parent: false,
+                        wake_depth: MAX_WAKE_DEPTH,
+                        mode_ceiling: None,
+                        verify_fix_depth: 0,
+                        last_verify_signature: None,
+                        verify_dead_ends: Vec::new(),
+                        fallback_attempts: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .coordinator
+                .record_delivery(
+                    coord.id,
+                    WakeDelivery {
+                        run_id: queued_run.id,
+                        from: 0,
+                        to: 1,
+                        redeliveries: 0,
+                        wake_depth: MAX_WAKE_DEPTH,
+                        mode_ceiling: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+            state.coordinator.interrupt(coord.id).await.unwrap();
+            assert!(
+                state
+                    .store
+                    .list_swarm_wake_deliveries(coord.id)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Also seed a stale max-depth delivery row for a dead run to prove restart recovery
+            // ignores deliveries whose runs are no longer queued or running.
+            state
+                .store
+                .upsert_swarm_wake_delivery(SwarmWakeDeliveryRow {
+                    thread_id: coord.id,
+                    run_id: Uuid::new_v4(),
+                    from_seq: 1,
+                    to_seq: 2,
+                    redeliveries: 0,
+                    wake_depth: MAX_WAKE_DEPTH,
+                    mode_ceiling: None,
+                })
+                .await
+                .unwrap();
+
+            (coord.id, worker.id)
+        };
+
+        // Reopen ServerState (simulated restart) and post a mention from the coordinator.
+        let restarted = make_state();
+        let (board, post) = restarted
+            .coordinator
+            .post_message_outcome(coord_id, None, "@w1 resume after cancel".into())
+            .await
+            .unwrap();
+        assert_eq!(post.woken, vec!["w1".to_owned()]);
+        assert!(
+            !board
+                .messages
+                .iter()
+                .any(|message| message.text.contains("wake depth limit")),
+            "stale cancelled delivery must not suppress mentions: {:?}",
+            board.messages
+        );
+        assert_eq!(restarted.coordinator.wake_depth(coord_id), 0);
+        assert!(
+            restarted
+                .store
+                .list_swarm_wake_deliveries(coord_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        restarted.coordinator.interrupt(worker_id).await.unwrap();
     }
 }
