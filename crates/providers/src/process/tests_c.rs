@@ -328,3 +328,64 @@ printf '%s\n' '{"type":"control_cancel_request","request_id":"cli-req-1"}'
         "{failed:?}"
     );
 }
+
+/// Daemon restart recovery resumes many runs at once. Each gated child holds
+/// every other pending child's exec-status pipe until it execs, so concurrent
+/// gated spawns used to deadlock on the active-run lock (2026-11-29 incident).
+#[test]
+fn concurrent_gated_spawns_all_reach_exec() {
+    const TURNS: usize = 8;
+    let fixture = Arc::new(Fixture::new("touch \"ran-$$\""));
+    let owner = Arc::clone(&fixture);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    // A deadlock blocks Tokio workers inside std locks, so the runtime could
+    // never shut down. Run it on a detached thread and fail on a timeout instead.
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let results = runtime.block_on(async move {
+            let driver = Arc::new(OpenCodeDriver::new(fixture.binary()));
+            let turns: Vec<_> = (0..TURNS)
+                .map(|_| {
+                    let driver = Arc::clone(&driver);
+                    let mut req = test_request(ProviderId::OpenCode);
+                    req.workspace_dir = fixture.0.clone();
+                    tokio::spawn(async move {
+                        let (tx, _rx) = mpsc::unbounded_channel();
+                        // A slow registration keeps every child inside its gate together.
+                        startup::with_spawn_hook(driver.run_turn(req, tx), |_, _| async {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            Ok(())
+                        })
+                        .await
+                    })
+                })
+                .collect();
+            let mut results = Vec::new();
+            for turn in turns {
+                results.push(turn.await.unwrap().map_err(|err| err.to_string()));
+            }
+            results
+        });
+        let _ = done_tx.send(results);
+    });
+    let results = done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("concurrent gated spawns deadlocked");
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    let ran = fs::read_dir(&owner.0)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("ran-")
+        })
+        .count();
+    assert_eq!(ran, TURNS);
+}

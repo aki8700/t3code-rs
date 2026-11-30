@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
     thread,
 };
-use tokio::process::Child;
+use tokio::{process::Child, sync::oneshot};
 
 type Hook =
     Arc<dyn Fn(i32, String) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send>> + Send + Sync>;
@@ -67,17 +67,19 @@ fn await_gate(reader: &mut io::PipeReader, parent: libc::pid_t) -> io::Result<()
     }
 }
 
-fn join(launch: thread::JoinHandle<io::Result<Child>>) -> io::Result<Child> {
-    launch
-        .join()
-        .map_err(|_| io::Error::other("CLI spawn thread panicked"))?
-}
+/// Gated CLIs fork and exec one at a time. A child forked while another waits in
+/// its gate inherits that child's exec-status pipe, so the first `Command::spawn`
+/// cannot return until the second child execs too. Overlapping gates therefore
+/// deadlocked once each parent waited for the other (2026-11-29 restart recovery).
+static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-type Spawn = Box<dyn FnOnce() -> io::Result<Child> + Send>;
-
-pub(super) async fn prepare(mut cmd: Command) -> CoreResult<Spawn> {
+/// Spawn `cmd`, registering it through the task's spawn hook before it may exec.
+/// The outer error is a failed handshake or hook; the inner one is a failed spawn.
+/// Dropping the future never leaves an exec'd process group without an owner.
+pub(super) async fn spawn(mut cmd: Command) -> CoreResult<io::Result<Child>> {
+    let _serial = SPAWN_LOCK.lock().await;
     let Ok(record) = SPAWN_HOOK.try_with(Arc::clone) else {
-        return Ok(Box::new(move || cmd.spawn()));
+        return Ok(cmd.spawn());
     };
     let (mut pid_reader, mut pid_writer) = io::pipe().map_err(process_error)?;
     let (mut gate_reader, writer) = io::pipe().map_err(process_error)?;
@@ -95,15 +97,24 @@ pub(super) async fn prepare(mut cmd: Command) -> CoreResult<Spawn> {
         });
     }
 
-    // Command::spawn waits for exec. Give it its own thread so the async SQLite
-    // hook (including its blocking-pool work) can run on any Tokio runtime.
+    // Command::spawn blocks until exec, so it runs on its own thread and the async
+    // SQLite hook (including its blocking-pool work) can run on any Tokio runtime.
     let runtime = tokio::runtime::Handle::current();
-    let launch = thread::Builder::new()
+    let (child_tx, child_rx) = oneshot::channel();
+    thread::Builder::new()
         .spawn(move || {
             let _entered = runtime.enter();
-            cmd.spawn()
+            // A dropped turn cannot adopt the exec'd CLI, so its group is killed here.
+            if let Err(Ok(child)) = child_tx.send(cmd.spawn()) {
+                super::GroupCleanup(child.id()).kill();
+            }
         })
         .map_err(process_error)?;
+    let launched = |child_rx: oneshot::Receiver<io::Result<Child>>| async move {
+        child_rx
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("CLI spawn thread exited without a result")))
+    };
     let mut bytes = [0; size_of::<libc::pid_t>()];
     let pid_read =
         tokio::task::spawn_blocking(move || pid_reader.read_exact(&mut bytes).map(|()| bytes))
@@ -115,7 +126,7 @@ pub(super) async fn prepare(mut cmd: Command) -> CoreResult<Spawn> {
         Ok(bytes) => bytes,
         Err(err) => {
             drop(permit);
-            return Err(process_error(join(launch).err().unwrap_or(err)));
+            return Err(process_error(launched(child_rx).await.err().unwrap_or(err)));
         }
     };
     let pid = libc::pid_t::from_ne_bytes(bytes);
@@ -134,12 +145,10 @@ pub(super) async fn prepare(mut cmd: Command) -> CoreResult<Spawn> {
     .map_err(|err| CoreError::Provider(format!("CLI start-time probe task failed: {err}")))?
     .ok_or_else(|| CoreError::Provider(format!("could not identify starting CLI process {pid}")))?;
     record(pid, start).await?;
-    // Release and obtain the Child in one poll under the active-run lock, so a
-    // cancelled turn cannot leave an exec'd process group without its RunGuard.
-    Ok(Box::new(move || {
-        permit.0.take().expect("pending gate").write_all(&[1])?;
-        join(launch)
-    }))
+    if let Err(err) = permit.0.take().expect("pending gate").write_all(&[1]) {
+        return Ok(Err(err));
+    }
+    Ok(launched(child_rx).await)
 }
 
 pub(super) fn has_hook() -> bool {
