@@ -306,9 +306,9 @@ fn antigravity_event_envelope_parses_live_agy_stream_json() {
     let lines = concat!(
         r#"{"event":"init","conversation_id":"24110f9c-db50-4069-bfc0-db874b6832cb","init":{"model":"gemini-4-hydrogen"}}"#,
         "\n",
-        r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK","usage":{"promptTokenCount":11126,"cachedContentTokenCount":1000,"candidatesTokenCount":49,"thinking_tokens":10}}}"#,
+        r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK","usage":{"input_tokens":11126,"output_tokens":49}}}"#,
         "\n",
-        r#"{"event":"result","result":{"conversation_id":"24110f9c-db50-4069-bfc0-db874b6832cb","status":"SUCCESS","response":"OK\n","usage":{"promptTokenCount":11126,"cachedContentTokenCount":1000,"candidatesTokenCount":49,"thinking_tokens":10}}}"#,
+        r#"{"event":"result","result":{"conversation_id":"24110f9c-db50-4069-bfc0-db874b6832cb","status":"SUCCESS","response":"OK\n","usage":{"input_tokens":11126,"output_tokens":49}}}"#,
     );
     let events = fixture(ProviderId::Antigravity, lines);
     assert_eq!(
@@ -316,7 +316,6 @@ fn antigravity_event_envelope_parses_live_agy_stream_json() {
         [
             "session_started",
             "assistant_delta",
-            "context_usage",
             "context_usage",
             "usage",
             "completed"
@@ -332,28 +331,17 @@ fn antigravity_event_envelope_parses_live_agy_stream_json() {
         json!({
             "type": "context_usage",
             "context_tokens": 11175,
-            "input_tokens": 10126,
+            "input_tokens": 11126,
             "output_tokens": 49,
-            "cache_read_tokens": 1000,
+            "cache_read_tokens": 0,
             "cache_write_tokens": 0
         })
     );
     assert_eq!(
         events[3],
-        json!({
-            "type": "context_usage",
-            "context_tokens": 11175,
-            "input_tokens": 10126,
-            "output_tokens": 49,
-            "cache_read_tokens": 1000,
-            "cache_write_tokens": 0
-        })
+        json!({"type":"usage","input_tokens":11126,"output_tokens":49})
     );
-    assert_eq!(
-        events[4],
-        json!({"type":"usage","input_tokens":11126,"cache_read_tokens":1000,"output_tokens":49,"reasoning_tokens":10})
-    );
-    assert_eq!(events[5]["final_text"], "OK\n");
+    assert_eq!(events[4]["final_text"], "OK\n");
 }
 
 #[test]

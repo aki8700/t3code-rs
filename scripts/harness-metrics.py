@@ -7,10 +7,10 @@ calculation double-counted reasoning, which providers report as an output
 detail. The parser normalizes Claude input by adding its cache read/write
 counts (crates/providers/src/parsers/shared.rs:195-203); Codex retains the
 provider input/output values while exposing cached input and reasoning as
-details (parsers/tests.rs:283-301). Antigravity's fixed fixture reports
-promptTokenCount=11126 with 1000 cached tokens, keeps 11126 as normalized
-input, and subtracts cache only for fresh context input (shared.rs:151-177;
-parsers/tests.rs:305-343). OpenCode emits summed input and output usage without
+details (parsers/tests.rs:283-301). Antigravity's live fixture reports only
+input_tokens=11126 and output_tokens=49 (parsers/tests.rs:305-345). When
+promptTokenCount is present it already includes cached input, which is
+subtracted only for fresh context input (shared.rs:151-166). OpenCode emits summed input and output usage without
 separate cache or reasoning fields in its fixture (parsers/tests.rs:152-197).
 Cache and reasoning fields remain diagnostic
 subcounts and are never added to `total_tokens`. Missing usage and measured

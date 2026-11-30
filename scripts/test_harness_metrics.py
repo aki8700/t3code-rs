@@ -100,7 +100,7 @@ class HarnessMetricsTests(unittest.TestCase):
 
     def test_total_tokens_count_normalized_input_and_output_once_per_provider(self):
         # These are the normalized Usage values asserted by parsers/tests.rs:
-        # Claude (348-385), Codex (283-301), Antigravity (305-343), and
+        # Claude (348-385), Codex (283-301), Antigravity (305-345), and
         # OpenCode (152-197; summed across step usage events).
         rows = [
             {"provider": '"claude"', "status": '"completed"', "input_tokens": 41620,
@@ -110,7 +110,7 @@ class HarnessMetricsTests(unittest.TestCase):
              "output_tokens": 3658, "reasoning_tokens": 250, "cache_read_tokens": 1096832,
              "cache_creation_tokens": 400, "duration_ms": 1, "role": "direct:user", "error_message": None},
             {"provider": '"antigravity"', "status": '"completed"', "input_tokens": 11126,
-             "output_tokens": 49, "reasoning_tokens": 10, "cache_read_tokens": 1000,
+             "output_tokens": 49, "reasoning_tokens": None, "cache_read_tokens": None,
              "cache_creation_tokens": None, "duration_ms": 1, "role": "direct:user", "error_message": None},
             {"provider": '"opencode"', "status": '"completed"', "input_tokens": 32,
              "output_tokens": 9, "reasoning_tokens": None, "cache_read_tokens": None,
@@ -124,7 +124,7 @@ class HarnessMetricsTests(unittest.TestCase):
         self.assertEqual(report["by_provider"]["codex"]["total_tokens"], 1152565)
         self.assertEqual(report["by_provider"]["antigravity"]["total_tokens"], 11175)
         self.assertEqual(report["by_provider"]["opencode"]["total_tokens"], 41)
-        self.assertEqual(report["reasoning_tokens"], 360)
+        self.assertEqual(report["reasoning_tokens"], 350)
         claude_reasoning_example = dict(rows[0], input_tokens=0, output_tokens=100,
                                        reasoning_tokens=40, cache_read_tokens=0,
                                        cache_creation_tokens=0)
