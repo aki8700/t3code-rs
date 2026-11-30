@@ -1,5 +1,5 @@
 use crate::common::*;
-use axum::http::Method;
+use axum::{Router, http::Method};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use t3_core::{AuthConfig, ServerConfig, ThreadStatus, WsServerMessage};
