@@ -39,8 +39,8 @@ impl ProviderRegistry {
             drivers: HashMap::new(),
             order: Vec::new(),
         };
-        for &id in &cfg.enabled_providers {
-            if registry.drivers.contains_key(&id) {
+        for id in &cfg.enabled_providers {
+            if registry.drivers.contains_key(id) {
                 continue;
             }
             let driver: Arc<dyn ProviderDriver> = match id {
@@ -60,7 +60,7 @@ impl ProviderRegistry {
 
     pub fn register(&mut self, driver: Arc<dyn ProviderDriver>) {
         let id = driver.provider_id();
-        if self.drivers.insert(id, driver).is_none() {
+        if self.drivers.insert(id.clone(), driver).is_none() {
             self.order.push(id);
         }
     }

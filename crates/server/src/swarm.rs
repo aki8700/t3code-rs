@@ -1388,7 +1388,7 @@ fn silent_end_text(member: &SwarmMember, status: RunStatus, error: Option<&str>)
     if matches!(status, RunStatus::Failed | RunStatus::RateLimited)
         && let Some(error) = error
     {
-        let delegated = format_delegated_error(member.provider, &member.model, error);
+        let delegated = format_delegated_error(member.provider.clone(), &member.model, error);
         let delegated: String = delegated.chars().take(ENDED_ERROR_CHARS).collect();
         format!(
             "{}\n@coordinator [system] worker {name} ended ({status:?}) without posting",
@@ -1452,12 +1452,14 @@ fn can_dispatch(caller: &Thread, target: &Thread) -> bool {
 }
 
 fn worker_model(default: &ModelSelection, spec: &SwarmWorkerSpec) -> ModelSelection {
-    let provider = spec.provider.unwrap_or(default.provider);
+    let provider = spec.provider.clone().unwrap_or(default.provider.clone());
     let model = spec.model.clone().unwrap_or_else(|| {
         if provider == default.provider {
             default.model.clone()
         } else {
-            ProviderRegistry::default_models(provider).remove(0).id
+            ProviderRegistry::default_models(provider.clone())
+                .remove(0)
+                .id
         }
     });
     let inherit = provider == default.provider && model == default.model;

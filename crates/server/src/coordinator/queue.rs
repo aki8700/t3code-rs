@@ -90,7 +90,7 @@ impl RunCoordinator {
         if let Some((hold, _)) = self.0.holds.blocking(selection, None) {
             return Err(CoreError::Provider(format_worker_error(
                 FailureClass::UsageLimit,
-                selection.provider,
+                selection.provider.clone(),
                 &selection.model,
                 Some(&hold.until.to_rfc3339()),
                 &format!("provider is held until its limit resets: {}", hold.reason),
@@ -208,7 +208,7 @@ impl RunCoordinator {
                     id,
                     thread_id: thread.id,
                     ordinal: 0,
-                    provider: selection.provider,
+                    provider: selection.provider.clone(),
                     model: selection.model.clone(),
                     effort: selection.effort.clone(),
                     status: RunStatus::Queued,
@@ -409,7 +409,7 @@ impl RunCoordinator {
         if model.model.trim().is_empty() {
             return Err(CoreError::InvalidArgument("model is required".into()));
         }
-        self.0.providers.get(model.provider).ok_or_else(|| {
+        self.0.providers.get(model.provider.clone()).ok_or_else(|| {
             CoreError::InvalidArgument(format!("provider {} is disabled", model.provider.as_str()))
         })
     }

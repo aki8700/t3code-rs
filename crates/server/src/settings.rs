@@ -487,6 +487,40 @@ mod tests {
     }
 
     #[test]
+    fn patch_preserves_unknown_provider_string_on_disk() {
+        let dir = TempDir::new("unknown-provider-persist");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        let provider = ProviderId::Unknown("antigravity".into());
+        cfg.enabled_providers = vec![provider.clone()];
+        let store = SettingsStore::load_or_init(&cfg);
+        store
+            .patch(
+                RuntimeSettingsPatch {
+                    default_model: Some(ModelSelection {
+                        provider,
+                        model: "legacy-model".into(),
+                        effort: None,
+                        agent: None,
+                    }),
+                    ..RuntimeSettingsPatch::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+
+        let raw = fs::read_to_string(cfg.runtime_settings_path()).unwrap();
+        assert!(raw.contains(r#""provider": "antigravity""#), "{raw}");
+        assert_eq!(
+            SettingsStore::load_or_init(&cfg)
+                .get()
+                .default_model
+                .provider
+                .as_str(),
+            "antigravity"
+        );
+    }
+
+    #[test]
     fn patch_rejects_disabled_provider_without_mutating_or_persisting() {
         let dir = TempDir::new("disabled-provider");
         let mut cfg = test_config(dir.path().to_path_buf());

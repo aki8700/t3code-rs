@@ -526,6 +526,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coalescing_legacy_queued_run_preserves_raw_provider() {
+        let (store, thread_id) = fixture().await;
+        let run = queued_run(thread_id);
+        let item = NewTurnItem {
+            thread_id,
+            run_id: run.id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: None,
+            payload: serde_json::json!({"text": "queued"}),
+            searchable_text: None,
+        };
+        let mut raw_input = serde_json::to_value(QueuedRunInput {
+            model_selection: mock_selection(),
+            attachment_ids: Vec::new(),
+            notify_parent: true,
+            wake_depth: 0,
+            mode_ceiling: None,
+            verify_fix_depth: 0,
+            last_verify_signature: None,
+            verify_dead_ends: Vec::new(),
+            fallback_attempts: 0,
+        })
+        .unwrap();
+        raw_input["model_selection"]["provider"] = serde_json::json!("antigravity");
+        let (run, _) = store
+            .enqueue_run(run, item, serde_json::from_value(raw_input).unwrap())
+            .await
+            .unwrap();
+
+        let queued = store.queued_run(thread_id, run.id).await.unwrap().unwrap();
+        assert_eq!(
+            queued.input.model_selection.provider.as_str(),
+            "antigravity"
+        );
+        assert!(
+            store
+                .update_queued_run(thread_id, run.id, "coalesced wake".into(), queued.input)
+                .await
+                .unwrap()
+        );
+
+        let provider: String = store
+            .with_reader(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT json_extract(input_json, '$.model_selection.provider')
+                         FROM queued_run_inputs WHERE run_id = ?1",
+                        [run.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(provider, "antigravity");
+    }
+
+    #[tokio::test]
     async fn updating_queued_run_deletes_unreferenced_old_payload_blob() {
         let (store, thread_id) = fixture().await;
         let run = queued_run(thread_id);

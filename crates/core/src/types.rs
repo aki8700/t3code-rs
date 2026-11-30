@@ -1,31 +1,28 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProviderId {
     Claude,
     Codex,
-    #[serde(alias = "opencode")]
     OpenCode,
     GeminiApp,
     Mock,
-    #[serde(other)]
-    Unknown,
+    Unknown(String),
 }
 
 impl ProviderId {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::GeminiApp => "gemini-app",
             Self::Mock => "mock",
-            Self::Unknown => "unknown",
+            Self::Unknown(value) => value,
         }
     }
 
@@ -36,8 +33,38 @@ impl ProviderId {
             Self::OpenCode => "OpenCode",
             Self::GeminiApp => "Gemini for Mac",
             Self::Mock => "Mock (Test)",
-            Self::Unknown => "Unknown provider",
+            Self::Unknown(_) => "Unknown provider",
         }
+    }
+}
+
+impl Serialize for ProviderId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(match self {
+            Self::OpenCode => "open-code",
+            _ => self.as_str(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "claude" => Self::Claude,
+            "codex" => Self::Codex,
+            "opencode" => Self::OpenCode,
+            "open-code" => Self::OpenCode,
+            "gemini-app" => Self::GeminiApp,
+            "mock" => Self::Mock,
+            _ => Self::Unknown(value),
+        })
     }
 }
 
@@ -659,6 +686,12 @@ mod tests {
             "\"open-code\""
         );
         assert_eq!(ProviderId::OpenCode.as_str(), "opencode");
+    }
+
+    #[test]
+    fn unknown_provider_roundtrip_preserves_original_value() {
+        let provider: ProviderId = serde_json::from_str("\"antigravity\"").unwrap();
+        assert_eq!(serde_json::to_string(&provider).unwrap(), "\"antigravity\"");
     }
 
     #[test]

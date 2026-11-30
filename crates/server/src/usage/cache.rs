@@ -59,7 +59,7 @@ impl UsageScanCache {
         {
             return None;
         }
-        let key = (provider, session_id.to_owned());
+        let key = (provider.clone(), session_id.to_owned());
         if let Some(entry) = self.session_ctx.get(&key) {
             match entry {
                 CachedSessionContext::Hit {
@@ -207,7 +207,7 @@ impl UsageScanCache {
                     && path
                         .extension()
                         .is_some_and(|extension| extension == "jsonl")
-                    && self.scan_file(&path, provider).is_ok()
+                    && self.scan_file(&path, provider.clone()).is_ok()
                 {
                     seen.insert(path);
                 }
@@ -240,7 +240,7 @@ impl UsageScanCache {
         {
             return Ok(());
         }
-        let samples = parse_transcript(BufReader::new(file), provider)?;
+        let samples = parse_transcript(BufReader::new(file), provider.clone())?;
         self.files.insert(
             path.to_owned(),
             CachedFile {

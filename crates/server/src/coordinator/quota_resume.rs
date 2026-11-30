@@ -552,7 +552,7 @@ mod tests {
                     relationship: None,
                     title: format!("limited {model}"),
                     model_selection: ModelSelection {
-                        provider,
+                        provider: provider.clone(),
                         model: model.into(),
                         ..ModelSelection::default()
                     },
@@ -700,7 +700,9 @@ mod tests {
                 (ProviderId::Claude, "claude-other-model"),
             ] {
                 assert!(
-                    holds.blocking(&selection(provider, model), None).is_some(),
+                    holds
+                        .blocking(&selection(provider.clone(), model), None)
+                        .is_some(),
                     "unreleased/new hold {provider:?}/{model} must survive restart {restart}"
                 );
             }

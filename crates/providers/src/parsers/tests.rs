@@ -173,7 +173,7 @@ fn provider_specific_limit_and_error_events() {
             r#"{"type":"error","error":{"data":{"message":"fixture failure"}}}"#,
         ),
     ] {
-        let limit = fixture(provider, limit);
+        let limit = fixture(provider.clone(), limit);
         assert_eq!(event_types(&limit), ["rate_limited"]);
         assert_eq!(limit[0]["retry_after_secs"], 3);
 

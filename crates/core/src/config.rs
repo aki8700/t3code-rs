@@ -420,8 +420,11 @@ mod tests {
     fn removed_provider_and_legacy_settings_decode_as_unknown_and_are_ignored() {
         let selection: ModelSelection =
             serde_json::from_str(r#"{"provider":"antigravity","model":"legacy-model"}"#).unwrap();
-        assert_eq!(selection.provider, ProviderId::Unknown);
-        assert_eq!(selection.provider.as_str(), "unknown");
+        assert_eq!(
+            selection.provider,
+            ProviderId::Unknown("antigravity".into())
+        );
+        assert_eq!(selection.provider.as_str(), "antigravity");
 
         let patch: RuntimeSettingsPatch = serde_json::from_str(
             r#"{"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,

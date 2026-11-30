@@ -344,7 +344,7 @@ pub(super) async fn read_tail_watching_limit(
         let size = input.read(&mut buf).await?;
         if size == 0 {
             if !line_buf.is_empty() {
-                check_stderr_limit_line(&line_buf, provider, &fatal_limit, &stop_notify);
+                check_stderr_limit_line(&line_buf, provider.clone(), &fatal_limit, &stop_notify);
             }
             return Ok(tail);
         }
@@ -355,7 +355,7 @@ pub(super) async fn read_tail_watching_limit(
 
         for &byte in chunk {
             if byte == b'\n' {
-                check_stderr_limit_line(&line_buf, provider, &fatal_limit, &stop_notify);
+                check_stderr_limit_line(&line_buf, provider.clone(), &fatal_limit, &stop_notify);
                 line_buf.clear();
             } else if line_buf.len() < 4096 {
                 line_buf.push(byte);

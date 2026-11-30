@@ -9,7 +9,7 @@ pub(super) async fn build_thread_context(
     breakdown: &[crate::coordinator::ItemBreakdown],
 ) -> Value {
     let mut context_window = t3_providers::context_window_for(
-        thread.model_selection.provider,
+        thread.model_selection.provider.clone(),
         &thread.model_selection.model,
     );
     // Codex reports only per-turn totals on its stream, so its context size is always read from
@@ -23,7 +23,7 @@ pub(super) async fn build_thread_context(
         .iter()
         .map(|run| {
             let cost = crate::usage::estimate_tokens_cost(
-                run.provider,
+                run.provider.clone(),
                 &run.model,
                 run.input_tokens
                     .unwrap_or(0)
@@ -75,7 +75,7 @@ pub(super) async fn build_thread_context(
     {
         let home = state.usage_home.clone();
         let usage_cache = state.usage_cache.clone();
-        let provider = thread.model_selection.provider;
+        let provider = thread.model_selection.provider.clone();
         tokio::task::spawn_blocking(move || {
             let mut cache = usage_cache.lock().ok()?;
             cache.session_context_usage(home.as_deref(), provider, &session_id)
@@ -140,7 +140,7 @@ pub(super) async fn build_thread_context(
         run_costs.values().filter_map(Value::as_f64).sum()
     } else if matches!(source, "live" | "stored" | "session") {
         crate::usage::estimate_tokens_cost(
-            thread.model_selection.provider,
+            thread.model_selection.provider.clone(),
             &thread.model_selection.model,
             input_tokens,
             output_tokens,
@@ -159,7 +159,7 @@ pub(super) async fn build_thread_context(
     let compaction = if used_tokens >= 8_000 {
         let [input_rate, output_rate, cache_read_rate, cache_write_rate] =
             crate::usage::model_rates_per_million(
-                thread.model_selection.provider,
+                thread.model_selection.provider.clone(),
                 &thread.model_selection.model,
             )
             .unwrap_or([3.0, 15.0, 0.30, 3.75]);

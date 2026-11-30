@@ -79,6 +79,141 @@ async fn seed(store: &SqliteStore, title: &str) -> Run {
         .unwrap()
 }
 
+#[tokio::test]
+async fn legacy_provider_survives_thread_handoff_and_swarm_resaves() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let project = store
+        .create_project("Workspace".into(), "/work/project".into())
+        .await
+        .unwrap();
+    let original = store
+        .create_thread(thread(project.id, "Legacy"))
+        .await
+        .unwrap();
+    let raw_selection = r#"{"provider":"antigravity","model":"legacy-model"}"#;
+    store
+        .with_writer({
+            let id = original.id.to_string();
+            move |connection| {
+                connection
+                    .execute(
+                        "UPDATE threads SET model_selection = ?2 WHERE id = ?1",
+                        rusqlite::params![id, raw_selection],
+                    )
+                    .map_err(storage_error)?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let loaded = store.get_thread(original.id).await.unwrap();
+    assert_eq!(loaded.model_selection.provider.as_str(), "antigravity");
+    store
+        .update_thread_model(original.id, loaded.model_selection.clone())
+        .await
+        .unwrap();
+    let legacy_run = store
+        .create_run(run(
+            original.id,
+            1,
+            ProviderId::Unknown("antigravity".into()),
+        ))
+        .await
+        .unwrap();
+    store
+        .finish_run(
+            legacy_run.id,
+            RunStatus::Completed,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+    let fork = store
+        .create_thread(Thread {
+            id: Uuid::new_v4(),
+            parent_thread_id: Some(original.id),
+            relationship: Some("fork".into()),
+            title: "Fork".into(),
+            ..loaded.clone()
+        })
+        .await
+        .unwrap();
+    let handoff = store
+        .record_handoff(ContextHandoff {
+            id: Uuid::new_v4(),
+            source_thread_id: original.id,
+            target_thread_id: fork.id,
+            from_model: loaded.model_selection.clone(),
+            to_model: fork.model_selection.clone(),
+            summary: "handoff".into(),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(handoff.from_model.provider.as_str(), "antigravity");
+
+    store.ensure_swarm_board(loaded.clone()).await.unwrap();
+    let board = store
+        .get_swarm_board_by_thread(original.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(board.members[0].provider.as_str(), "antigravity");
+    store
+        .upsert_swarm_member(board.members[0].clone())
+        .await
+        .unwrap();
+
+    store
+        .with_reader(move |connection| {
+            let values: Vec<String> = [
+                "SELECT json_extract(model_selection, '$.provider') FROM threads WHERE id = ?1",
+                "SELECT json_extract(from_model, '$.provider') FROM context_handoffs WHERE id = ?1",
+                "SELECT provider FROM swarm_members WHERE board_id = ?1 AND name = 'coordinator'",
+                "SELECT provider FROM runs WHERE id = ?1",
+            ]
+            .into_iter()
+            .map(|sql| {
+                connection
+                    .query_row(
+                        sql,
+                        [if sql.contains("context_handoffs") {
+                            handoff.id.to_string()
+                        } else if sql.contains("swarm_members") {
+                            board.board_id.to_string()
+                        } else if sql.contains("runs") {
+                            legacy_run.id.to_string()
+                        } else {
+                            original.id.to_string()
+                        }],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)
+            })
+            .collect::<CoreResult<_>>()?;
+            assert_eq!(
+                values,
+                vec![
+                    "antigravity",
+                    "antigravity",
+                    r#""antigravity""#,
+                    r#""antigravity""#
+                ]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 fn item(run: &Run, payload: Value) -> NewTurnItem {
     NewTurnItem {
         thread_id: run.thread_id,

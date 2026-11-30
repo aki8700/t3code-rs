@@ -52,7 +52,7 @@ pub fn classify_provider_failure(
         normalize(error_code.unwrap_or_default()),
         normalize(message)
     );
-    if is_usage_limit(&normalized, provider) {
+    if is_usage_limit(&normalized, provider.clone()) {
         FailureClass::UsageLimit
     } else if is_auth_failure(&normalized) {
         FailureClass::Auth
@@ -69,7 +69,7 @@ pub fn classify_rate_limit(
     message: &str,
     error_code: Option<&str>,
 ) -> FailureClass {
-    match classify_provider_failure(provider, message, error_code) {
+    match classify_provider_failure(provider.clone(), message, error_code) {
         FailureClass::UsageLimit | FailureClass::Auth => {
             classify_provider_failure(provider, message, error_code)
         }
@@ -83,7 +83,7 @@ pub fn classify_harness_failure(
     message: &str,
     error_code: Option<&str>,
 ) -> FailureClass {
-    match classify_provider_failure(provider, message, error_code) {
+    match classify_provider_failure(provider.clone(), message, error_code) {
         FailureClass::Auth | FailureClass::UsageLimit | FailureClass::Capacity => {
             classify_provider_failure(provider, message, error_code)
         }
@@ -137,7 +137,7 @@ pub fn format_delegated_error(provider: ProviderId, model: &str, run_error: &str
     })
     .unwrap_or_else(|| {
         (
-            classify_provider_failure(provider, run_error, None),
+            classify_provider_failure(provider.clone(), run_error, None),
             run_error,
         )
     });

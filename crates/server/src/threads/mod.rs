@@ -390,7 +390,7 @@ impl RunCoordinator {
                 id: thread.id,
                 thread_id: thread.id,
                 ordinal: 0,
-                provider: thread.model_selection.provider,
+                provider: thread.model_selection.provider.clone(),
                 model: thread.model_selection.model.clone(),
                 effort: thread.model_selection.effort.clone(),
                 status: RunStatus::Completed,

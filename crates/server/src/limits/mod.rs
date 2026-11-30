@@ -149,7 +149,7 @@ pub struct UsageLimitWindow {
 
 fn unavailable(provider: ProviderId, now: DateTime<Utc>, message: &str) -> ProviderUsageLimits {
     ProviderUsageLimits {
-        provider: provider_key(provider).into(),
+        provider: provider_key(provider.clone()).into(),
         label: provider_label(provider).into(),
         plan: None,
         status: LimitStatus::Unavailable,
@@ -200,7 +200,7 @@ fn provider_key(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "claude",
         ProviderId::Codex => "codex",
-        ProviderId::Unknown => "unknown",
+        ProviderId::Unknown(_) => "unknown",
         ProviderId::OpenCode => "open-code",
         ProviderId::GeminiApp => "gemini-app",
         ProviderId::Mock => "mock",
@@ -220,7 +220,7 @@ fn provider_label(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "Claude Code",
         ProviderId::Codex => "Codex",
-        ProviderId::Unknown => "Unknown provider",
+        ProviderId::Unknown(_) => "Unknown provider",
         ProviderId::OpenCode => "OpenCode",
         ProviderId::GeminiApp => "Gemini for Mac",
         ProviderId::Mock => "Mock",

@@ -37,7 +37,7 @@ impl Cli {
     async fn health(&self, provider: ProviderId) -> ProviderHealth {
         let version = process::version(self.command()).await;
         ProviderHealth {
-            provider,
+            provider: provider.clone(),
             available: version.is_ok(),
             binary_path: Some(self.bin.clone()),
             version: version

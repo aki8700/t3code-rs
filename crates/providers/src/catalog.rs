@@ -35,7 +35,7 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
     entries
         .iter()
         .map(|&(id, tier)| {
-            let mut spec = model(provider, id, tier);
+            let mut spec = model(provider.clone(), id, tier);
             spec.is_free = tier == Tier0FreeLocal;
             spec.is_local = spec.is_free && !id.starts_with("opencode/");
             spec
@@ -93,7 +93,7 @@ fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
         _ => &[],
     };
     ModelSpec {
-        provider,
+        provider: provider.clone(),
         id: id.to_owned(),
         label: id.to_owned(),
         tier,

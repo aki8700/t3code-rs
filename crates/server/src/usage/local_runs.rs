@@ -32,12 +32,14 @@ pub(super) fn read_local_runs(path: &Path, since: DateTime<Utc>) -> CoreResult<V
                     since.to_rfc3339()
                 ],
                 |row| {
-                    let provider = match row.get_ref(0)?.as_str()? {
-                        r#""antigravity""# => ProviderId::Unknown,
-                        r#""unknown""# => ProviderId::Unknown,
-                        r#""open-code""# => ProviderId::OpenCode,
-                        _ => ProviderId::Mock,
-                    };
+                    let raw_provider = row.get_ref(0)?.as_str()?;
+                    let provider = serde_json::from_str(raw_provider).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?;
                     let input_tokens = row.get::<_, Option<u64>>(3)?.unwrap_or_default();
                     let cache_read_tokens = row.get::<_, Option<u64>>(5)?.unwrap_or_default();
                     let cache_creation_tokens = row.get::<_, Option<u64>>(6)?.unwrap_or_default();

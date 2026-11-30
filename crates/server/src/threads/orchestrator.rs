@@ -137,7 +137,7 @@ impl OrchestratorBackend for RunCoordinator {
             .cfg
             .enabled_providers
             .iter()
-            .copied()
+            .cloned()
             .flat_map(ProviderRegistry::default_models)
             .collect();
         Ok(Capabilities {

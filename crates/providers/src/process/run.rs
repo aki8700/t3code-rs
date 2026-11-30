@@ -191,7 +191,7 @@ async fn run_turn_inner(
             wait,
             read_events(
                 stdout,
-                provider,
+                provider.clone(),
                 secret,
                 &tx,
                 steer_supported.then_some(&steer_tx),
@@ -203,7 +203,7 @@ async fn run_turn_inner(
             ),
             read_tail_watching_limit(
                 stderr,
-                provider,
+                provider.clone(),
                 Arc::clone(&stderr_limit),
                 Arc::clone(&stderr_stop)
             ),

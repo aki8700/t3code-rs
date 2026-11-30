@@ -353,7 +353,7 @@ async fn usage_route_aggregates_local_sources_and_revalidates_on_refresh() {
         .await
         .unwrap();
     for (ordinal, provider, model) in [
-        (1, ProviderId::Unknown, "legacy-model"),
+        (1, ProviderId::Unknown("unknown".into()), "legacy-model"),
         (2, ProviderId::OpenCode, "local/example"),
         (3, ProviderId::Claude, "claude-opus"),
     ] {

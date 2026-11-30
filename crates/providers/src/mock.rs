@@ -63,7 +63,7 @@ impl ProviderDriver for MockDriver {
     async fn health_check(&self) -> ProviderHealth {
         let provider = self.provider_id();
         ProviderHealth {
-            provider,
+            provider: provider.clone(),
             available: true,
             binary_path: None,
             version: Some("mock".into()),

@@ -698,7 +698,7 @@ fn synthetic_run(
             id,
             thread_id: thread.id,
             ordinal: last_ordinal.saturating_add(1),
-            provider: thread.model_selection.provider,
+            provider: thread.model_selection.provider.clone(),
             model: thread.model_selection.model.clone(),
             effort: thread.model_selection.effort.clone(),
             status: RunStatus::Completed,
@@ -864,10 +864,11 @@ fn model_selection(
 fn provider(name: &str) -> ProviderId {
     match name {
         "codex" => ProviderId::Codex,
-        "antigravity" => ProviderId::Unknown,
         "opencode" | "open-code" => ProviderId::OpenCode,
         "mock" => ProviderId::Mock,
-        _ => ProviderId::Claude,
+        "claude" => ProviderId::Claude,
+        "gemini-app" => ProviderId::GeminiApp,
+        _ => ProviderId::Unknown(name.to_owned()),
     }
 }
 

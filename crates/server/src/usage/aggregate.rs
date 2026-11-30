@@ -42,7 +42,7 @@ fn provider_info(provider: ProviderId) -> (&'static str, &'static str, &'static 
         ProviderId::OpenCode => ("open-code", "OpenCode", "#5b9bbd"),
         ProviderId::GeminiApp => ("gemini-app", "Gemini for Mac", "#4285f4"),
         ProviderId::Mock => ("mock", "Mock", "#808080"),
-        ProviderId::Unknown => ("unknown", "Unknown provider", "#808080"),
+        ProviderId::Unknown(_) => ("unknown", "Unknown provider", "#808080"),
     }
 }
 
@@ -64,19 +64,21 @@ impl<'a> UsageAggregation<'a> {
         let index = (sample.at - self.since).num_seconds() / self.step.num_seconds();
         let index = (index as usize).min(self.buckets.len() - 1);
         let bucket = &mut self.buckets[index];
-        let cost = sample.tokens.estimated_cost(provider, &sample.model);
+        let cost = sample
+            .tokens
+            .estimated_cost(provider.clone(), &sample.model);
         self.totals.record(sample, session, cost);
         self.providers
-            .entry(provider)
+            .entry(provider.clone())
             .or_default()
             .record(sample, session, cost);
         self.models
-            .entry((provider, &sample.model))
+            .entry((provider.clone(), &sample.model))
             .or_default()
             .record(sample, session, cost);
         let provider = bucket
             .by_provider
-            .entry(provider_info(provider).0)
+            .entry(provider_info(provider.clone()).0)
             .or_default();
         let tokens = sample.tokens.total();
         provider.cost_usd += cost;
@@ -148,7 +150,7 @@ pub(super) fn aggregate<'a>(
     let mut next_session = 0;
     for file in files {
         for sample in &file.samples {
-            result.record(file.provider, next_session, sample);
+            result.record(file.provider.clone(), next_session, sample);
         }
         next_session += 1;
     }
@@ -159,7 +161,7 @@ pub(super) fn aggregate<'a>(
             next_session += 1;
             id
         });
-        result.record(run.provider, *session, &run.sample);
+        result.record(run.provider.clone(), *session, &run.sample);
     }
     let totals = result.totals.totals();
     let shares = |row: &Totals| {

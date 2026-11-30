@@ -191,10 +191,14 @@ impl RunCoordinator {
                 out.reset_at = reset_at.clone();
                 out.limited_until =
                     limited_until(reset_at.as_deref(), retry_after_secs, Utc::now());
-                let class = classify_rate_limit(out.provider, &message, error_code.as_deref());
+                let class =
+                    classify_rate_limit(out.provider.clone(), &message, error_code.as_deref());
                 out.failure_class = Some(class);
                 out.hard_rate_limited = class == FailureClass::UsageLimit;
-                if let Some(provider) = self.active().get(&thread_id).map(|run| run.model.provider)
+                if let Some(provider) = self
+                    .active()
+                    .get(&thread_id)
+                    .map(|run| run.model.provider.clone())
                 {
                     self.0
                         .limits
@@ -243,7 +247,7 @@ impl RunCoordinator {
                     if context_tokens > 0 {
                         let snap = LiveContextUsage {
                             run_id,
-                            provider: out.provider,
+                            provider: out.provider.clone(),
                             model: out.model.clone(),
                             session_id: out.session.clone(),
                             context_tokens,
@@ -275,7 +279,7 @@ impl RunCoordinator {
                 out.has_context_usage = true;
                 let snap = LiveContextUsage {
                     run_id,
-                    provider: out.provider,
+                    provider: out.provider.clone(),
                     model: out.model.clone(),
                     session_id: out.session.clone(),
                     context_tokens,
@@ -322,7 +326,7 @@ impl RunCoordinator {
                 out.limited_until = limited_until(reset_at.as_deref(), 0, Utc::now());
                 out.reset_at = reset_at;
                 out.failure_class = Some(classify_provider_failure(
-                    out.provider,
+                    out.provider.clone(),
                     &message,
                     error_code.as_deref(),
                 ));
@@ -545,7 +549,7 @@ impl RunCoordinator {
             .skip(start_index as usize)
             .find(|(_, m)| {
                 !(m.provider == current.provider && m.model == current.model)
-                    && self.0.providers.get(m.provider).is_some()
+                    && self.0.providers.get(m.provider.clone()).is_some()
             })
             .map(|(idx, m)| (m, (idx + 1).min(u8::MAX as usize) as u8))
     }

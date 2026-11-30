@@ -77,7 +77,7 @@ impl RunCoordinator {
         };
 
         let mut outcome = Outcome {
-            provider: request.model_selection.provider,
+            provider: request.model_selection.provider.clone(),
             model: request.model_selection.model.clone(),
             session: request.resume_session_id.clone(),
             input: None,
@@ -347,7 +347,7 @@ impl RunCoordinator {
         {
             let message = error.to_string();
             error_class = Some(classify_harness_failure(
-                current_selection.provider,
+                current_selection.provider.clone(),
                 &message,
                 None,
             ));
@@ -559,9 +559,9 @@ impl RunCoordinator {
         {
             let class = error_class.unwrap_or_else(|| {
                 if status == RunStatus::RateLimited {
-                    classify_rate_limit(outcome.provider, message, None)
+                    classify_rate_limit(outcome.provider.clone(), message, None)
                 } else {
-                    classify_provider_failure(outcome.provider, message, None)
+                    classify_provider_failure(outcome.provider.clone(), message, None)
                 }
             });
             if (status == RunStatus::RateLimited || class == FailureClass::UsageLimit)
@@ -614,7 +614,7 @@ impl RunCoordinator {
             cache_creation: outcome.cache_creation,
             reasoning: outcome.reasoning_tokens,
         };
-        let tokens = match (outcome.provider, outcome.session.clone()) {
+        let tokens = match (outcome.provider.clone(), outcome.session.clone()) {
             (ProviderId::Codex, Some(session_id)) => {
                 let home = self
                     .0
@@ -680,7 +680,7 @@ impl RunCoordinator {
         {
             let reason = error.clone().unwrap_or_default();
             self.hold_provider(ProviderHold {
-                provider: outcome.provider,
+                provider: outcome.provider.clone(),
                 model: model_scoped(&outcome.model, &reason).then(|| outcome.model.clone()),
                 until,
                 reason,
@@ -729,9 +729,9 @@ impl RunCoordinator {
             }
         };
         if notify_parent && !defer_completion {
-            let child_error = error
-                .as_deref()
-                .map(|error| format_delegated_error(outcome.provider, &outcome.model, error));
+            let child_error = error.as_deref().map(|error| {
+                format_delegated_error(outcome.provider.clone(), &outcome.model, error)
+            });
             if let Err(error) = self
                 .record_child_completion(&thread, thread_status, child_error.as_deref())
                 .await

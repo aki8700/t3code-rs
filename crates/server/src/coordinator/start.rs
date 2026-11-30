@@ -26,7 +26,7 @@ impl RunCoordinator {
         let previous_run = store.previous_run(thread.id, run_id).await?;
         let resume_session_id = if let Some(session) = queued.restart_session {
             if !self
-                .session_resumable(selection.provider, &workspace_dir, &session)
+                .session_resumable(selection.provider.clone(), &workspace_dir, &session)
                 .await
             {
                 tracing::warn!(%run_id, %session, "Cancelling a run interrupted by restart: its provider session cannot be resumed");
@@ -42,7 +42,7 @@ impl RunCoordinator {
             {
                 Some(session)
                     if !self
-                        .session_resumable(selection.provider, &workspace_dir, &session)
+                        .session_resumable(selection.provider.clone(), &workspace_dir, &session)
                         .await =>
                 {
                     tracing::warn!(%run_id, %session, "Provider session cannot be resumed; starting a new session");
@@ -121,7 +121,7 @@ impl RunCoordinator {
                 SwarmTurn::prepare(
                     &board,
                     thread.id,
-                    selection.provider,
+                    selection.provider.clone(),
                     resume_session_id.is_some(),
                     &mut prompt,
                 )

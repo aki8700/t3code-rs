@@ -126,7 +126,7 @@ impl ProviderHolds {
         let triggered_count = {
             let mut failures = self.3.lock().unwrap_or_else(|e| e.into_inner());
             let history = failures
-                .entry((selection.provider, selection.model.clone()))
+                .entry((selection.provider.clone(), selection.model.clone()))
                 .or_default();
             history.retain(|&ts| ts >= cutoff);
             history.push_back(now);
@@ -140,7 +140,7 @@ impl ProviderHolds {
         };
         let count = triggered_count?;
         let hold = ProviderHold {
-            provider: selection.provider,
+            provider: selection.provider.clone(),
             model: Some(selection.model.clone()),
             until: now + Duration::seconds(CRASH_LOOP_HOLD_SECS),
             reason: format!(
@@ -153,7 +153,7 @@ impl ProviderHolds {
 
     pub(crate) fn record_success(&self, selection: &ModelSelection) {
         let mut failures = self.3.lock().unwrap_or_else(|e| e.into_inner());
-        failures.remove(&(selection.provider, selection.model.clone()));
+        failures.remove(&(selection.provider.clone(), selection.model.clone()));
     }
 }
 

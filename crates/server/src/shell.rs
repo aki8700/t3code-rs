@@ -354,7 +354,10 @@ pub(crate) async fn persist_thread_command_result(
             id: run_id,
             thread_id: thread.id,
             ordinal: 0,
-            provider: selection.map_or(thread.model_selection.provider, |s| s.provider),
+            provider: selection.map_or_else(
+                || thread.model_selection.provider.clone(),
+                |s| s.provider.clone(),
+            ),
             model: selection.map_or_else(|| "shell".into(), |s| s.model.clone()),
             effort: selection.and_then(|s| s.effort.clone()),
             status,

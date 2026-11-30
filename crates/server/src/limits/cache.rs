@@ -195,8 +195,8 @@ async fn probe_all(
     let mut order = Vec::new();
     let mut seen = HashSet::new();
     for provider in &config.enabled_providers {
-        if *provider != ProviderId::Mock && seen.insert(*provider) {
-            order.push(*provider);
+        if *provider != ProviderId::Mock && seen.insert(provider.clone()) {
+            order.push(provider.clone());
         }
     }
 
@@ -226,16 +226,16 @@ async fn probe_all(
     let active_rt = active_runtime_limits(runtime, now);
     let mut providers = Vec::with_capacity(order.len());
     for provider in order {
-        let mut item = match provider {
-            ProviderId::Claude => claude_res
-                .clone()
-                .unwrap_or_else(|| unavailable(provider, now, "Claude CLI の確認に失敗しました")),
-            ProviderId::Codex => codex_res
-                .clone()
-                .unwrap_or_else(|| unavailable(provider, now, "Codex CLI の確認に失敗しました")),
+        let mut item = match provider.clone() {
+            ProviderId::Claude => claude_res.clone().unwrap_or_else(|| {
+                unavailable(provider.clone(), now, "Claude CLI の確認に失敗しました")
+            }),
+            ProviderId::Codex => codex_res.clone().unwrap_or_else(|| {
+                unavailable(provider.clone(), now, "Codex CLI の確認に失敗しました")
+            }),
             ProviderId::OpenCode => ProviderUsageLimits {
-                provider: provider_key(provider).into(),
-                label: provider_label(provider).into(),
+                provider: provider_key(provider.clone()).into(),
+                label: provider_label(provider.clone()).into(),
                 plan: None,
                 status: LimitStatus::Unsupported,
                 source: LimitSource::None,
@@ -247,7 +247,7 @@ async fn probe_all(
                 reset_credits: None,
                 windows: Vec::new(),
             },
-            ProviderId::Unknown | ProviderId::GeminiApp | ProviderId::Mock => continue,
+            ProviderId::Unknown(_) | ProviderId::GeminiApp | ProviderId::Mock => continue,
         };
         if item.windows.is_empty()
             && let Some(rt) = active_rt.get(&provider)
