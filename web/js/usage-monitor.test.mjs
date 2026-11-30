@@ -1,0 +1,216 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createUsageMonitor } from './usage-monitor.js';
+
+function makeEl(tag = 'div', props = {}, ...children) {
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    id: props.id || '',
+    className: props.class || '',
+    textContent: props.text || '',
+    value: props.value || '',
+    checked: !!props.checked,
+    hidden: !!props.hidden,
+    disabled: !!props.disabled,
+    style: { setProperty() {} },
+    dataset: { ...(props.dataset || {}) },
+    attributes: {},
+    children: [],
+    classList: {
+      set: new Set((props.class || '').split(/\s+/).filter(Boolean)),
+      add(...cs) { cs.forEach((c) => this.set.add(c)); el.className = [...this.set].join(' '); },
+      remove(...cs) { cs.forEach((c) => this.set.delete(c)); el.className = [...this.set].join(' '); },
+      toggle(c, force) {
+        const on = force === undefined ? !this.set.has(c) : !!force;
+        if (on) this.set.add(c); else this.set.delete(c);
+        el.className = [...this.set].join(' ');
+        return on;
+      },
+      contains(c) { return this.set.has(c); },
+    },
+    addEventListener(type, handler) { this[`on${type}`] = handler; },
+    setAttribute(k, v) { this.attributes[k] = String(v); },
+    getAttribute(k) { return this.attributes[k] ?? null; },
+    append(...nodes) {
+      for (const n of nodes.flat()) {
+        if (n == null || n === false) continue;
+        const child = typeof n === 'string' ? { textContent: n } : n;
+        this.children.push(child);
+      }
+    },
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+    contains() { return false; },
+    focus() {},
+    querySelector() { return null; },
+  };
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith('on') && typeof v === 'function') el[k] = v;
+  }
+  el.append(...children);
+  return el;
+}
+
+function setupDom() {
+  const els = new Map([
+    ['#usage-pill', makeEl('small', { id: 'usage-pill' })],
+    ['#btn-usage', makeEl('button', { id: 'btn-usage' })],
+    ['#limit-alert', makeEl('div', { id: 'limit-alert' })],
+    ['#btn-model', makeEl('button', { id: 'btn-model' })],
+    ['#toasts', makeEl()],
+  ]);
+  globalThis.document = {
+    activeElement: null,
+    createElement: (tag) => makeEl(tag),
+    createElementNS: (_namespace, tag) => makeEl(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: text }),
+    querySelector: (s) => els.get(s) || null,
+    querySelectorAll: () => [],
+  };
+  return els;
+}
+
+function makeMonitor(apiFn, openModalFn) {
+  const state = {
+    projectId: 'p1',
+    providers: [{ provider: 'codex', available: true, models: [{ id: 'gpt-5', label: 'GPT-5' }] }],
+    threads: [{ id: 't1', title: 'Thread 1', status: 'running' }],
+    detail: null,
+    behavior: 'steer',
+    compose: { sel: { provider: 'codex', model: 'gpt-5' } },
+    meta: null,
+    dbStats: null,
+    usage: { days: 7, metric: 'cost', tab: 'model', hidden: new Set(), cache: new Map(), errors: new Map(), pending: new Map(), refreshing: new Set(), onchange: null },
+    limits: { data: null, error: '', pending: null, refreshing: false, redeeming: false, fetchedAt: 0, onchange: null },
+  };
+  const fenceSeq = new Map();
+  const uiFence = {
+    next(k) { const v = (fenceSeq.get(k) || 0) + 1; fenceSeq.set(k, v); return v; },
+    isCurrent(k, v) { return fenceSeq.get(k) === v; },
+    invalidate(k) { fenceSeq.set(k, (fenceSeq.get(k) || 0) + 1); },
+  };
+  const monitor = createUsageMonitor({
+    state,
+    api: apiFn,
+    uiFence,
+    storage: { get: () => '', set: () => {} },
+    curThread: () => null,
+    threadById: (id) => state.threads.find((t) => t.id === id) || null,
+    statusLabel: (s) => s,
+    defaultSelection: () => ({ provider: 'codex', model: 'gpt-5' }),
+    modelPanel: () => ({ el: makeEl('div'), search: makeEl('input'), get: () => ({ provider: 'codex', model: 'gpt-5' }) }),
+    segmented: (_opts, _val, _cb) => makeEl('div'),
+    field: (_l, c) => makeEl('div', {}, c),
+    openModal: openModalFn || (() => {}),
+    openPopover: () => null,
+    closePopover: () => {},
+    getPopover: () => null,
+    closeDrawer: () => {},
+    shownRail: () => null,
+    openThread: async () => {},
+    openModelPopover: () => {},
+    forkDialog: () => {},
+    dropPending: () => {},
+    renderComposer: () => {},
+    renderContextPanel: () => {},
+  });
+  return { state, monitor };
+}
+
+test('loadUsage updates cache and renders usage pill', async () => {
+  const els = setupDom();
+  const { state, monitor } = makeMonitor(async () => ({
+    window: { hourly: false },
+    totals: { cost_usd: 1.25, total_tokens: 5000, sessions: 3, requests: 10 },
+    providers: [],
+    models: [],
+    buckets: [],
+  }));
+  await monitor.loadUsage(7);
+  assert.equal(state.usage.cache.has(7), true);
+  assert.match(els.get('#usage-pill').textContent, /1\.25/);
+  assert.match(els.get('#usage-pill').textContent, /7日/);
+});
+
+test('loadUsageLimits renders limit alert when selected provider is exhausted', async () => {
+  const els = setupDom();
+  const { monitor } = makeMonitor(async () => ({
+    providers: [{
+      provider: 'codex',
+      windows: [{ id: 'w1', kind: 'session', label: '5時間枠', remaining_percent: 0, resets_at: new Date(Date.now() + 3600000).toISOString() }],
+    }],
+  }));
+  await monitor.loadUsageLimits();
+  const alertBox = els.get('#limit-alert');
+  assert.ok(alertBox.children.length >= 2);
+  assert.match(alertBox.dataset.key, /^out:home:/);
+});
+
+test('monitorDialog fetches /api/monitor and renders sections', async () => {
+  setupDom();
+  let capturedBody = null;
+  const { monitor } = makeMonitor(
+    async (path) => {
+      if (path === '/api/monitor') {
+        return {
+          pending_requests: [{ id: 'req1', thread_id: 't1', kind: 'exec', title: 'approval fixture' }],
+          active_runs: [{ thread_id: 't1', status: 'running', model_selection: { provider: 'codex', model: 'gpt-5' } }],
+          queued_thread_ids: ['t2'],
+          active_shells: 1,
+        };
+      }
+      return {};
+    },
+    (_title, build) => {
+      capturedBody = makeEl('div');
+      build(capturedBody, () => {});
+    },
+  );
+  monitor.monitorDialog();
+  await new Promise(setImmediate);
+  assert.equal(capturedBody.children.length, 4);
+  assert.match(capturedBody.children[0].children[0].textContent, /実行中シェル 1 件/);
+});
+
+test('settingsDialog loads settings and patches only modified fields', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  setupDom();
+  const calls = [];
+  let modalBody = null;
+  const { state, monitor } = makeMonitor(
+    async (path, opts) => {
+      calls.push({ path, opts });
+      if (path === '/api/settings' && !opts) {
+        return {
+          settings: {
+            follow_up_behavior: 'steer',
+            verify_max_auto_fixes: 2,
+            auto_resume_limited_threads: true,
+            rate_limit_max_retries: 2,
+            fallback_models: [],
+            antigravity_mcp_enabled: false,
+            antigravity_quota_probe: false,
+          },
+          enabled_providers: ['codex'],
+        };
+      }
+      return {};
+    },
+    (_title, build) => {
+      modalBody = makeEl('div');
+      build(modalBody, () => {});
+    },
+  );
+  await monitor.settingsDialog();
+  const form = modalBody.children[0];
+  const submitBtn = form.children.at(-1).children[0];
+  const find = (el, label) => el.getAttribute?.('aria-label') === label
+    ? el : el.children?.map((child) => find(child, label)).find(Boolean);
+  const mcpChk = find(form, 'Antigravity ネイティブ MCP 注入');
+  mcpChk.checked = true;
+  await form.onsubmit({ preventDefault() {}, submitter: submitBtn });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].opts.method, 'PATCH');
+  assert.deepEqual(calls[1].opts.json, { antigravity_mcp_enabled: true });
+  assert.equal(state.behavior, 'steer');
+});
