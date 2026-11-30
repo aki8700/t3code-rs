@@ -15,6 +15,7 @@ export function createSwarmPanel({ state, api, ui, isMac, openThread, setRail, s
   let activeGeneration = 0;
   let posting = false;
   let shownBoard = null;
+  let returnFocus = null;
   let rosterSig = '';
   let stick = true;
 
@@ -194,13 +195,19 @@ export function createSwarmPanel({ state, api, ui, isMac, openThread, setRail, s
   function toggle() {
     if (!curBoard()) { toast('このスレッドには Swarm ボードがありません。/swarm で起動できます'); return; }
     if (shownRail() === 'swarm') { close(); return; }
+    const active = document.activeElement;
+    returnFocus = active && active !== document.body ? active : $('#btn-swarm');
     closePopover(); closeDrawer(); setRail('swarm');
     if (overlay()) $('#btn-swarm-close').focus();
   }
   function close() {
     const hadFocus = $('#swarm-panel').contains(document.activeElement);
     setRail(null);
-    if (hadFocus) $('#btn-swarm').focus();
+    if (hadFocus) {
+      const target = returnFocus?.isConnected && !returnFocus.closest('[hidden]') ? returnFocus : $('#btn-swarm');
+      target.focus();
+    }
+    returnFocus = null;
   }
   function insertMention(name) {
     const input = $('#swarm-input');
