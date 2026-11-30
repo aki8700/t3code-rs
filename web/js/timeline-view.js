@@ -22,7 +22,7 @@ const TOOL_VERBS = [
   [/^(web_?search|web_?fetch|google_web_search|fetch|read_url)$/i, 'Web 参照', 'globe'],
   [/^(task|agent|subagent|delegate_task|mcp__.*delegate_task)$/i, 'サブエージェント', 'bot'],
 ];
-const DRIVER_PROVIDER = { claudeAgent: 'claude', codex: 'codex', antigravity: 'antigravity', opencode: 'open-code' };
+const DRIVER_PROVIDER = { claudeAgent: 'claude', codex: 'codex', opencode: 'open-code' };
 const callIdOf = (p) => p?.tool_use_id || p?.callID || p?.call_id || p?.id || null;
 const resultText = (p) => textOf(p?.output ?? p?.content ?? p?.result ?? p?.state?.output ?? p?.state?.error ?? p?.error ?? p?.text ?? p);
 const isErrorResult = (p) => !!(p?.is_error || p?.error || p?.state?.status === 'error' || p?.status === 'failed');

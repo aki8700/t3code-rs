@@ -14,7 +14,7 @@ use display::{
 };
 use export::write_private_file;
 use local::{gc_orphan_worktrees, local_config, local_store, print_stats};
-use platform::{print_plist, print_tunnel, run_setup_agy_mcp};
+use platform::{print_plist, print_tunnel};
 use serde_json::Value;
 use std::{error::Error, process::ExitCode};
 use t3_core::Store;
@@ -56,11 +56,6 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
             token,
             thread_id,
         } => client::run_stdio_bridge(&url, &token, thread_id).await?,
-        Command::SetupAgyMcp {
-            url,
-            remove,
-            dry_run,
-        } => return run_setup_agy_mcp(url, remove, dry_run).await,
         Command::Status { url } => {
             let health = client::health(&url).await?;
             println!("{}", serde_json::to_string_pretty(&health)?);

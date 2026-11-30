@@ -24,15 +24,6 @@ pub(super) enum Command {
         #[arg(long, env = "T3_THREAD_ID")]
         thread_id: Option<Uuid>,
     },
-    /// Register or remove the static zero-secret `t3rs` MCP entry in Antigravity (`agy`).
-    SetupAgyMcp {
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        remove: bool,
-        #[arg(long)]
-        dry_run: bool,
-    },
     /// Query the server's health endpoint.
     Status {
         #[arg(long, default_value = DEFAULT_URL)]

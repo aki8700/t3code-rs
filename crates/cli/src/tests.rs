@@ -3,7 +3,6 @@ use crate::{
     args::{Cli, Command, DEFAULT_URL},
     config::*,
     export::*,
-    platform::*,
 };
 use clap::Parser;
 use serde_json::json;
@@ -283,64 +282,6 @@ fn mcp_command_configures_env_fallbacks_and_parses_flags() {
         }
         _ => panic!("expected Mcp command"),
     }
-}
-
-#[test]
-fn setup_agy_mcp_parses_and_builds_zero_secret_commands() {
-    let cli = Cli::try_parse_from(["t3d", "setup-agy-mcp", "--dry-run"]).unwrap();
-    match cli.command {
-        Command::SetupAgyMcp {
-            url,
-            remove,
-            dry_run,
-        } => {
-            assert_eq!(url, None);
-            assert!(!remove);
-            assert!(dry_run);
-        }
-        _ => panic!("expected SetupAgyMcp command"),
-    }
-
-    let cli = Cli::try_parse_from([
-        "t3d",
-        "setup-agy-mcp",
-        "--url",
-        "http://127.0.0.1:4200",
-        "--remove",
-    ])
-    .unwrap();
-    match cli.command {
-        Command::SetupAgyMcp {
-            url,
-            remove,
-            dry_run,
-        } => {
-            assert_eq!(url.as_deref(), Some("http://127.0.0.1:4200"));
-            assert!(remove);
-            assert!(!dry_run);
-        }
-        _ => panic!("expected SetupAgyMcp command"),
-    }
-
-    let add_args = setup_agy_mcp_args(Path::new("/usr/local/bin/t3d"), None, false);
-    assert_eq!(
-        format_agy_mcp_command(&add_args),
-        "agy mcp add t3rs /usr/local/bin/t3d -- mcp"
-    );
-    assert!(add_args.iter().all(|arg| !arg.contains("token")));
-
-    let custom_args = setup_agy_mcp_args(
-        Path::new("/usr/local/bin/t3d"),
-        Some("http://127.0.0.1:3999"),
-        false,
-    );
-    assert_eq!(
-        format_agy_mcp_command(&custom_args),
-        "agy mcp add t3rs /usr/local/bin/t3d -- mcp --url http://127.0.0.1:3999"
-    );
-
-    let remove_args = setup_agy_mcp_args(Path::new("/usr/local/bin/t3d"), None, true);
-    assert_eq!(format_agy_mcp_command(&remove_args), "agy mcp remove t3rs");
 }
 
 #[test]

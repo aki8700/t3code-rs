@@ -7,7 +7,6 @@ import { clip } from './util.js';
 export const U_PROVIDERS = {
   claude: { label: 'Claude Code', color: 'var(--p-claude)' },
   codex: { label: 'Codex', color: 'var(--text)' }, // high-contrast foreground; follows the surface it sits on
-  antigravity: { label: 'Antigravity', color: 'var(--p-antigravity)' },
   opencode: { label: 'OpenCode', color: 'var(--p-opencode)' },
 };
 
@@ -159,7 +158,7 @@ export function fmtResetAt(ts, now) {
 }
 
 export const LIMIT_SOURCES = {
-  'claude-cli': 'CLI', 'codex-app-server': 'CLI', 'codex-session-log': 'ローカルログ', 'antigravity-api': 'Antigravity API', runtime: '実行時検知',
+  'claude-cli': 'CLI', 'codex-app-server': 'CLI', 'codex-session-log': 'ローカルログ', runtime: '実行時検知',
 };
 
 export const limitSource = (s) => (Object.hasOwn(LIMIT_SOURCES, s) ? LIMIT_SOURCES[s] : '');

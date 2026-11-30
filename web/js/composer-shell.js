@@ -645,7 +645,7 @@ export function createComposerShell({
         return { handled: true };
       case 'compact': {
         const p = t.model_selection?.provider;
-        if (p === 'antigravity' || p === 'claude') {
+        if (p === 'claude') {
           return { handled: false, overrideText: arg ? `/compact ${arg}` : '/compact' };
         }
         clearInput();

@@ -188,8 +188,6 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
             auto_resume_limited_threads: true,
             rate_limit_max_retries: 2,
             fallback_models: [],
-            antigravity_mcp_enabled: false,
-            antigravity_quota_probe: false,
           },
           enabled_providers: ['codex'],
         };
@@ -206,11 +204,11 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
   const submitBtn = form.children.at(-1).children[0];
   const find = (el, label) => el.getAttribute?.('aria-label') === label
     ? el : el.children?.map((child) => find(child, label)).find(Boolean);
-  const mcpChk = find(form, 'Antigravity ネイティブ MCP 注入');
-  mcpChk.checked = true;
+  const retriesInput = find(form, '容量エラー時の最大リトライ回数');
+  retriesInput.value = '1';
   await form.onsubmit({ preventDefault() {}, submitter: submitBtn });
   assert.equal(calls.length, 2);
   assert.equal(calls[1].opts.method, 'PATCH');
-  assert.deepEqual(calls[1].opts.json, { antigravity_mcp_enabled: true });
+  assert.deepEqual(calls[1].opts.json, { rate_limit_max_retries: 1 });
   assert.equal(state.behavior, 'steer');
 });

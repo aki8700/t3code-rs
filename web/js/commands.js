@@ -40,15 +40,6 @@ export const LOCAL_COMMANDS = [
 ];
 
 export const PROVIDER_COMMANDS = {
-  antigravity: [
-    { name: 'goal', args: '<目標>', desc: '目標達成まで自律的に継続実行', icon: 'trendUp', needsArg: true },
-    { name: 'grill-me', args: '[テーマ]', desc: '対話形式で設計・要件を詰める', icon: 'brain' },
-    { name: 'teamwork', args: '<タスク>', desc: 'エージェントチームで並列実行', icon: 'swarm', needsArg: true },
-    { name: 'boost', args: '<タスク>', desc: '深い思考と検証モードで実行', icon: 'gauge', needsArg: true },
-    { name: 'learn', args: '[内容]', desc: '学びや設定を永続化', icon: 'filePen' },
-    { name: 'schedule', args: '<指示>', desc: '定期実行・タイマーを設定', icon: 'refresh', needsArg: true },
-    { name: 'browser', args: '<指示>', desc: 'ブラウザ操作・Web 調査を実行', icon: 'globe', needsArg: true },
-  ],
   claude: [
     { name: 'review', args: '[対象]', desc: 'コードレビューを実行', icon: 'diff' },
     { name: 'init', args: '', desc: 'CLAUDE.md を初期化・更新', icon: 'filePen' },

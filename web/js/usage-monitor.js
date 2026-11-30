@@ -177,8 +177,6 @@ export function createUsageMonitor({
     const origFixes = normNum(orig.verify_max_auto_fixes, 2);
     const origResume = orig.auto_resume_limited_threads !== false;
     const origRetries = Math.min(2, normNum(orig.rate_limit_max_retries, 2));
-    const origMcp = orig.antigravity_mcp_enabled === true;
-    const origProbe = orig.antigravity_quota_probe === true;
 
     let behavior = origBehavior;
     let modelChanged = false;
@@ -191,8 +189,6 @@ export function createUsageMonitor({
     const fixesInp = h('input', { class: 'inp num', type: 'number', min: 0, max: 10, step: 1, inputmode: 'numeric', value: String(origFixes), 'aria-label': '検証失敗時の自動修正上限' });
     const retriesInp = h('input', { class: 'inp num', type: 'number', min: 0, max: 2, step: 1, inputmode: 'numeric', value: String(origRetries), 'aria-label': '容量エラー時の最大リトライ回数' });
     const resumeChk = h('input', { type: 'checkbox', checked: origResume, 'aria-label': 'レート制限時の自動再開' });
-    const mcpChk = h('input', { type: 'checkbox', checked: origMcp, 'aria-label': 'Antigravity ネイティブ MCP 注入' });
-    const probeChk = h('input', { type: 'checkbox', checked: origProbe, 'aria-label': 'Antigravity クォータ直接照会' });
 
     // Ordered fallback models: provider select + model id input to add, ↑ / ↓ / 削除 per row.
     const fbList = h('div', { class: 'fb-list' });
@@ -237,8 +233,6 @@ export function createUsageMonitor({
           const retries = Math.min(2, normNum(retriesInp.value, origRetries));
           if (retries !== origRetries) patch.rate_limit_max_retries = retries;
           if (JSON.stringify(fallbacks) !== JSON.stringify(origFallbacks)) patch.fallback_models = fallbacks;
-          if (mcpChk.checked !== origMcp) patch.antigravity_mcp_enabled = mcpChk.checked;
-          if (probeChk.checked !== origProbe) patch.antigravity_quota_probe = probeChk.checked;
           if (!Object.keys(patch).length) { close(); toast('変更はありません', '', 1800); return; }
           try {
             await api('/api/settings', { method: 'PATCH', json: patch });
@@ -262,8 +256,6 @@ export function createUsageMonitor({
       field('レート制限時の自動再開', h('label', { class: 'switch' }, resumeChk, h('i'), h('span', { text: 'レート制限で停止したスレッドを自動で再開する' }))),
       field('容量エラー時の最大リトライ回数', retriesInp, '一時的な容量制限だけを同じプロバイダで最大 2 回再試行します。アカウントのクォータ上限は再試行しません。'),
       field('クォータ枯渇時のフォールバックモデル', h('div', { class: 'stack' }, fbList, h('div', { class: 'fb-add' }, fbProv, fbModel, fbAdd)), 'プロバイダのクォータが枯渇したときに上から順に試します。'),
-      field('Antigravity MCP', h('label', { class: 'switch' }, mcpChk, h('i'), h('span', { text: 'ネイティブ MCP 注入を有効にする' })), '有効にする前に `t3d setup-agy-mcp` で MCP 連携を設定してください。'),
-      field('Antigravity クォータ照会', h('label', { class: 'switch' }, probeChk, h('i'), h('span', { text: 'Antigravity のクォータを直接照会する' }))),
       h('div', { class: 'actions' }, go)));
       setTimeout(() => picker.search.focus(), 0);
     }, { cls: 'form-modal' });
@@ -794,8 +786,7 @@ export function createUsageMonitor({
       range.textContent = '';
       setBusy(busy, '上限を再取得');
       const checked = d ? new Date(d.checkedAt || l.fetchedAt) : null;
-      const direct = d?.providers.some((p) => p.source === 'antigravity-api');
-      foot.textContent = `Claude / Codex の上限は各 CLI の公式インターフェース経由で取得しています（認証ファイルの直接読取なし）。${direct ? 'Antigravity は Antigravity API へ直接照会しています。' : ''}テレメトリ送信はありません${checked ? ` · 最終確認 ${checked.toLocaleTimeString('ja-JP', { hour12: false })}` : ''}`;
+      foot.textContent = `Claude / Codex の上限は各 CLI の公式インターフェース経由で取得しています（認証ファイルの直接読取なし）。テレメトリ送信はありません${checked ? ` · 最終確認 ${checked.toLocaleTimeString('ja-JP', { hour12: false })}` : ''}`;
       // countdowns have minute resolution, so an unchanged minute needs no rebuild
       const st = [d, l.error, u.metric, !d && busy, l.redeeming, Math.floor(Date.now() / 60000)];
       if (st.every((v, i) => v === drawn[i])) return;
