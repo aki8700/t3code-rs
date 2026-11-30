@@ -127,11 +127,7 @@ pub(super) fn has_cache_tokens(value: &Value) -> bool {
     read.is_some() || write.is_some()
 }
 
-pub(super) fn push_context_usage(
-    provider: ProviderId,
-    value: &Value,
-    out: &mut Vec<StreamEvent>,
-) -> bool {
+pub(super) fn push_context_usage(value: &Value, out: &mut Vec<StreamEvent>) -> bool {
     let counts = token_counts(value);
     let (cache_read, cache_write) = cache_counts(value);
     if counts.is_none() && cache_read.is_none() && cache_write.is_none() {
@@ -140,15 +136,11 @@ pub(super) fn push_context_usage(
     let (raw_input, output_tokens) = counts.unwrap_or((0, 0));
     let cache_read_tokens = cache_read.unwrap_or(0);
     let cache_write_tokens = cache_write.unwrap_or(0);
-    let (input_tokens, context_tokens) = match provider {
-        _ => {
-            let ctx = raw_input
-                .saturating_add(cache_read_tokens)
-                .saturating_add(cache_write_tokens)
-                .saturating_add(output_tokens);
-            (raw_input, ctx)
-        }
-    };
+    let context_tokens = raw_input
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens)
+        .saturating_add(output_tokens);
+    let input_tokens = raw_input;
     if context_tokens == 0 {
         return false;
     }

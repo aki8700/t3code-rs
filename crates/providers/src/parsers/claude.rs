@@ -48,7 +48,7 @@ impl Parser {
                     && let Some(value) = usage_value.as_ref()
                     && has_cache_tokens(value)
                 {
-                    push_context_usage(ProviderId::Claude, value, out);
+                    push_context_usage(value, out);
                 }
                 if let Some(usage) = usage {
                     push_usage_fields(out, ProviderId::Claude, usage);
@@ -95,7 +95,7 @@ impl Parser {
         let assistant = kind(event) == "assistant";
         if assistant
             && let Some(usage) = event.pointer("/message/usage")
-            && push_context_usage(ProviderId::Claude, usage, out)
+            && push_context_usage(usage, out)
         {
             self.claude_step_context = true;
         }

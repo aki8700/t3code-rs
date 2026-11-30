@@ -24,7 +24,7 @@ impl Parser {
                 self.opencode_step_finished = true;
                 let tokens = part.get("tokens").or(event.get("usage")).unwrap_or(part);
                 if has_cache_tokens(tokens) {
-                    push_context_usage(ProviderId::OpenCode, tokens, out);
+                    push_context_usage(tokens, out);
                 }
                 push_usage(out, ProviderId::OpenCode, tokens);
             }

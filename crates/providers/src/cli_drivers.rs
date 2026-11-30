@@ -31,8 +31,7 @@ impl Cli {
     }
 
     fn command(&self) -> Command {
-        let cmd = process::command(&self.bin);
-        cmd
+        process::command(&self.bin)
     }
 
     async fn health(&self, provider: ProviderId) -> ProviderHealth {
