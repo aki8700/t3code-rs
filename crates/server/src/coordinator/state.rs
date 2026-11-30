@@ -10,7 +10,7 @@ impl RunCoordinator {
     pub async fn git_discard(&self, thread_id: Uuid, rel_path: &str) -> CoreResult<()> {
         let _thread = self.lock_thread(thread_id).await;
         if self.active().contains_key(&thread_id) {
-            return Err(CoreError::InvalidArgument(
+            return Err(CoreError::Conflict(
                 "cannot discard files while thread has an active run".into(),
             ));
         }
@@ -22,7 +22,7 @@ impl RunCoordinator {
     pub async fn git_commit(&self, thread_id: Uuid, message: &str) -> CoreResult<String> {
         let _thread = self.lock_thread(thread_id).await;
         if self.active().contains_key(&thread_id) {
-            return Err(CoreError::InvalidArgument(
+            return Err(CoreError::Conflict(
                 "cannot commit while thread has an active run".into(),
             ));
         }

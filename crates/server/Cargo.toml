@@ -15,7 +15,7 @@ futures-util.workspace = true
 getrandom = "0.4"
 http.workspace = true
 jsonwebtoken.workspace = true
-libc.workspace = true
+libc = "0.2"
 reqwest.workspace = true
 rusqlite.workspace = true
 rust-embed = { workspace = true, features = ["debug-embed"] }
@@ -32,6 +32,7 @@ tokio.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 tower-http = { workspace = true, features = ["set-header"] }
 tracing.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

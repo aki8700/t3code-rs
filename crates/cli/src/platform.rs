@@ -1,4 +1,4 @@
-use crate::CliResult;
+use crate::error::{CliError, CliResult};
 use std::path::PathBuf;
 
 pub(super) fn print_tunnel(hostname: &str, port: u16) -> CliResult<()> {
@@ -14,7 +14,7 @@ pub(super) fn print_tunnel(hostname: &str, port: u16) -> CliResult<()> {
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
         })
     {
-        return Err("hostname must be a fully qualified DNS name".into());
+        return Err(CliError::Config("hostname must be a fully qualified DNS name".into()));
     }
     println!(
         "ingress:\n  - hostname: \"{hostname}\"\n    service: http://127.0.0.1:{port}\n  - service: http_status:404"
