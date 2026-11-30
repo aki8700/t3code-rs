@@ -420,6 +420,21 @@ impl RunCoordinator {
 
     /// Releases a provider hold early, e.g. after its quota was reset by a credit.
     pub(crate) async fn release_provider_hold(&self, provider: ProviderId) {
+        let provider_key = json!(provider).to_string();
+        let released_at = Utc::now().to_rfc3339();
+        if let Err(error) = self
+            .sql(move |db| {
+                db.execute(
+                    "INSERT INTO provider_hold_releases (provider, released_at) VALUES (?1, ?2)
+                     ON CONFLICT(provider) DO UPDATE SET released_at=excluded.released_at",
+                    rusqlite::params![provider_key, released_at],
+                )?;
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!(%error, provider = provider.as_str(), "Could not persist provider hold release");
+        }
         self.0.holds.release(provider);
         if let Err(error) = self.resume_queued_runs().await {
             tracing::warn!(%error, "Could not resume runs after releasing a provider hold");

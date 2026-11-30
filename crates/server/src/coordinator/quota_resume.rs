@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 pub(super) const CONTEXT_NOTICE: &str = "利用枠のリセット予定を記録しました";
 const RESUME: &str = "[system] 利用枠が戻ったので再開します。";
 pub(super) type Timers = StdMutex<HashMap<Uuid, (Uuid, oneshot::Sender<()>)>>;
+type PersistedProviderHold = (String, String, String, String);
 
 pub(super) fn deadline(message: &str, ended: DateTime<Utc>) -> DateTime<Utc> {
     message_deadline(message, ended.with_timezone(&Local)).unwrap_or(ended + Duration::minutes(30))
@@ -71,14 +72,26 @@ fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<Da
 
 impl RunCoordinator {
     async fn restore_provider_holds(&self) -> CoreResult<()> {
-        let rows: Vec<(String, String, String, String)> = self
+        let (rows, releases): (Vec<PersistedProviderHold>, HashMap<String, DateTime<Utc>>) = self
             .sql(|db| {
+                let mut releases = HashMap::new();
+                let mut release_query =
+                    db.prepare("SELECT provider, released_at FROM provider_hold_releases")?;
+                for row in release_query.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })? {
+                    let (provider, released_at) = row?;
+                    let released_at = DateTime::parse_from_rfc3339(&released_at)
+                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
+                        .with_timezone(&Utc);
+                    releases.insert(provider, released_at);
+                }
                 let mut query = db.prepare(
                     "SELECT provider, model, error_message, completed_at FROM runs
                      WHERE completed_at IS NOT NULL AND
                        (status=?1 OR (status=?2 AND error_message GLOB 'usage_limit:*'))",
                 )?;
-                query
+                let rows = query
                     .query_map(
                         rusqlite::params![
                             json!(RunStatus::RateLimited).to_string(),
@@ -86,16 +99,23 @@ impl RunCoordinator {
                         ],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )?
-                    .collect()
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((rows, releases))
             })
             .await?;
         for (provider, model, error, ended) in rows {
-            let provider = serde_json::from_str(&provider)
-                .map_err(|error| CoreError::Storage(error.to_string()))?;
-            let ended = DateTime::parse_from_rfc3339(&ended)
+            let ended_at = DateTime::parse_from_rfc3339(&ended)
                 .map_err(|error| CoreError::Storage(error.to_string()))?
                 .with_timezone(&Utc);
-            if let Some(hold) = restored_provider_hold(provider, model, error, ended)
+            if releases
+                .get(&provider)
+                .is_some_and(|released_at| ended_at <= *released_at)
+            {
+                continue;
+            }
+            let provider = serde_json::from_str(&provider)
+                .map_err(|error| CoreError::Storage(error.to_string()))?;
+            if let Some(hold) = restored_provider_hold(provider, model, error, ended_at)
                 && hold.until > Utc::now()
             {
                 self.hold_provider(hold);
@@ -511,6 +531,195 @@ mod tests {
             hold.until,
             "2030-11-30T01:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn provider_release_survives_two_restarts_and_keeps_later_limits() {
+        async fn record_limit(
+            state: &crate::ServerState,
+            project_id: Uuid,
+            provider: ProviderId,
+            model: &str,
+        ) {
+            let now = Utc::now();
+            let thread_id = Uuid::new_v4();
+            state
+                .store
+                .create_thread(Thread {
+                    id: thread_id,
+                    project_id,
+                    parent_thread_id: None,
+                    relationship: None,
+                    title: format!("limited {model}"),
+                    model_selection: ModelSelection {
+                        provider,
+                        model: model.into(),
+                        ..ModelSelection::default()
+                    },
+                    runtime_mode: RuntimeMode::AutoAcceptEdits,
+                    interaction_mode: InteractionMode::Plan,
+                    status: ThreadStatus::RateLimited,
+                    worktree_path: None,
+                    branch: None,
+                    provider_session_id: None,
+                    archived: false,
+                    pinned: false,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+            let db = rusqlite::Connection::open(state.config.db_path()).unwrap();
+            db.execute(
+                "INSERT INTO runs (id,thread_id,ordinal,provider,model,status,prompt,error_message,started_at,completed_at)
+                 VALUES (?1,?2,1,?3,?4,?5,'quota',?6,?7,?7)",
+                rusqlite::params![
+                    Uuid::new_v4().to_string(), thread_id.to_string(),
+                    json!(provider).to_string(), model,
+                    json!(RunStatus::RateLimited).to_string(),
+                    format!("{model} limit: reset_at: 2030-11-30T01:00:00Z"),
+                    now.to_rfc3339(),
+                ],
+            ).unwrap();
+        }
+
+        fn selection(provider: ProviderId, model: &str) -> ModelSelection {
+            ModelSelection {
+                provider,
+                model: model.into(),
+                ..ModelSelection::default()
+            }
+        }
+
+        let dir = TempDir::new();
+        let config = ServerConfig {
+            data_dir: dir.0.join("server"),
+            enabled_providers: vec![ProviderId::Mock],
+            ..ServerConfig::default()
+        };
+        let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+        let project = state
+            .store
+            .create_project("release restore".into(), dir.0.clone())
+            .await
+            .unwrap();
+        record_limit(&state, project.id, ProviderId::Codex, "codex-haiku-model").await;
+        record_limit(&state, project.id, ProviderId::Claude, "claude-other-model").await;
+        record_limit(&state, project.id, ProviderId::Mock, "mock").await;
+        state.coordinator.restore_provider_holds().await.unwrap();
+        let queued_thread_id = Uuid::new_v4();
+        let queued_selection = selection(ProviderId::Mock, "mock");
+        let now = Utc::now();
+        state
+            .store
+            .create_thread(Thread {
+                id: queued_thread_id,
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "queued behind reset".into(),
+                model_selection: queued_selection,
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                interaction_mode: InteractionMode::Plan,
+                status: ThreadStatus::Idle,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        state.coordinator.set_pause_all(true).await.unwrap();
+        let queued_run_id = state
+            .coordinator
+            .send(
+                queued_thread_id,
+                Message {
+                    prompt: "run once after restart".into(),
+                    ..Message::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .list_queued_runs(queued_thread_id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the mock run remains queued while its hold and pause are active"
+        );
+        state
+            .coordinator
+            .release_provider_hold(ProviderId::Codex)
+            .await;
+        state
+            .coordinator
+            .release_provider_hold(ProviderId::Mock)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        record_limit(&state, project.id, ProviderId::Codex, "codex-opus-model").await;
+        drop(state);
+
+        for restart in 1..=2 {
+            let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+            state.coordinator.restore_provider_holds().await.unwrap();
+            state.coordinator.resume_queued_runs().await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if state
+                        .store
+                        .list_runs(queued_thread_id)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|run| run.id == queued_run_id && run.status == RunStatus::Completed)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("released queued mock run starts promptly after restart");
+            let holds = &state.coordinator.0.holds;
+            assert!(
+                holds
+                    .blocking(&selection(ProviderId::Codex, "codex-haiku-model"), None)
+                    .is_none(),
+                "released Codex hold must stay cleared on restart {restart}"
+            );
+            for (provider, model) in [
+                (ProviderId::Codex, "codex-opus-model"),
+                (ProviderId::Claude, "claude-other-model"),
+            ] {
+                assert!(
+                    holds.blocking(&selection(provider, model), None).is_some(),
+                    "unreleased/new hold {provider:?}/{model} must survive restart {restart}"
+                );
+            }
+            let runs = state.store.list_runs(queued_thread_id).await.unwrap();
+            assert_eq!(
+                runs.iter().filter(|run| run.id == queued_run_id).count(),
+                1,
+                "the queued mock run has one persisted start after restart {restart}"
+            );
+            assert_eq!(
+                runs.iter()
+                    .find(|run| run.id == queued_run_id)
+                    .unwrap()
+                    .status,
+                RunStatus::Completed,
+                "the queued mock run starts immediately after restart {restart}"
+            );
+            drop(state);
+        }
     }
 
     #[test]

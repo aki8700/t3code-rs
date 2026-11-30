@@ -62,6 +62,11 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS runs_thread_ordinal ON runs(thread_id, ordinal);
 
+CREATE TABLE IF NOT EXISTS provider_hold_releases (
+    provider TEXT PRIMARY KEY NOT NULL,
+    released_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS run_orphan_processes (
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     process_group_id INTEGER NOT NULL,
