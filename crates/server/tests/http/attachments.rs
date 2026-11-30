@@ -3,7 +3,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use t3_core::AuthConfig;
+use t3_core::{AuthConfig, Store};
 use t3_server::router;
 use uuid::Uuid;
 

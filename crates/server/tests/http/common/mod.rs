@@ -12,4 +12,4 @@ pub use swarm::{
     quota_coordinator_runs, settled_calls, start_swarm, swarm_fixture, swarm_fixture_with_events,
     swarm_text_action_fixture, wait_for_runs,
 };
-pub use wait::{start_slow_run, wait_for_delta, wait_for_thread, wait_for_thread_timeout};
+pub use wait::{start_slow_run, wait_for_thread, wait_for_thread_timeout};
