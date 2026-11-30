@@ -22,8 +22,6 @@ pub(crate) enum CliError {
     #[error(transparent)]
     Url(#[from] url::ParseError),
     #[error(transparent)]
-    TomlDe(#[from] toml::de::Error),
-    #[error(transparent)]
     TomlSer(#[from] toml::ser::Error),
 }
 
