@@ -720,6 +720,26 @@ mod tests {
             );
             drop(state);
         }
+
+        let db = rusqlite::Connection::open(config.db_path()).unwrap();
+        db.execute_batch("DROP TABLE provider_hold_releases")
+            .unwrap();
+        drop(db);
+        let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+        let db = rusqlite::Connection::open(state.config.db_path()).unwrap();
+        let table_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_hold_releases')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            table_exists,
+            "opening an existing pre-change database creates the release table"
+        );
+        drop(db);
+        drop(state);
     }
 
     #[test]
