@@ -491,23 +491,38 @@ impl RunCoordinator {
         outcome.reasoning_tokens = tokens.reasoning;
         let thread_status = settle::thread_status_for_run(status);
         let store = &self.0.store;
-        if let Err(error) = store
-            .finish_run(
-                run_id,
-                status,
-                outcome.session.clone(),
-                outcome.input,
-                outcome.output,
-                outcome.cache_read,
-                outcome.cache_creation,
-                outcome.reasoning_tokens,
-                started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                error.clone(),
+        let followup_params = scheduled_auto_followup.map(|(followup_msg, followup_meta)| {
+            queue::build_queued_run_params(&thread, followup_msg, followup_meta)
+        });
+        let persisted = match store
+            .finish_run_and_thread(
+                t3_store::FinishRunParams {
+                    run_id,
+                    thread_id,
+                    status,
+                    thread_status,
+                    provider_session_id: outcome.session.clone(),
+                    input_tokens: outcome.input,
+                    output_tokens: outcome.output,
+                    cache_read_tokens: outcome.cache_read,
+                    cache_creation_tokens: outcome.cache_creation,
+                    reasoning_tokens: outcome.reasoning_tokens,
+                    duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                    error_message: error.clone(),
+                },
+                followup_params,
             )
             .await
         {
-            tracing::error!(%error, %run_id, "Could not persist run completion");
-        }
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::error!(%error, %run_id, "Could not persist run completion");
+                t3_store::FinishedRunOutcome {
+                    followup: None,
+                    has_queued_runs: false,
+                }
+            }
+        };
         self.settle_live_state(thread_id, run_id, outcome.session)
             .await;
         // Before any wake below (parent, coordinator) so a woken run on this provider is held.
@@ -537,19 +552,21 @@ impl RunCoordinator {
         }
         let mut enqueued_followup = false;
         let mut followup_run_id = None;
-        if let Some((followup_msg, followup_meta)) = scheduled_auto_followup {
-            match self
-                .enqueue_with_meta(&thread, followup_msg, followup_meta, true)
-                .await
-            {
-                Ok(id) => {
-                    enqueued_followup = true;
-                    followup_run_id = Some(id);
-                }
-                Err(error) => {
-                    tracing::error!(%error, %thread_id, "Could not enqueue automatic follow-up run");
-                }
-            }
+        if let Some((followup_run, followup_item)) = persisted.followup {
+            self.cancel_quota_timer(thread_id);
+            self.emit(WsServerMessage::RunStatusChanged {
+                thread_id,
+                run_id: followup_run.id,
+                status: RunStatus::Queued,
+                followup: false,
+                error: None,
+            });
+            self.emit(WsServerMessage::TurnItemAdded {
+                thread_id,
+                item: followup_item,
+            });
+            enqueued_followup = true;
+            followup_run_id = Some(followup_run.id);
         }
         let accepting_runs = !self.0.shutting_down.load(Ordering::SeqCst);
         let defer_completion = enqueued_followup && accepting_runs;
@@ -559,13 +576,7 @@ impl RunCoordinator {
             dones.extend(chained_dones.iter().cloned());
             self.defer_dones_for_queued_run(followup_id, dones);
         }
-        let followup = match store.list_queued_runs(thread_id).await {
-            Ok(queued) => defer_completion || !queued.is_empty(),
-            Err(error) => {
-                tracing::warn!(%error, %thread_id, "Could not check for queued follow-up runs");
-                defer_completion
-            }
-        };
+        let followup = defer_completion || persisted.has_queued_runs;
         if notify_parent && !defer_completion {
             let child_error = error.as_deref().map(|error| {
                 format_delegated_error(outcome.provider.clone(), &outcome.model, error)
@@ -576,9 +587,6 @@ impl RunCoordinator {
             {
                 tracing::error!(%error, %run_id, "Could not record delegated task completion");
             }
-        }
-        if let Err(error) = store.update_thread_status(thread_id, thread_status).await {
-            tracing::error!(%error, %run_id, "Could not persist thread status");
         }
         if let Err(error) = self.settle_wake(&guard, thread_id, run_id, status).await {
             tracing::error!(%error, %run_id, "Could not acknowledge swarm wake posts");

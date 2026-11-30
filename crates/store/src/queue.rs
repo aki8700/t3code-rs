@@ -38,6 +38,32 @@ pub struct QueuedRun {
     pub restart_session: Option<String>,
 }
 
+pub struct FinishRunParams {
+    pub run_id: Uuid,
+    pub thread_id: Uuid,
+    pub status: RunStatus,
+    pub thread_status: ThreadStatus,
+    pub provider_session_id: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub duration_ms: u64,
+    pub error_message: Option<String>,
+}
+
+pub struct FollowupRunParams {
+    pub run: Run,
+    pub item: NewTurnItem,
+    pub input: QueuedRunInput,
+}
+
+pub struct FinishedRunOutcome {
+    pub followup: Option<(Run, TurnItem)>,
+    pub has_queued_runs: bool,
+}
+
 impl SqliteStore {
     pub async fn enqueue_run(
         &self,
@@ -423,6 +449,102 @@ impl SqliteStore {
             }
             tx.commit().map_err(storage_error)?;
             Ok(ids)
+        })
+        .await
+    }
+
+    pub async fn finish_run_and_thread(
+        &self,
+        finish: FinishRunParams,
+        followup: Option<FollowupRunParams>,
+    ) -> CoreResult<FinishedRunOutcome> {
+        let cfg = self.storage_cfg.clone();
+        self.with_writer(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            let now = timestamp(Utc::now());
+            require_change(
+                tx.execute(
+                    "UPDATE runs SET status = ?2, provider_session_id = COALESCE(?3, provider_session_id),
+                        input_tokens = ?4, output_tokens = ?5, cache_read_tokens = ?6,
+                        cache_creation_tokens = ?7, reasoning_tokens = ?8, duration_ms = ?9,
+                        error_message = ?10, completed_at = ?11 WHERE id = ?1",
+                    params![
+                        finish.run_id.to_string(),
+                        encode(&finish.status)?,
+                        finish.provider_session_id,
+                        finish.input_tokens,
+                        finish.output_tokens,
+                        finish.cache_read_tokens,
+                        finish.cache_creation_tokens,
+                        finish.reasoning_tokens,
+                        finish.duration_ms,
+                        finish.error_message,
+                        now,
+                    ],
+                ),
+                "run",
+                finish.run_id,
+            )?;
+            tx.execute(
+                "DELETE FROM queued_run_inputs WHERE run_id = ?1",
+                [finish.run_id.to_string()],
+            )
+            .map_err(storage_error)?;
+            require_change(
+                tx.execute(
+                    "UPDATE threads SET status = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![
+                        finish.thread_id.to_string(),
+                        encode(&finish.thread_status)?,
+                        now,
+                    ],
+                ),
+                "thread",
+                finish.thread_id,
+            )?;
+            let enqueued = if let Some(mut followup) = followup {
+                followup.run.ordinal = tx
+                    .query_row(
+                        "SELECT coalesce(max(ordinal), 0) + 1 FROM runs WHERE thread_id = ?1",
+                        [followup.run.thread_id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                insert_run(&tx, &followup.run)?;
+                tx.execute(
+                    "INSERT INTO queued_run_inputs (run_id, input_json) VALUES (?1, ?2)",
+                    params![followup.run.id.to_string(), encode(&followup.input)?],
+                )
+                .map_err(storage_error)?;
+                let item = insert_item(
+                    &tx,
+                    followup.item,
+                    &cfg,
+                    ItemPosition {
+                        id: Uuid::new_v4(),
+                        ordinal: None,
+                        created_at: Utc::now(),
+                    },
+                    true,
+                )?;
+                Some((followup.run, item))
+            } else {
+                None
+            };
+            let has_queued_runs: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id = ?1 AND status = ?2)",
+                    params![finish.thread_id.to_string(), encode(&RunStatus::Queued)?],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            tx.commit().map_err(storage_error)?;
+            Ok(FinishedRunOutcome {
+                followup: enqueued,
+                has_queued_runs,
+            })
         })
         .await
     }
@@ -988,5 +1110,133 @@ mod tests {
             store.list_run_checkpoints(thread_id).await.unwrap(),
             vec![run.id]
         );
+    }
+
+    #[tokio::test]
+    async fn finish_run_and_thread_updates_run_thread_and_enqueues_followup_atomically() {
+        let (store, thread_id) = fixture().await;
+        let run_id = running_run(&store, thread_id, Some("session-1")).await;
+        let followup_id = Uuid::new_v4();
+        let mut followup_run = queued_run(thread_id);
+        followup_run.id = followup_id;
+        followup_run.prompt = "auto-fix".into();
+        let followup_item = NewTurnItem {
+            thread_id,
+            run_id: followup_id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: Some("auto-fix".into()),
+            payload: serde_json::json!({"text": "auto-fix"}),
+            searchable_text: Some("auto-fix".into()),
+        };
+        let followup_input = QueuedRunInput {
+            model_selection: mock_selection(),
+            attachment_ids: Vec::new(),
+            notify_parent: false,
+            wake_depth: 0,
+            mode_ceiling: None,
+            verify_fix_depth: 1,
+            last_verify_signature: Some("sig-1".into()),
+            verify_dead_ends: Vec::new(),
+            fallback_attempts: 0,
+        };
+
+        let outcome = store
+            .finish_run_and_thread(
+                FinishRunParams {
+                    run_id,
+                    thread_id,
+                    status: RunStatus::Completed,
+                    thread_status: ThreadStatus::Completed,
+                    provider_session_id: Some("session-1".into()),
+                    input_tokens: Some(10),
+                    output_tokens: Some(20),
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                    reasoning_tokens: None,
+                    duration_ms: 42,
+                    error_message: None,
+                },
+                Some(FollowupRunParams {
+                    run: followup_run,
+                    item: followup_item,
+                    input: followup_input,
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.has_queued_runs);
+        let (enqueued_run, _) = outcome.followup.expect("expected enqueued follow-up");
+        assert_eq!(enqueued_run.id, followup_id);
+        assert_eq!(enqueued_run.ordinal, 2);
+        assert_eq!(
+            store.get_thread(thread_id).await.unwrap().status,
+            ThreadStatus::Completed
+        );
+        let runs = store.list_runs(thread_id).await.unwrap();
+        assert_eq!(runs[0].status, RunStatus::Completed);
+        assert_eq!(runs[1].id, followup_id);
+        assert_eq!(runs[1].status, RunStatus::Queued);
+        let next = store.next_queued_run(thread_id).await.unwrap().unwrap();
+        assert_eq!(next.id, followup_id);
+        assert_eq!(next.input.verify_fix_depth, 1);
+    }
+
+    #[tokio::test]
+    async fn finish_run_and_thread_rolls_back_run_and_thread_if_followup_fails() {
+        let (store, thread_id) = fixture().await;
+        let run_id = running_run(&store, thread_id, None).await;
+        let bogus_thread_id = Uuid::new_v4();
+        let mut bad_followup = queued_run(bogus_thread_id);
+        bad_followup.id = Uuid::new_v4();
+        let bad_item = NewTurnItem {
+            thread_id: bogus_thread_id,
+            run_id: bad_followup.id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: None,
+            payload: serde_json::json!({"text": "bad"}),
+            searchable_text: None,
+        };
+        let bad_input = QueuedRunInput {
+            model_selection: mock_selection(),
+            attachment_ids: Vec::new(),
+            notify_parent: false,
+            wake_depth: 0,
+            mode_ceiling: None,
+            verify_fix_depth: 0,
+            last_verify_signature: None,
+            verify_dead_ends: Vec::new(),
+            fallback_attempts: 0,
+        };
+
+        let result = store
+            .finish_run_and_thread(
+                FinishRunParams {
+                    run_id,
+                    thread_id,
+                    status: RunStatus::Completed,
+                    thread_status: ThreadStatus::Completed,
+                    provider_session_id: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                    reasoning_tokens: None,
+                    duration_ms: 10,
+                    error_message: None,
+                },
+                Some(FollowupRunParams {
+                    run: bad_followup,
+                    item: bad_item,
+                    input: bad_input,
+                }),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            store.get_thread(thread_id).await.unwrap().status,
+            ThreadStatus::Running
+        );
+        assert_eq!(run_status(&store, thread_id).await.0, RunStatus::Running);
     }
 }
