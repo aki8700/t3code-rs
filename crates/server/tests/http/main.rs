@@ -1,15 +1,16 @@
+mod common;
+use common::*;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
     extract::ConnectInfo,
     http::{Method, Request, StatusCode, header},
-    response::Response,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -23,107 +24,7 @@ use t3_core::{
 };
 use t3_server::{ServerState, router};
 use tokio::{net::TcpListener, sync::broadcast};
-use tower::ServiceExt;
 use uuid::Uuid;
-
-const TOKEN: &str = "test-bearer-token +!%";
-const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-const REMOTE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("t3-server-test-{}", Uuid::new_v4()));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn state(&self, auth: AuthConfig) -> ServerState {
-        ServerState::new(
-            ServerConfig {
-                data_dir: self.0.join("server"),
-                enabled_providers: vec![ProviderId::Mock],
-                auth,
-                ..Default::default()
-            },
-            "http://127.0.0.1:3774".into(),
-        )
-        .unwrap()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-async fn request(app: &Router, req: Request<Body>) -> Response {
-    app.clone().oneshot(req).await.unwrap()
-}
-
-async fn status(app: &Router, uri: &str, peer: IpAddr, headers: &[(&str, &str)]) -> StatusCode {
-    let mut req = Request::builder()
-        .uri(uri)
-        .extension(ConnectInfo(SocketAddr::new(peer, 49152)));
-    for (name, value) in headers {
-        req = req.header(*name, *value);
-    }
-    request(app, req.body(Body::empty()).unwrap())
-        .await
-        .status()
-}
-
-async fn json_req(app: &Router, method: Method, uri: &str, data: Option<Value>) -> Value {
-    let mut req = Request::builder().method(method).uri(uri);
-    if data.is_some() {
-        req = req.header(header::CONTENT_TYPE, "application/json");
-    }
-    let response = request(
-        app,
-        req.body(data.map_or(Body::empty(), |data| Body::from(data.to_string())))
-            .unwrap(),
-    )
-    .await;
-    let status = response.status();
-    let body = to_bytes(response.into_body(), 8 * 1024 * 1024)
-        .await
-        .unwrap();
-    assert!(
-        status.is_success(),
-        "{uri} returned {status}: {}",
-        String::from_utf8_lossy(&body)
-    );
-    if body.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&body).unwrap()
-    }
-}
-
-async fn json_response(
-    app: &Router,
-    method: Method,
-    uri: &str,
-    data: Value,
-) -> (StatusCode, String) {
-    let response = request(
-        app,
-        Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(data.to_string()))
-            .unwrap(),
-    )
-    .await;
-    let status = response.status();
-    let body = to_bytes(response.into_body(), 8 * 1024 * 1024)
-        .await
-        .unwrap();
-    (status, String::from_utf8_lossy(&body).into_owned())
-}
 
 #[tokio::test]
 async fn bearer_tailscale_and_local_peer_checks() {
@@ -239,14 +140,8 @@ fn tailscale_requires_an_explicit_login_allowlist() {
     assert!(cfg.validate().is_err());
 }
 
-fn jwt(kid: &str, pem: &[u8], claims: &Value) -> String {
-    let mut header = Header::new(Algorithm::RS256);
-    header.kid = Some(kid.into());
-    jsonwebtoken::encode(&header, claims, &EncodingKey::from_rsa_pem(pem).unwrap()).unwrap()
-}
-
-const FIRST_PEM: &[u8] = include_bytes!("fixtures/first.test.pem");
-const ROTATED_PEM: &[u8] = include_bytes!("fixtures/rotated.test.pem");
+const FIRST_PEM: &[u8] = include_bytes!("../fixtures/first.test.pem");
+const ROTATED_PEM: &[u8] = include_bytes!("../fixtures/rotated.test.pem");
 
 #[tokio::test]
 async fn cloudflare_rs256_header_cookie_websocket_and_rotation() {
@@ -256,9 +151,9 @@ async fn cloudflare_rs256_header_cookie_websocket_and_rotation() {
         let request_no = requests.fetch_add(1, Ordering::SeqCst);
         async move {
             let (kid, n) = if request_no == 0 {
-                ("first", include_str!("fixtures/first.modulus"))
+                ("first", include_str!("../fixtures/first.modulus"))
             } else {
-                ("rotated", include_str!("fixtures/rotated.modulus"))
+                ("rotated", include_str!("../fixtures/rotated.modulus"))
             };
             axum::Json(json!({"keys":[{"kid":kid,"kty":"RSA","use":"sig","alg":"RS256","n":n,"e":"AQAB"}]}))
         }
@@ -426,7 +321,7 @@ async fn cloudflare_retries_a_failed_jwks_fetch_only_after_cooldown() {
                     StatusCode::OK,
                     axum::Json(json!({"keys":[{
                         "kid":"first", "kty":"RSA", "alg":"RS256",
-                        "n":include_str!("fixtures/first.modulus"), "e":"AQAB"
+                        "n":include_str!("../fixtures/first.modulus"), "e":"AQAB"
                     }]})),
                 )
             }
@@ -483,80 +378,6 @@ async fn cloudflare_retries_a_failed_jwks_fetch_only_after_cooldown() {
     );
     assert_eq!(count.load(Ordering::SeqCst), 2);
     task.abort();
-}
-
-fn git(path: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .current_dir(path)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-async fn wait_for_thread(
-    events: &mut tokio::sync::broadcast::Receiver<WsServerMessage>,
-    thread_id: Uuid,
-    status: ThreadStatus,
-) {
-    wait_for_thread_timeout(events, thread_id, status, Duration::from_secs(5)).await;
-}
-
-async fn wait_for_thread_timeout(
-    events: &mut tokio::sync::broadcast::Receiver<WsServerMessage>,
-    thread_id: Uuid,
-    status: ThreadStatus,
-    timeout: Duration,
-) {
-    let mut seen_statuses = Vec::new();
-    let result = tokio::time::timeout(timeout, async {
-        loop {
-            let event = events.recv().await.unwrap();
-            if let WsServerMessage::ThreadStatusChanged {
-                thread_id: id,
-                status: seen,
-            } = event
-                && id == thread_id
-            {
-                seen_statuses.push(seen);
-                if seen == status {
-                    break;
-                }
-            }
-        }
-    })
-    .await;
-    assert!(
-        result.is_ok(),
-        "timed out after {timeout:?} waiting for {status:?} on {thread_id}; seen statuses: {seen_statuses:?}"
-    );
-}
-
-async fn mcp_tool(app: &Router, name: &str, arguments: Value) -> Value {
-    let response = json_req(app, Method::POST, "/mcp", Some(json!({
-        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments},
-    }))).await;
-    assert_ne!(response["result"]["isError"], true, "{response}");
-    serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
-}
-
-async fn create_parent(app: &Router, workspace: &Path) -> Uuid {
-    let project = json_req(
-        app,
-        Method::POST,
-        "/api/projects",
-        Some(json!({"title":"Test","workspace_root":workspace})),
-    )
-    .await;
-    let thread = json_req(app, Method::POST, "/api/threads", Some(json!({
-        "project_id":project["id"],"title":"Parent","model_selection":{"provider":"mock","model":"mock"}
-    }))).await;
-    assert_eq!(thread["runtime_mode"], "approval-required");
-    serde_json::from_value(thread["id"].clone()).unwrap()
 }
 
 #[tokio::test]
@@ -1233,7 +1054,7 @@ async fn mock_rest_mcp_worktrees_handoff_search_compression_and_attachments() {
             .await
             .unwrap()
             .as_ref(),
-        include_bytes!("../../../web/index.html")
+        include_bytes!("../../../../web/index.html")
     );
 }
 
@@ -1384,38 +1205,6 @@ fn restart_resumes_an_interrupted_run_with_its_session() {
     });
 }
 
-/// Starts a slow run on a new thread and returns once the provider is replying.
-async fn start_slow_run(
-    app: &Router,
-    events: &mut broadcast::Receiver<WsServerMessage>,
-    workspace: &Path,
-) -> Uuid {
-    let id = create_parent(app, workspace).await;
-    json_req(
-        app,
-        Method::POST,
-        &format!("/api/threads/{id}/messages"),
-        Some(json!({"prompt": "[slow] original request"})),
-    )
-    .await;
-    wait_for_delta(events, id).await;
-    id
-}
-
-async fn wait_for_delta(events: &mut broadcast::Receiver<WsServerMessage>, id: Uuid) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !matches!(
-            events.recv().await.unwrap(),
-            WsServerMessage::Delta { thread_id, channel, .. }
-                if thread_id == id && channel == "assistant"
-        ) {}
-    })
-    .await
-    .unwrap();
-}
-
-/// A graceful shutdown leaves the run in flight, so the next server resumes it once, as after a
-/// crash. A second shutdown during the resumed run cancels it.
 #[test]
 fn graceful_shutdown_resumes_the_interrupted_run_only_once() {
     let tmp = TempDir::new();
@@ -2601,74 +2390,6 @@ async fn coordinator_wake_prompt_excludes_posts_from_the_coordinator() {
     );
 }
 
-// A coordinator without MCP emits T3_SWARM_ACTION lines that run after its turn.
-// Calls up to `failing_turns` emit a worktree worker (fails: the workspace is not
-// a git repository) followed by a plain post.
-#[cfg(unix)]
-async fn swarm_text_action_fixture(tmp: &TempDir, failing_turns: u32) -> (Router, Uuid) {
-    swarm_fixture(
-        tmp,
-        &format!(
-            r#"#!/bin/sh
-IFS= read -r prompt
-n=$(cat calls 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > calls
-marker=$(printf '%s' "$prompt" | grep -o 'T3_SWARM_ACTION [0-9a-f-]*' | head -n 1)
-if [ "$n" -le {failing_turns} ]; then
-  text='planned\n'"$marker"' {{\"tool\":\"swarm_add_worker\",\"name\":\"w1\",\"brief\":\"x\",\"isolation\":\"worktree\"}}\n'"$marker"' {{\"tool\":\"swarm_post_message\",\"text\":\"after-failure\"}}'
-else
-  text="noted"
-fi
-printf '{{"type":"result","subtype":"success","result":"%s"}}\n' "$text"
-"#
-        ),
-    )
-    .await
-}
-
-#[cfg(unix)]
-async fn swarm_fixture(tmp: &TempDir, script: &str) -> (Router, Uuid) {
-    let (app, id, _) = swarm_fixture_with_events(tmp, script).await;
-    (app, id)
-}
-
-#[cfg(unix)]
-async fn swarm_fixture_with_events(
-    tmp: &TempDir,
-    script: &str,
-) -> (Router, Uuid, broadcast::Receiver<WsServerMessage>) {
-    use std::os::unix::fs::PermissionsExt;
-    let driver = tmp.0.join("fixture-claude");
-    std::fs::write(&driver, script).unwrap();
-    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut config = ServerConfig {
-        data_dir: tmp.0.join("server"),
-        enabled_providers: vec![ProviderId::Mock, ProviderId::Claude],
-        ..Default::default()
-    };
-    config.providers.claude_bin = driver;
-    let state = ServerState::new(config, "http://127.0.0.1:3774".into()).unwrap();
-    let events = state.coordinator.subscribe();
-    let app = router(state);
-    let id = create_parent(&app, &tmp.0).await;
-    (app, id, events)
-}
-
-#[cfg(unix)]
-async fn start_swarm(app: &Router, id: Uuid) {
-    json_req(
-        app,
-        Method::POST,
-        &format!("/api/threads/{id}/messages"),
-        Some(json!({
-            "prompt":"/swarm split the work",
-            "model_selection":{"provider":"claude","model":"fixture"}
-        })),
-    )
-    .await;
-}
-
-// One failing action must not fail the turn or drop later actions, and the
-// coordinator (whose turn already ended) must be woken with the error.
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_swarm_text_action_is_reported_to_the_coordinator() {
@@ -3422,43 +3143,6 @@ esac
     let detail = wait_for_runs(&app, id, 2).await;
     let runs = detail["runs"].as_array().unwrap();
     assert_eq!(runs[1]["status"], "queued", "{}", runs[1]);
-}
-
-#[cfg(unix)]
-async fn settled_calls(tmp: &TempDir) -> usize {
-    let mut last = 0;
-    let mut stable = 0;
-    for _ in 0..60 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let calls =
-            std::fs::read_to_string(tmp.0.join("calls")).map_or(0, |calls| calls.lines().count());
-        stable = if calls == last && calls > 1 {
-            stable + 1
-        } else {
-            0
-        };
-        last = calls;
-        if stable == 4 {
-            break;
-        }
-    }
-    last
-}
-
-#[cfg(unix)]
-async fn wait_for_runs(app: &Router, id: Uuid, count: usize) -> Value {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let detail = json_req(app, Method::GET, &format!("/api/threads/{id}"), None).await;
-            let runs = detail["runs"].as_array().unwrap();
-            if runs.len() >= count && runs.iter().all(|run| run["status"] != "running") {
-                return detail;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("swarm runs did not finish")
 }
 
 #[cfg(unix)]
@@ -5826,7 +5510,7 @@ async fn gemini_app_workers_queue_and_report_full_thread_answers() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new();
     let cua = tmp.0.join("fixture-cua.py");
-    std::fs::write(&cua, include_bytes!("fixtures/gemini_cua.py")).unwrap();
+    std::fs::write(&cua, include_bytes!("../fixtures/gemini_cua.py")).unwrap();
     std::fs::set_permissions(&cua, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut cfg = ServerConfig {
         data_dir: tmp.0.join("server"),
@@ -5938,67 +5622,6 @@ async fn swarm_quota_reset_resumes_the_coordinator_or_yields_to_a_manual_run() {
             .contains("split the work")
     );
     assert_eq!(manual[1]["prompt"], "manual continuation");
-}
-
-#[cfg(unix)]
-async fn quota_coordinator_runs(manual: bool) -> Vec<Value> {
-    let tmp = TempDir::new();
-    let (app, id, mut events) = swarm_fixture_with_events(&tmp, r#"#!/bin/sh
-IFS= read -r prompt
-if test -e limited-once; then
-    printf '%s\n' '{"type":"result","subtype":"success","result":"done"}'
-else
-    touch limited-once
-    reset=$(( $(date +%s) + 3 ))
-    printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%s,"rateLimitType":"five_hour"}}\n' "$reset"
-fi
-"#).await;
-    json_req(
-        &app,
-        Method::PATCH,
-        "/api/settings",
-        Some(json!({"rate_limit_max_retries":0})),
-    )
-    .await;
-    start_swarm(&app, id).await;
-    wait_for_runs(&app, id, 1).await;
-    if manual {
-        json_req(
-            &app,
-            Method::POST,
-            &format!("/api/threads/{id}/messages"),
-            Some(json!({"prompt":"manual continuation"})),
-        )
-        .await;
-    }
-    wait_for_thread_timeout(
-        &mut events,
-        id,
-        ThreadStatus::Completed,
-        Duration::from_secs(15),
-    )
-    .await;
-    let detail = json_req(&app, Method::GET, &format!("/api/threads/{id}"), None).await;
-    let runs = detail["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 2);
-    assert_eq!(runs[0]["status"], "rate-limited");
-    assert_eq!(runs[1]["status"], "completed");
-    let started = runs[1]["started_at"]
-        .as_str()
-        .unwrap()
-        .parse::<chrono::DateTime<chrono::Utc>>()
-        .unwrap();
-    let reset = runs[0]["error_message"]
-        .as_str()
-        .unwrap()
-        .rsplit_once("reset_at: ")
-        .unwrap()
-        .1
-        .trim_end_matches(')')
-        .parse::<i64>()
-        .unwrap();
-    assert!(started.timestamp() >= reset);
-    runs.clone()
 }
 
 #[cfg(unix)]
