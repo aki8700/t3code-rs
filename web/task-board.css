@@ -36,6 +36,7 @@ button, input, select { font: inherit; }
 }
 .action:hover { border-color: var(--accent); }
 .action:disabled { opacity: .6; cursor: progress; }
+.github-mark { width: 16px; height: 16px; margin-inline-end: 7px; }
 
 main { padding: 18px clamp(16px, 3vw, 42px) 36px; }
 .board-tools { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 18px; }

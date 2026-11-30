@@ -19,22 +19,22 @@ const ownerFilter = $('#filter-owner');
 const columns = $('#task-columns');
 const status = $('#board-status');
 const refresh = $('#refresh-board');
-const drive = $('#drive-board');
+const github = $('#github-board');
 let cards = [];
 let lastRefresh = 0;
 let error = '';
 
-function driveLink(raw, host) {
+function githubLink(raw) {
   try {
     const url = new URL(raw);
-    return url.protocol === 'https:' && url.hostname === host && !url.username && !url.password ? url.href : null;
+    return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password ? url.href : null;
   } catch {
     return null;
   }
 }
 
 function renderCard(card) {
-  const url = driveLink(card.url, 'docs.google.com');
+  const url = githubLink(card.url);
   const title = url
     ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: card.title })
     : h('span', { text: card.title });
@@ -82,10 +82,10 @@ async function load() {
       ...owners.map((owner) => h('option', { value: owner, text: owner })));
     ownerFilter.value = owners.includes(selected) ? selected : '';
     cards = data.cards;
-    const link = driveLink(data.url, 'drive.google.com');
-    if (link) drive.href = link;
-    else drive.removeAttribute('href');
-    drive.hidden = !link;
+    const link = githubLink(data.url);
+    if (link) github.href = link;
+    else github.removeAttribute('href');
+    github.hidden = !link;
     lastRefresh = Date.now();
     error = '';
   } catch (failure) {
