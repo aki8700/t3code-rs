@@ -70,6 +70,40 @@ fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<Da
 }
 
 impl RunCoordinator {
+    async fn restore_provider_holds(&self) -> CoreResult<()> {
+        let rows: Vec<(String, String, String, String)> = self
+            .sql(|db| {
+                let mut query = db.prepare(
+                    "SELECT provider, model, error_message, completed_at FROM runs
+                     WHERE completed_at IS NOT NULL AND
+                       (status=?1 OR (status=?2 AND error_message GLOB 'usage_limit:*'))",
+                )?;
+                query
+                    .query_map(
+                        rusqlite::params![
+                            json!(RunStatus::RateLimited).to_string(),
+                            json!(RunStatus::Failed).to_string()
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )?
+                    .collect()
+            })
+            .await?;
+        for (provider, model, error, ended) in rows {
+            let provider = serde_json::from_str(&provider)
+                .map_err(|error| CoreError::Storage(error.to_string()))?;
+            let ended = DateTime::parse_from_rfc3339(&ended)
+                .map_err(|error| CoreError::Storage(error.to_string()))?
+                .with_timezone(&Utc);
+            if let Some(hold) = restored_provider_hold(provider, model, error, ended)
+                && hold.until > Utc::now()
+            {
+                self.0.holds.record(hold);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn quota_reset_time(
         &self,
         selection: &ModelSelection,
@@ -270,6 +304,7 @@ impl RunCoordinator {
     pub(crate) async fn restore_quota_resumes(&self, excluded: &HashSet<Uuid>) -> CoreResult<()> {
         // Startup calls this before accepting requests. Every timer also rechecks the
         // persisted run identity under the thread lock at dispatch.
+        self.restore_provider_holds().await?;
         for run in self.limited_turns(None).await? {
             let _guard = self.lock_thread(run.thread_id).await;
             let until = deadline(&run.error, run.ended);
@@ -333,6 +368,26 @@ impl RunCoordinator {
     }
 }
 
+fn restored_provider_hold(
+    provider: ProviderId,
+    model: String,
+    error: String,
+    ended: DateTime<Utc>,
+) -> Option<ProviderHold> {
+    let lower = error.to_ascii_lowercase();
+    if !lower.contains("limit") {
+        return None;
+    }
+    let until = deadline(&error, ended);
+    let model = model_scoped(&model, &error).then_some(model);
+    (until > ended).then_some(ProviderHold {
+        provider,
+        model,
+        until,
+        reason: error,
+    })
+}
+
 #[derive(Deserialize)]
 struct LimitedTurn {
     id: Uuid,
@@ -360,6 +415,155 @@ struct ResumeContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("t3-quota-hold-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_restores_a_persisted_non_swarm_provider_hold() {
+        let dir = TempDir::new();
+        let config = ServerConfig {
+            data_dir: dir.0.join("server"),
+            enabled_providers: vec![ProviderId::Mock],
+            ..ServerConfig::default()
+        };
+        let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+        let project = state
+            .store
+            .create_project("quota restore".into(), dir.0.clone())
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let selection = ModelSelection {
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            ..ModelSelection::default()
+        };
+        let thread_id = Uuid::new_v4();
+        state
+            .store
+            .create_thread(Thread {
+                id: thread_id,
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "limited".into(),
+                model_selection: selection.clone(),
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                interaction_mode: InteractionMode::Plan,
+                status: ThreadStatus::RateLimited,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        let db = rusqlite::Connection::open(state.config.db_path()).unwrap();
+        db.execute(
+            "INSERT INTO runs (id, thread_id, ordinal, provider, model, status, prompt,
+                               error_message, started_at, completed_at)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, 'quota', ?6, ?7, ?8)",
+            rusqlite::params![
+                run_id.to_string(),
+                thread_id.to_string(),
+                json!(ProviderId::Mock).to_string(),
+                "mock",
+                json!(RunStatus::RateLimited).to_string(),
+                "usage_limit: reset_at: 2030-11-30T01:00:00Z",
+                now.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )
+        .unwrap();
+        drop(db);
+
+        state
+            .coordinator
+            .restore_quota_resumes(&HashSet::new())
+            .await
+            .unwrap();
+        let (hold, _) = state
+            .coordinator
+            .0
+            .holds
+            .blocking(&selection, None)
+            .expect("startup restores the persisted provider hold");
+        assert_eq!(hold.provider, ProviderId::Mock);
+        assert_eq!(
+            hold.until,
+            "2030-11-30T01:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+
+    #[test]
+    fn restored_provider_holds_keep_provider_and_model_scope_without_shortening() {
+        let ended = "2026-11-30T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let hold = restored_provider_hold(
+            ProviderId::Claude,
+            "claude-opus-5-5".into(),
+            "You've reached your Opus limit (reset_at: 2030-11-30T01:00:00Z)".into(),
+            ended,
+        )
+        .unwrap();
+        assert_eq!(hold.provider, ProviderId::Claude);
+        assert_eq!(hold.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            hold.until,
+            "2030-11-30T01:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+
+        let holds = ProviderHolds::default();
+        let mut later = hold.clone();
+        later.until = "2030-11-30T02:00:00Z".parse().unwrap();
+        assert!(holds.record(later.clone()));
+        assert!(!holds.record(hold));
+        let selection = ModelSelection {
+            provider: ProviderId::Claude,
+            model: "claude-opus-5-5".into(),
+            ..ModelSelection::default()
+        };
+        assert_eq!(
+            holds.blocking(&selection, None).unwrap().0.until,
+            later.until
+        );
+
+        let generic = restored_provider_hold(
+            ProviderId::Claude,
+            "claude-opus-5-5".into(),
+            "usage limit resets at 2030-11-30T01:00:00Z".into(),
+            ended,
+        )
+        .unwrap();
+        assert_eq!(generic.model, None);
+        assert!(
+            restored_provider_hold(
+                ProviderId::Claude,
+                "claude-opus-5-5".into(),
+                "ordinary failure".into(),
+                ended,
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn parses_resets_relative_to_the_original_local_failure_time() {
         let ended = DateTime::parse_from_rfc3339("2026-11-28T13:01:00+09:00").unwrap();
