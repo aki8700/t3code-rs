@@ -453,12 +453,11 @@ mod tests {
                     rate_limit_max_retries: Some(2),
                     fallback_models: Some(vec![ModelSelection {
                         provider: ProviderId::Claude,
-                        model: "gemini-4-neon".into(),
+                        model: "claude-opus".into(),
                         effort: None,
                         agent: None,
                     }]),
                     verify_max_auto_fixes: Some(7),
-                    ..Default::default()
                 },
                 &cfg.enabled_providers,
             )
