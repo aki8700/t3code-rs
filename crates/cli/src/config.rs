@@ -95,9 +95,9 @@ pub(super) fn read_config(path: Option<&Path>) -> CliResult<ServerConfig> {
     };
     let mut config = toml::Value::try_from(defaults)?;
     let text = std::fs::read_to_string(path)?;
-    let provided = text
-        .parse::<toml::Value>()
-        .map_err(|_| CliError::Config(format!("invalid TOML configuration in {}", path.display())))?;
+    let provided = text.parse::<toml::Value>().map_err(|_| {
+        CliError::Config(format!("invalid TOML configuration in {}", path.display()))
+    })?;
     merge(&mut config, provided);
     config
         .try_into()
