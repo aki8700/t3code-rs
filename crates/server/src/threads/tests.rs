@@ -164,6 +164,106 @@ fn handoff_deduplicates_paths_and_commands_after_selecting_latest_facts() {
 }
 
 #[test]
+fn handoff_expands_every_path_before_applying_latest_path_limit() {
+    let item = TurnItem {
+        id: Uuid::new_v4(),
+        thread_id: Uuid::nil(),
+        run_id: Uuid::nil(),
+        ordinal: 1,
+        kind: TurnItemKind::FileChange,
+        summary: None,
+        payload: json!({"changes": (0..13).map(|n| json!({"path":format!("src/change-{n:02}.rs")})).collect::<Vec<_>>()}),
+        raw_bytes: 0,
+        compressed_bytes: None,
+        created_at: Utc::now(),
+    };
+    let summary = format_handoff("Source", &[item], &[]);
+    assert!(summary.contains("src/change-12.rs"), "{summary}");
+    assert!(!summary.contains("src/change-00.rs"), "{summary}");
+}
+
+#[test]
+fn handoff_resolves_only_errors_with_a_later_matching_success() {
+    let item = |ordinal, kind, payload| TurnItem {
+        id: Uuid::new_v4(),
+        thread_id: Uuid::nil(),
+        run_id: Uuid::nil(),
+        ordinal,
+        kind,
+        summary: None,
+        payload,
+        raw_bytes: 0,
+        compressed_bytes: None,
+        created_at: Utc::now(),
+    };
+    let summary = format_handoff(
+        "Source",
+        &[
+            item(
+                1,
+                TurnItemKind::CommandExecution,
+                json!({"command":"cargo check", "exit_code":101, "output":"OLD_FAILURE"}),
+            ),
+            item(
+                2,
+                TurnItemKind::CommandExecution,
+                json!({"command":"cargo test", "exit_code":101, "output":"UNRESOLVED_FAILURE"}),
+            ),
+            item(
+                3,
+                TurnItemKind::CommandExecution,
+                json!({"command":"cargo check", "exit_code":0}),
+            ),
+            item(
+                4,
+                TurnItemKind::ToolResult,
+                json!({"is_error":true, "error":"UNKEYED_TOOL_ERROR"}),
+            ),
+            item(
+                5,
+                TurnItemKind::ToolResult,
+                json!({"output":"later success without a matching target"}),
+            ),
+        ],
+        &[],
+    );
+    assert!(!summary.contains("OLD_FAILURE"), "{summary}");
+    assert!(summary.contains("UNRESOLVED_FAILURE"), "{summary}");
+    assert!(summary.contains("UNKEYED_TOOL_ERROR"), "{summary}");
+}
+
+#[test]
+fn handoff_long_user_excerpt_keeps_task_constraints_and_marks_omission() {
+    let text = format!(
+        "HEAD_MARKER {} Task: keep the migration behavior. Constraint: preserve API names. {}TAIL_MARKER",
+        "early context ".repeat(24),
+        "later context ".repeat(24)
+    );
+    let item = TurnItem {
+        id: Uuid::new_v4(),
+        thread_id: Uuid::nil(),
+        run_id: Uuid::nil(),
+        ordinal: 1,
+        kind: TurnItemKind::UserMessage,
+        summary: None,
+        payload: json!({"text":text}),
+        raw_bytes: 0,
+        compressed_bytes: None,
+        created_at: Utc::now(),
+    };
+    let summary = format_handoff("Source", &[item], &[]);
+    for marker in [
+        "HEAD_MARKER",
+        "TAIL_MARKER",
+        "Task: keep the migration behavior.",
+        "Constraint: preserve API names.",
+        "middle omitted",
+    ] {
+        assert!(summary.contains(marker), "missing {marker}: {summary}");
+    }
+}
+
+#[test]
 fn capped_handoff_preserves_recent_user_edges_and_latest_facts() {
     let item = |ordinal, kind, summary: Option<&str>, payload| TurnItem {
         id: Uuid::new_v4(),

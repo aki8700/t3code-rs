@@ -120,6 +120,7 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
     issues.extend(
         items
             .iter()
+            .filter(|item| !item_issue_resolved(item, items))
             .filter_map(|item| handoff_item_issue(item).map(|issue| (item.ordinal, issue))),
     );
     issues.sort_by_key(|(ordinal, _)| *ordinal);
@@ -172,6 +173,7 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
                 .map(|changes| {
                     changes
                         .iter()
+                        .rev()
                         .filter_map(|change| change["path"].as_str())
                         .collect::<Vec<_>>()
                 })
@@ -225,6 +227,39 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
         }
     }
     summary
+}
+
+fn item_issue_resolved(item: &TurnItem, items: &[TurnItem]) -> bool {
+    let command = if item.kind == TurnItemKind::CommandExecution {
+        item.payload["command"]
+            .as_str()
+            .or(item.summary.as_deref())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let failed = item.payload["exit_code"]
+        .as_i64()
+        .is_some_and(|code| code != 0)
+        || item.payload["state"]["exit_code"]
+            .as_i64()
+            .is_some_and(|code| code != 0);
+    if !failed {
+        return false;
+    }
+    let Some(command) = command else {
+        // Without a stable command/target key, a later success cannot prove resolution.
+        return false;
+    };
+    items.iter().any(|later| {
+        later.ordinal > item.ordinal
+            && later.kind == TurnItemKind::CommandExecution
+            && later.payload["command"]
+                .as_str()
+                .or(later.summary.as_deref())
+                == Some(command.as_str())
+            && later.payload["exit_code"].as_i64() == Some(0)
+    })
 }
 
 fn handoff_run_issue(run: &Run) -> Option<String> {
@@ -310,20 +345,102 @@ fn handoff_transcript_excerpt(text: &str, limit: usize) -> String {
     if limit < '…'.len_utf8() {
         return String::new();
     }
-    let head_budget = limit * 2 / 3;
-    let tail_budget = limit.saturating_sub(head_budget + '…'.len_utf8());
-    let head_end = redacted
-        .char_indices()
-        .take_while(|(index, character)| index + character.len_utf8() <= head_budget)
-        .map(|(index, character)| index + character.len_utf8())
+    let marker = "…[middle omitted]…";
+    let head_budget = 48.min(limit.saturating_sub(marker.len() * 2 + 67 + 25));
+    let tail_budget = 25.min(limit.saturating_sub(marker.len() * 2 + head_budget + 67));
+    let head_end = utf8_prefix_end(&redacted, head_budget);
+    let tail_start = utf8_suffix_start(&redacted, tail_budget);
+    let selected = priority_transcript_text(&redacted, 67);
+    let room = limit.saturating_sub(head_end + tail_budget + marker.len() * 2);
+    let selected = truncate_utf8(&selected, room);
+    let result = format!(
+        "{}{}{}{}{}",
+        &redacted[..head_end],
+        marker,
+        selected,
+        marker,
+        &redacted[tail_start..]
+    );
+    if result.len() <= limit {
+        result
+    } else {
+        truncate_utf8(&result, limit).to_owned()
+    }
+}
+
+fn priority_transcript_text(text: &str, max_bytes: usize) -> String {
+    let lower = text.to_ascii_lowercase();
+    let keys = [
+        "task:",
+        "constraint:",
+        "must",
+        "preserve",
+        "制約",
+        "必須",
+        "維持",
+        "禁止",
+        "完了条件",
+    ];
+    let mut ranges = Vec::new();
+    for key in keys {
+        let Some(index) = lower.find(key) else {
+            continue;
+        };
+        let start = index;
+        let end = text[index..]
+            .char_indices()
+            .find(|(_, c)| matches!(c, '.' | '。' | '!' | '?' | '\n'))
+            .map_or(text.len(), |(i, c)| index + i + c.len_utf8());
+        let range = (start, end);
+        if !ranges.contains(&range) {
+            ranges.push(range);
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged_ranges: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(previous) = merged_ranges.last_mut()
+            && start <= previous.1
+        {
+            previous.1 = previous.1.max(end);
+        } else {
+            merged_ranges.push((start, end));
+        }
+    }
+    let mut result = String::new();
+    for (start, end) in merged_ranges {
+        let part = text[start..end].trim();
+        if part.is_empty() {
+            continue;
+        }
+        let separator = usize::from(!result.is_empty());
+        if result.len() + separator + part.len() > max_bytes {
+            continue;
+        }
+        if separator > 0 {
+            result.push(' ');
+        }
+        result.push_str(part);
+    }
+    result
+}
+
+fn utf8_prefix_end(text: &str, max_bytes: usize) -> usize {
+    text.char_indices()
+        .take_while(|(i, c)| i + c.len_utf8() <= max_bytes)
+        .map(|(i, c)| i + c.len_utf8())
         .last()
-        .unwrap_or(0);
-    let tail_start = redacted
-        .char_indices()
-        .rev()
-        .find(|(index, _)| redacted.len() - index > tail_budget)
-        .map_or(0, |(index, character)| index + character.len_utf8());
-    format!("{}…{}", &redacted[..head_end], &redacted[tail_start..])
+        .unwrap_or(0)
+}
+
+fn utf8_suffix_start(text: &str, max_bytes: usize) -> usize {
+    text.char_indices()
+        .find(|(i, _)| text.len() - i <= max_bytes)
+        .map_or(text.len(), |(i, _)| i)
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    &text[..utf8_prefix_end(text, max_bytes)]
 }
 
 pub(crate) fn redact_credentials(text: &str) -> Cow<'_, str> {
