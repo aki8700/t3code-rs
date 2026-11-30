@@ -79,23 +79,28 @@ async fn run_turn_inner(
     let (released, release_rx) = watch::channel(false);
     #[cfg(not(unix))]
     let (stop, stop_rx) = oneshot::channel();
+    let already_active = || CoreError::Provider(format!("run {run_id} is already active"));
+    if active.lock().unwrap().contains_key(&run_id) {
+        return Err(already_active());
+    }
+    // The active-run lock is a std mutex, so it is never held while the CLI execs.
     #[cfg(unix)]
-    let spawn = startup::prepare(cmd).await?;
+    let spawned = startup::spawn(cmd).await?;
     #[cfg(not(unix))]
-    let spawn = move || cmd.spawn();
+    let spawned = cmd.spawn();
+    let child = spawned.map_err(|err| {
+        CoreError::Provider(format!(
+            "could not start {}: {err}",
+            provider.display_name()
+        ))
+    })?;
     let (mut child, guard) = {
         let mut runs = active.lock().unwrap();
         if runs.contains_key(&run_id) {
-            return Err(CoreError::Provider(format!(
-                "run {run_id} is already active"
-            )));
+            #[cfg(unix)]
+            GroupCleanup(child.id()).kill();
+            return Err(already_active());
         }
-        let child = spawn().map_err(|err| {
-            CoreError::Provider(format!(
-                "could not start {}: {err}",
-                provider.display_name()
-            ))
-        })?;
         #[cfg(unix)]
         if !startup::has_hook()
             && let Some(pid) = child.id()
