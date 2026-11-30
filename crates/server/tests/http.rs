@@ -6243,3 +6243,157 @@ printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\"}\n' "$tex
     assert_eq!(third_worker["runs"].as_array().unwrap().len(), 3);
     drop(db);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resumed_swarm_status_queries_and_named_wakes_use_the_live_board() {
+    async fn completed_runs(app: &Router, thread_id: Uuid, count: usize) -> Value {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let detail =
+                    json_req(app, Method::GET, &format!("/api/threads/{thread_id}"), None).await;
+                let runs = detail["runs"].as_array().unwrap();
+                if runs.len() >= count
+                    && runs[..count].iter().all(|run| run["status"] == "completed")
+                {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("the expected runs should complete")
+    }
+
+    async fn wait_for_completed(app: &Router, thread_id: Uuid) -> Value {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let detail =
+                    json_req(app, Method::GET, &format!("/api/threads/{thread_id}"), None).await;
+                if detail["runs"]
+                    .as_array()
+                    .is_some_and(|runs| runs.last().is_some_and(|run| run["status"] == "completed"))
+                {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("the worker run should complete")
+    }
+
+    async fn settled_runs(app: &Router, thread_id: Uuid) -> Value {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut stable_count = None;
+            let mut stable_reads = 0;
+            loop {
+                let detail =
+                    json_req(app, Method::GET, &format!("/api/threads/{thread_id}"), None).await;
+                let runs = detail["runs"].as_array().unwrap();
+                let settled = detail["thread"]["status"] == "completed"
+                    && detail["queue"].as_array().is_none_or(Vec::is_empty)
+                    && detail["live"].is_null();
+                if settled && stable_count == Some(runs.len()) {
+                    stable_reads += 1;
+                    if stable_reads == 3 {
+                        return detail;
+                    }
+                } else {
+                    stable_count = settled.then_some(runs.len());
+                    stable_reads = 0;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("no queued wake should remain")
+    }
+
+    let tmp = TempDir::new();
+    let (app, coordinator) = swarm_fixture(
+        &tmp,
+        "#!/bin/sh\nIFS= read -r prompt\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"checked\"}'\n",
+    )
+    .await;
+    start_swarm(&app, coordinator).await;
+    let _ = completed_runs(&app, coordinator, 1).await;
+
+    let mut worker_ids = Vec::new();
+    for index in 0..18 {
+        let name = format!("worker-{index:02}");
+        let worker = mcp_tool(
+            &app,
+            "swarm_add_worker",
+            json!({
+                "thread_id":coordinator,
+                "name":name,
+                "brief":"wait for a named wake",
+                "provider":"mock",
+                "model":"mock"
+            }),
+        )
+        .await;
+        worker_ids.push(serde_json::from_value::<Uuid>(worker["thread_id"].clone()).unwrap());
+    }
+    for worker_id in &worker_ids {
+        let _ = wait_for_completed(&app, *worker_id).await;
+    }
+    let mut status_requeries = 0;
+    for turn in 0..10 {
+        let status = mcp_tool(&app, "swarm_status", json!({"thread_id":coordinator})).await;
+        status_requeries += 1;
+        assert_eq!(status["members"].as_array().unwrap().len(), 19);
+        let post = mcp_tool(
+            &app,
+            "swarm_post_message",
+            json!({
+                "thread_id":worker_ids[0],
+                "text":format!("@coordinator resumed fixture turn {turn}")
+            }),
+        )
+        .await;
+        assert_eq!(post["woken"], json!(["coordinator"]));
+        let _ = completed_runs(&app, coordinator, turn + 2).await;
+    }
+    assert_eq!(
+        status_requeries, 10,
+        "counted successful calls through swarm_status"
+    );
+    eprintln!(
+        "T3-73 mock swarm: 10 coordinator resumes, {status_requeries} live swarm_status calls"
+    );
+    let named_worker_before = settled_runs(&app, worker_ids[7]).await;
+    let named_worker_runs_before = named_worker_before["runs"].as_array().unwrap().len();
+    let untouched_worker_before = settled_runs(&app, worker_ids[6]).await;
+    let untouched_worker_runs_before = untouched_worker_before["runs"].as_array().unwrap().len();
+
+    let destination = mcp_tool(
+        &app,
+        "swarm_post_message",
+        json!({
+            "thread_id":worker_ids[0],
+            "text":"@worker-07 check this specific assignment"
+        }),
+    )
+    .await;
+    assert_eq!(destination["woken"], json!(["worker-07"]));
+    let named_worker = settled_runs(&app, worker_ids[7]).await;
+    let named_runs = named_worker["runs"].as_array().unwrap();
+    assert!(named_runs.len() > named_worker_runs_before);
+    assert_eq!(named_runs.last().unwrap()["status"], "completed");
+    assert!(
+        named_runs.last().unwrap()["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(&format!(
+                "#{} worker-00: @worker-07 check this specific assignment",
+                destination["seq"]
+            ))
+    );
+    let untouched_worker = settled_runs(&app, worker_ids[6]).await;
+    assert_eq!(
+        untouched_worker["runs"].as_array().unwrap().len(),
+        untouched_worker_runs_before
+    );
+}

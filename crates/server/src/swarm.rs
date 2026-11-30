@@ -1688,9 +1688,6 @@ mod tests {
         let targets = mentioned_members(&board, "coordinator", &["worker-07".into()]);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].name, "worker-07");
-        // This harness replays prompt preparation without asking swarm_status for each turn.
-        let status_requeries = 0;
-        assert_eq!(status_requeries, 0);
         assert_eq!(
             board.members.len(),
             19,
