@@ -127,12 +127,7 @@ impl RunCoordinator {
                 )
             })
             .transpose()?;
-        let live = self.0.settings.get();
-        let enable_mcp = if selection.provider == ProviderId::Antigravity {
-            live.antigravity_mcp_enabled
-        } else {
-            driver.supports_mcp()
-        };
+        let enable_mcp = driver.supports_mcp();
         let (mcp_token, mcp_injection) = if enable_mcp {
             let token = self.0.tokens.register(ActiveMcpToken {
                 thread_id: thread.id,

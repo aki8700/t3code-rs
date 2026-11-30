@@ -126,12 +126,6 @@ fn merge_patch(target: &mut RuntimeSettingsPatch, update: RuntimeSettingsPatch) 
     if update.verify_max_auto_fixes.is_some() {
         target.verify_max_auto_fixes = update.verify_max_auto_fixes;
     }
-    if update.antigravity_mcp_enabled.is_some() {
-        target.antigravity_mcp_enabled = update.antigravity_mcp_enabled;
-    }
-    if update.antigravity_quota_probe.is_some() {
-        target.antigravity_quota_probe = update.antigravity_quota_probe;
-    }
 }
 
 fn validate_patch_providers(
@@ -298,13 +292,11 @@ mod tests {
         let dir = TempDir::new("missing");
         let mut cfg = test_config(dir.path().to_path_buf());
         cfg.verify_max_auto_fixes = 4;
-        cfg.antigravity_quota_probe = true;
 
         let store = SettingsStore::load_or_init(&cfg);
         let current = store.get();
         assert_eq!(current, cfg.runtime_settings());
         assert_eq!(current.verify_max_auto_fixes, 4);
-        assert!(current.antigravity_quota_probe);
         assert!(!cfg.runtime_settings_path().exists());
     }
 
@@ -340,7 +332,6 @@ mod tests {
             .patch(
                 RuntimeSettingsPatch {
                     fallback_models: Some(Vec::new()),
-                    antigravity_mcp_enabled: Some(false),
                     ..Default::default()
                 },
                 &cfg.enabled_providers,
@@ -354,11 +345,9 @@ mod tests {
             effort: None,
             agent: None,
         }];
-        edited_cfg.antigravity_mcp_enabled = true;
         let reloaded = SettingsStore::load_or_init(&edited_cfg);
 
         assert!(reloaded.get().fallback_models.is_empty());
-        assert!(!reloaded.get().antigravity_mcp_enabled);
     }
 
     #[test]
@@ -389,7 +378,6 @@ mod tests {
         store
             .patch(
                 RuntimeSettingsPatch {
-                    antigravity_quota_probe: Some(true),
                     ..Default::default()
                 },
                 &cfg.enabled_providers,
@@ -400,7 +388,6 @@ mod tests {
         edited_cfg.verify_max_auto_fixes = 6;
         let reloaded = SettingsStore::load_or_init(&edited_cfg);
         assert_eq!(reloaded.get().verify_max_auto_fixes, 6);
-        assert!(reloaded.get().antigravity_quota_probe);
     }
 
     #[test]
@@ -465,14 +452,13 @@ mod tests {
                     auto_resume_limited_threads: Some(false),
                     rate_limit_max_retries: Some(2),
                     fallback_models: Some(vec![ModelSelection {
-                        provider: ProviderId::Antigravity,
+                        provider: ProviderId::Claude,
                         model: "gemini-4-neon".into(),
                         effort: None,
                         agent: None,
                     }]),
                     verify_max_auto_fixes: Some(7),
-                    antigravity_mcp_enabled: Some(true),
-                    antigravity_quota_probe: Some(true),
+                    ..Default::default()
                 },
                 &cfg.enabled_providers,
             )
@@ -558,7 +544,6 @@ mod tests {
             .patch(
                 RuntimeSettingsPatch {
                     verify_max_auto_fixes: Some(11),
-                    antigravity_mcp_enabled: Some(true),
                     ..Default::default()
                 },
                 &cfg.enabled_providers,
@@ -612,13 +597,13 @@ mod tests {
         cfg.rate_limit_max_retries = 2;
         fs::write(
             cfg.runtime_settings_path(),
-            r#"{"antigravity_mcp_enabled": true}"#,
+            r#"{"verify_max_auto_fixes": 4}"#,
         )
         .unwrap();
 
         let store = SettingsStore::load_or_init(&cfg);
         let current = store.get();
-        assert!(current.antigravity_mcp_enabled);
+        assert_eq!(current.verify_max_auto_fixes, 4);
         assert_eq!(current.rate_limit_max_retries, 2);
     }
 
@@ -673,12 +658,12 @@ mod tests {
         let dir = TempDir::new("symlink");
         let cfg = test_config(dir.path().to_path_buf());
         let target = dir.path().join("outside.json");
-        fs::write(&target, r#"{"antigravity_quota_probe": true}"#).unwrap();
+        fs::write(&target, r#"{"unknown_legacy_setting": true}"#).unwrap();
         symlink(&target, cfg.runtime_settings_path()).unwrap();
 
         // Load ignores symlink.
         let store = SettingsStore::load_or_init(&cfg);
-        assert!(!store.get().antigravity_quota_probe);
+        assert_eq!(store.get(), cfg.runtime_settings());
 
         // Patch refuses to overwrite symlink.
         let err = store

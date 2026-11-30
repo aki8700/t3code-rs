@@ -54,11 +54,6 @@ pub(crate) fn model_rates_per_million(provider: ProviderId, model: &str) -> Opti
         ProviderId::Codex if model.contains("sol") => Some([2.50, 15.0, 0.25, 2.50]),
         ProviderId::Codex if model.contains("terra") => Some([1.75, 14.0, 0.175, 1.75]),
         ProviderId::Codex if model.contains("luna") => Some([0.60, 2.40, 0.06, 0.60]),
-        ProviderId::Antigravity if model.contains("neon") => Some([2.50, 15.0, 0.25, 2.50]),
-        ProviderId::Antigravity if model.contains("argon") => Some([1.25, 10.0, 0.125, 1.25]),
-        ProviderId::Antigravity if model.contains("hydrogen") || model.contains("flash") => {
-            Some([0.30, 2.50, 0.03, 0.30])
-        }
         _ => None,
     }
 }

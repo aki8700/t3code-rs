@@ -77,8 +77,8 @@ pub(super) fn find_claude_session_file(home: &Path, session_id: &str) -> Option<
 }
 
 /// Whether the provider can resume `session_id` from `workspace`, judged from the session file
-/// the provider keeps on disk. Providers without a stable on-disk session layout (Antigravity,
-/// OpenCode, Mock) are assumed resumable.
+/// the provider keeps on disk. Providers without a stable on-disk session layout (OpenCode,
+/// Mock) are assumed resumable.
 pub(crate) fn provider_session_resumable(
     provider: ProviderId,
     home: Option<&Path>,
@@ -97,10 +97,8 @@ pub(crate) fn provider_session_resumable(
         ProviderId::Codex => find_codex_session_file(home, session_id).is_some_and(|path| {
             has_session_line(&path, |line| line.kind.as_deref() == Some("session_meta"))
         }),
-        ProviderId::Antigravity
-        | ProviderId::OpenCode
-        | ProviderId::GeminiApp
-        | ProviderId::Mock => true,
+        ProviderId::OpenCode | ProviderId::GeminiApp | ProviderId::Mock => true,
+        ProviderId::Antigravity => true,
     }
 }
 

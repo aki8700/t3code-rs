@@ -335,7 +335,7 @@ impl RunCoordinator {
     }
 
     /// Compacts a Codex thread's own session instead of forking it. Other providers either
-    /// compact natively through `/compact` (Claude, Antigravity) or fall back to `fork_thread`.
+    /// compact natively through `/compact` (Claude) or fall back to `fork_thread`.
     pub async fn compact_thread(&self, id: Uuid) -> CoreResult<()> {
         let _guard = self.lock_thread(id).await;
         let thread = self.0.store.get_thread(id).await?;

@@ -1,4 +1,3 @@
-mod antigravity;
 mod cache;
 mod claude;
 mod cli;
@@ -6,7 +5,6 @@ mod codex;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use antigravity::*;
 pub(crate) use cache::UsageLimitsCache;
 pub(crate) use claude::*;
 pub(crate) use cli::{MAX_LINE_BYTES, prepare_probe_cmd, read_capped_line};
@@ -44,15 +42,9 @@ pub(crate) async fn get(
     Query(query): Query<LimitsQuery>,
 ) -> ApiResult<Json<UsageLimitsResponse>> {
     let refresh = query.refresh.unwrap_or(false);
-    let antigravity_quota_probe = state.settings.get().antigravity_quota_probe;
     let response = state
         .limits_cache
-        .fetch(
-            &state.config,
-            antigravity_quota_probe,
-            state.usage_home.as_deref(),
-            refresh,
-        )
+        .fetch(&state.config, state.usage_home.as_deref(), refresh)
         .await;
     Ok(Json(response))
 }
@@ -79,14 +71,9 @@ pub(crate) async fn consume_reset_credit(
         )
         .into());
     }
-    let antigravity_quota_probe = state.settings.get().antigravity_quota_probe;
     let response = state
         .limits_cache
-        .consume_codex_reset_credit(
-            &state.config,
-            antigravity_quota_probe,
-            state.usage_home.as_deref(),
-        )
+        .consume_codex_reset_credit(&state.config, state.usage_home.as_deref())
         .await?;
     if response.outcome == "reset" {
         state
@@ -136,7 +123,6 @@ pub enum LimitSource {
     ClaudeCli,
     CodexAppServer,
     CodexSessionLog,
-    AntigravityApi,
     Runtime,
     None,
 }
@@ -148,17 +134,6 @@ pub enum WindowKind {
     Weekly,
     Monthly,
     Other,
-}
-
-impl WindowKind {
-    fn sort_order(self) -> u8 {
-        match self {
-            WindowKind::Session => 0,
-            WindowKind::Weekly => 1,
-            WindowKind::Monthly => 2,
-            WindowKind::Other => 3,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -225,7 +200,7 @@ fn provider_key(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "claude",
         ProviderId::Codex => "codex",
-        ProviderId::Antigravity => "antigravity",
+        ProviderId::Antigravity => "unknown",
         ProviderId::OpenCode => "open-code",
         ProviderId::GeminiApp => "gemini-app",
         ProviderId::Mock => "mock",
@@ -236,7 +211,6 @@ fn parse_provider_key(key: &str) -> Option<ProviderId> {
     match key {
         "claude" => Some(ProviderId::Claude),
         "codex" => Some(ProviderId::Codex),
-        "antigravity" => Some(ProviderId::Antigravity),
         "open-code" | "opencode" => Some(ProviderId::OpenCode),
         _ => None,
     }
@@ -246,7 +220,7 @@ fn provider_label(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "Claude Code",
         ProviderId::Codex => "Codex",
-        ProviderId::Antigravity => "Antigravity",
+        ProviderId::Antigravity => "Unknown provider",
         ProviderId::OpenCode => "OpenCode",
         ProviderId::GeminiApp => "Gemini for Mac",
         ProviderId::Mock => "Mock",

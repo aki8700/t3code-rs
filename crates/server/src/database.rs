@@ -1,6 +1,7 @@
 use rusqlite::{Connection, OpenFlags, params};
 use std::{path::PathBuf, time::Duration};
-use t3_core::{CoreError, CoreResult, OrchModelStat, ProviderId, RunStatus, ServerConfig};
+use t3_core::{CoreError, CoreResult, OrchModelStat, RunStatus, ServerConfig};
+#[cfg(test)]
 use uuid::Uuid;
 
 pub(crate) async fn with_db<T: Send + 'static>(
@@ -78,61 +79,6 @@ pub(crate) struct RunTokens {
     pub reasoning: Option<u64>,
 }
 
-impl RunTokens {
-    /// This run's share of a session-cumulative report, given the shares stored for the
-    /// session's earlier runs. A report below that sum means the provider restarted its count.
-    pub(crate) fn since(self, stored: RunTokens) -> RunTokens {
-        let share = |now: Option<u64>, before: Option<u64>| match now {
-            Some(now) => now.checked_sub(before.unwrap_or(0)).map(Some),
-            None => Some(None),
-        };
-        let (Some(input), Some(output), Some(cache_read), Some(cache_creation), Some(reasoning)) = (
-            share(self.input, stored.input),
-            share(self.output, stored.output),
-            share(self.cache_read, stored.cache_read),
-            share(self.cache_creation, stored.cache_creation),
-            share(self.reasoning, stored.reasoning),
-        ) else {
-            return self;
-        };
-        RunTokens {
-            input,
-            output,
-            cache_read,
-            cache_creation,
-            reasoning,
-        }
-    }
-}
-
-/// Sums the tokens stored for the other runs of one provider session.
-pub(crate) async fn session_tokens_except(
-    config: &ServerConfig,
-    provider: ProviderId,
-    session_id: String,
-    run_id: Uuid,
-) -> CoreResult<RunTokens> {
-    let provider = encode(provider)?;
-    with_db(config.db_path(), move |db| {
-        db.query_row(
-            "SELECT sum(input_tokens), sum(output_tokens), sum(cache_read_tokens),
-                sum(cache_creation_tokens), sum(reasoning_tokens)
-             FROM runs WHERE provider = ?1 AND provider_session_id = ?2 AND id <> ?3",
-            params![provider, session_id, run_id.to_string()],
-            |row| {
-                Ok(RunTokens {
-                    input: row.get(0)?,
-                    output: row.get(1)?,
-                    cache_read: row.get(2)?,
-                    cache_creation: row.get(3)?,
-                    reasoning: row.get(4)?,
-                })
-            },
-        )
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,7 +118,7 @@ mod tests {
                 "INSERT INTO runs VALUES (?1, 1, ?2, 'm', ?3, ?4, ?5, ?6, NULL, NULL, NULL, 10)",
                 params![
                     id.to_string(),
-                    encode(ProviderId::Antigravity).unwrap(),
+                    serde_json::to_string("claude").unwrap(),
                     encode(status).unwrap(),
                     session,
                     input,
@@ -210,56 +156,5 @@ mod tests {
             (7, 3, 1)
         );
         assert!((stats[0].success_rate - 3.0 / 5.0).abs() < f64::EPSILON);
-    }
-
-    #[tokio::test]
-    async fn session_tokens_sum_the_other_runs_of_that_session() {
-        let (_dir, config) = fixture();
-        let current = Uuid::new_v4();
-        insert(&config, Uuid::new_v4(), RunStatus::Completed, "agy-1", 100);
-        insert(&config, Uuid::new_v4(), RunStatus::Failed, "agy-1", 50);
-        insert(&config, Uuid::new_v4(), RunStatus::Completed, "agy-2", 7000);
-        insert(&config, current, RunStatus::Running, "agy-1", 9000);
-        let stored =
-            session_tokens_except(&config, ProviderId::Antigravity, "agy-1".into(), current)
-                .await
-                .unwrap();
-        assert_eq!((stored.input, stored.output), (Some(150), Some(15)));
-        let none =
-            session_tokens_except(&config, ProviderId::Antigravity, "unseen".into(), current)
-                .await
-                .unwrap();
-        assert_eq!(none, RunTokens::default());
-    }
-
-    #[test]
-    fn cumulative_report_minus_stored_shares_is_the_run_share() {
-        let report = RunTokens {
-            input: Some(980_175),
-            output: Some(152_244),
-            cache_read: None,
-            ..Default::default()
-        };
-        let stored = RunTokens {
-            input: Some(976_582),
-            output: Some(151_683),
-            cache_read: Some(5),
-            ..Default::default()
-        };
-        assert_eq!(
-            report.since(stored),
-            RunTokens {
-                input: Some(3_593),
-                output: Some(561),
-                ..Default::default()
-            }
-        );
-        assert_eq!(report.since(RunTokens::default()), report);
-        let restarted = RunTokens {
-            input: Some(1_200),
-            output: Some(900),
-            ..Default::default()
-        };
-        assert_eq!(restarted.since(stored), restarted);
     }
 }

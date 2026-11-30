@@ -3388,67 +3388,19 @@ esac
     .unwrap();
     std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Local mock server for Antigravity retrieveUserQuotaSummary
-    let agy_listener = tokio::net::TcpListener::bind((LOCAL, 0)).await.unwrap();
-    let agy_addr = agy_listener.local_addr().unwrap();
-    let agy_app = axum::Router::new().route(
-        "/v1internal:retrieveUserQuotaSummary",
-        axum::routing::post(|| async {
-            axum::Json(json!({
-                "groups": [
-                    {
-                        "displayName": "Gemini Models",
-                        "buckets": [
-                            { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.8, "description": "used", "resetTime": "2026-12-01T08:28:09Z" },
-                            { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.58, "description": "used", "resetTime": "2026-11-25T08:00:23Z" }
-                        ]
-                    },
-                    {
-                        "displayName": "Claude and GPT models",
-                        "buckets": [
-                            { "bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0 },
-                            { "bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0 }
-                        ]
-                    }
-                ]
-            }))
-        }),
-    );
-    let agy_task = tokio::spawn(async move {
-        let _ = axum::serve(agy_listener, agy_app).await;
-    });
-
-    let agy_dir = tmp.0.join("agy-data");
-    std::fs::create_dir_all(&agy_dir).unwrap();
-    let future_expiry = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-    std::fs::write(
-        agy_dir.join("antigravity-oauth-token"),
-        json!({ "token": { "access_token": "fixture-token", "expiry": future_expiry } })
-            .to_string(),
-    )
-    .unwrap();
-
     let mut config = ServerConfig {
         data_dir: tmp.0.join("server"),
-        enabled_providers: vec![
-            ProviderId::Claude,
-            ProviderId::Codex,
-            ProviderId::Antigravity,
-            ProviderId::OpenCode,
-        ],
-        antigravity_quota_probe: true,
+        enabled_providers: vec![ProviderId::Claude, ProviderId::Codex, ProviderId::OpenCode],
         ..Default::default()
     };
     config.providers.claude_bin = fake_claude;
     config.providers.codex_bin = fake_codex;
-    config.providers.antigravity_data_dir = Some(agy_dir);
-    config.providers.antigravity_quota_endpoints = Some(vec![format!("http://{agy_addr}")]);
     let state = ServerState::new(config, "http://127.0.0.1:3774".into()).unwrap();
     let app = router(state);
 
     let first = json_req(&app, Method::GET, "/api/usage/limits", None).await;
     let providers = first["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 4);
+    assert_eq!(providers.len(), 3);
     assert_eq!(providers[0]["provider"], "claude");
     assert_eq!(providers[0]["status"], "ok");
     assert_eq!(providers[0]["plan"], "Pro");
@@ -3460,20 +3412,8 @@ esac
     assert_eq!(providers[1]["windows"][0]["remaining_percent"], 0.0);
     assert_eq!(providers[1]["windows"][1]["remaining_percent"], 20.0);
     assert_eq!(providers[1]["reset_credits"]["available_count"], 3);
-    assert_eq!(providers[2]["provider"], "antigravity");
-    assert_eq!(providers[2]["status"], "ok");
-    assert_eq!(providers[2]["source"], "antigravity-api");
-    assert_eq!(providers[2]["windows"].as_array().unwrap().len(), 4);
-    assert_eq!(providers[2]["windows"][0]["label"], "Gemini · 5-hour");
-    assert_eq!(providers[2]["windows"][0]["remaining_percent"], 58.0);
-    assert_eq!(providers[2]["windows"][1]["label"], "Gemini · Weekly");
-    assert_eq!(providers[2]["windows"][1]["remaining_percent"], 80.0);
-    assert_eq!(
-        providers[2]["windows"][2]["label"],
-        "Claude & GPT (shared) · 5-hour"
-    );
-    assert_eq!(providers[3]["provider"], "open-code");
-    assert_eq!(providers[3]["status"], "unsupported");
+    assert_eq!(providers[2]["provider"], "open-code");
+    assert_eq!(providers[2]["status"], "unsupported");
 
     // Cached call should not re-spawn the CLI probe.
     let second = json_req(&app, Method::GET, "/api/usage/limits", None).await;
@@ -3515,7 +3455,6 @@ esac
     );
     let logged_req = std::fs::read_to_string(&idempotency_log).unwrap();
     assert!(logged_req.contains("idempotencyKey"));
-    agy_task.abort();
 }
 
 #[tokio::test]
@@ -5318,8 +5257,6 @@ async fn tier5_settings_get_patch_persistence_validation_and_live_meta() {
         assert_eq!(initial["settings"]["default_model"]["model"], "mock");
         assert_eq!(initial["settings"]["follow_up_behavior"], "steer");
         assert_eq!(initial["settings"]["verify_max_auto_fixes"], 2);
-        assert_eq!(initial["settings"]["antigravity_mcp_enabled"], false);
-        assert_eq!(initial["settings"]["antigravity_quota_probe"], false);
         assert_eq!(initial["enabled_providers"], json!(["mock", "claude"]));
 
         // Reject disabled provider atomically without mutating state.
@@ -5357,8 +5294,6 @@ async fn tier5_settings_get_patch_persistence_validation_and_live_meta() {
                 "rate_limit_max_retries": 2,
                 "fallback_models": [{"provider": "mock", "model": "mock-fallback"}],
                 "verify_max_auto_fixes": 4,
-                "antigravity_mcp_enabled": true,
-                "antigravity_quota_probe": true
             })),
         )
         .await;
@@ -5371,8 +5306,6 @@ async fn tier5_settings_get_patch_persistence_validation_and_live_meta() {
         assert_eq!(patched["settings"]["auto_resume_limited_threads"], false);
         assert_eq!(patched["settings"]["rate_limit_max_retries"], 2);
         assert_eq!(patched["settings"]["verify_max_auto_fixes"], 4);
-        assert_eq!(patched["settings"]["antigravity_mcp_enabled"], true);
-        assert_eq!(patched["settings"]["antigravity_quota_probe"], true);
         assert_eq!(patched["enabled_providers"], json!(["mock", "claude"]));
 
         // GET /api/meta reflects live follow_up_behavior and default_model immediately.
@@ -5416,8 +5349,6 @@ async fn tier5_settings_get_patch_persistence_validation_and_live_meta() {
         assert_eq!(persisted["settings"]["auto_resume_limited_threads"], false);
         assert_eq!(persisted["settings"]["rate_limit_max_retries"], 2);
         assert_eq!(persisted["settings"]["verify_max_auto_fixes"], 4);
-        assert_eq!(persisted["settings"]["antigravity_mcp_enabled"], true);
-        assert_eq!(persisted["settings"]["antigravity_quota_probe"], true);
 
         let meta = json_req(&app, Method::GET, "/api/meta", None).await;
         assert_eq!(meta["follow_up_behavior"], "queue");
@@ -5687,74 +5618,6 @@ exit 0
     let prompts = std::fs::read_to_string(&prompts_file).unwrap();
     assert!(prompts.contains("EXPECTED  exit_code=0, timed_out=false"));
     assert!(prompts.contains("SAW       exit_code=Some(1), timed_out=false"));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn resumed_antigravity_runs_store_their_own_share_of_session_usage() {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = TempDir::new();
-    let driver = tmp.0.join("fixture-agy");
-    let calls = tmp.0.join("agy-calls");
-    // agy reports the conversation's running total in `result.usage`.
-    std::fs::write(
-        &driver,
-        format!(
-            r#"#!/bin/sh
-echo x >> '{calls}'
-n=$(wc -l < '{calls}' | tr -d ' ')
-if [ "$n" = 1 ]; then input=100; output=10; else input=250; output=30; fi
-printf '%s\n' '{{"event":"init","conversation_id":"agy-cumulative-1","init":{{"model":"fixture"}}}}'
-printf '{{"event":"result","result":{{"conversation_id":"agy-cumulative-1","status":"SUCCESS","response":"ok","usage":{{"input_tokens":%s,"output_tokens":%s}}}}}}\n' "$input" "$output"
-"#,
-            calls = calls.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut config = ServerConfig {
-        data_dir: tmp.0.join("server"),
-        enabled_providers: vec![ProviderId::Mock, ProviderId::Antigravity],
-        ..Default::default()
-    };
-    config.providers.antigravity_bin = driver;
-    let state = ServerState::new(config, "http://127.0.0.1:3774".into()).unwrap();
-    let store = state.store.clone();
-    let mut events = state.coordinator.subscribe();
-    let app = router(state);
-    let id = create_parent(&app, &tmp.0).await;
-    for prompt in ["first", "second"] {
-        json_req(
-            &app,
-            Method::POST,
-            &format!("/api/threads/{id}/messages"),
-            Some(json!({
-                "prompt": prompt,
-                "model_selection": {"provider": "antigravity", "model": "fixture"}
-            })),
-        )
-        .await;
-        wait_for_thread(&mut events, id, ThreadStatus::Completed).await;
-    }
-    let runs = store.list_runs(id).await.unwrap();
-    let usage: Vec<_> = runs
-        .iter()
-        .filter(|run| run.provider == ProviderId::Antigravity)
-        .map(|run| {
-            (
-                run.provider_session_id.as_deref(),
-                run.input_tokens,
-                run.output_tokens,
-            )
-        })
-        .collect();
-    assert_eq!(
-        usage,
-        [
-            (Some("agy-cumulative-1"), Some(100), Some(10)),
-            (Some("agy-cumulative-1"), Some(150), Some(20)),
-        ]
-    );
 }
 
 #[cfg(unix)]

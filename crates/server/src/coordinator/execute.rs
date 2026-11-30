@@ -607,7 +607,6 @@ impl RunCoordinator {
                 outcome.reset_at.as_deref(),
             ));
         }
-        // Codex and Antigravity report the resumed session's running total, not this run's share.
         let reported = crate::database::RunTokens {
             input: outcome.input,
             output: outcome.output,
@@ -639,24 +638,6 @@ impl RunCoordinator {
                     cache_creation: Some(usage.cache_creation_tokens),
                     reasoning: Some(usage.reasoning_tokens),
                 })
-            }
-            (ProviderId::Antigravity, Some(session_id))
-                if reported != crate::database::RunTokens::default() =>
-            {
-                match crate::database::session_tokens_except(
-                    &self.0.cfg,
-                    outcome.provider,
-                    session_id,
-                    run_id,
-                )
-                .await
-                {
-                    Ok(stored) => reported.since(stored),
-                    Err(error) => {
-                        tracing::warn!(%run_id, %error, "Keeping the session total as run usage");
-                        reported
-                    }
-                }
             }
             _ => reported,
         };

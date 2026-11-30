@@ -353,7 +353,7 @@ async fn usage_route_aggregates_local_sources_and_revalidates_on_refresh() {
         .await
         .unwrap();
     for (ordinal, provider, model) in [
-        (1, ProviderId::Antigravity, "gemini-neon"),
+        (1, ProviderId::Antigravity, "legacy-model"),
         (2, ProviderId::OpenCode, "local/example"),
         (3, ProviderId::Claude, "claude-opus"),
     ] {
@@ -406,7 +406,13 @@ async fn usage_route_aggregates_local_sources_and_revalidates_on_refresh() {
     assert_eq!(first["totals"]["requests"], 3);
     assert_eq!(first["totals"]["sessions"], 2);
     assert_eq!(first["providers"][0]["provider"], "claude");
-    assert_eq!(first["providers"][2]["provider"], "open-code");
+    assert!(
+        first["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["provider"] == "open-code")
+    );
     assert_eq!(first["models"][0]["model"], "claude-opus");
     assert_eq!(first["buckets"].as_array().unwrap().len(), 7);
     assert!(
