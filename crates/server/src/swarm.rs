@@ -243,7 +243,16 @@ impl RunCoordinator {
     }
 
     fn wake_depth(&self, id: Uuid) -> u8 {
-        self.active().get(&id).map_or(0, |run| run.wake_depth)
+        let active_depth = self.active().get(&id).map_or(0, |run| run.wake_depth);
+        let persisted_depth = self
+            .deliveries()
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|delivery| delivery.wake_depth)
+            .max()
+            .unwrap_or(0);
+        active_depth.max(persisted_depth)
     }
 
     pub(crate) async fn ensure_board(&self, thread: &Thread) -> CoreResult<()> {
@@ -319,6 +328,7 @@ impl RunCoordinator {
                 "swarm name is already in use".into(),
             ));
         }
+        let _ = self.ensure_deliveries_loaded(caller_id).await;
         let depth = self.wake_depth(caller_id);
         if depth >= MAX_WAKE_DEPTH {
             return Err(CoreError::InvalidArgument(
@@ -481,6 +491,7 @@ impl RunCoordinator {
     ) -> CoreResult<(SwarmBoardSnapshot, SwarmPostResult)> {
         let _board = self.lock_board(caller_id).await?;
         let guard = self.lock_thread(caller_id).await;
+        let _ = self.ensure_deliveries_loaded(caller_id).await;
         let depth = self.wake_depth(caller_id);
         self.post_locked(
             &guard,
@@ -949,6 +960,9 @@ impl RunCoordinator {
     /// for `run_id`, so a coordinator waiting on that worker cannot stall forever. The notice is
     /// a follow-up queued on the coordinator, so an in-progress
     /// coordinator turn finishes first and then picks it up.
+    ///
+    /// Callers must acquire `board_locks` for the board before locking `thread_id` (and must not
+    /// re-enter `lock_board` here while holding `guard`).
     pub(crate) async fn notify_worker_ended_silently(
         &self,
         guard: &ThreadGuard,
@@ -1001,6 +1015,8 @@ impl RunCoordinator {
         // The ended run is still registered, so a coordinator that keeps re-waking a
         // silent worker accumulates depth even though it is idle between its turns.
         let coordinator = board.coordinator_thread_id;
+        let _ = self.ensure_deliveries_loaded(thread_id).await;
+        let _ = self.ensure_deliveries_loaded(coordinator).await;
         let depth = self.wake_depth(thread_id).max(self.wake_depth(coordinator));
         self.post_locked(
             guard,
@@ -1160,18 +1176,25 @@ impl RunCoordinator {
                 }
             };
             if let Some(text) = note {
-                let posted = coordinator
-                    .0
-                    .store
-                    .append_swarm_message(board_id, "system".into(), text, Vec::new())
+                coordinator
+                    .post_cleanup_note(board_id, thread_id, text)
                     .await;
-                if posted.is_ok()
-                    && let Ok(board) = coordinator.require_board(thread_id).await
-                {
-                    coordinator.emit_board(&board);
-                }
             }
         });
+    }
+
+    async fn post_cleanup_note(&self, board_id: Uuid, thread_id: Uuid, text: String) {
+        let _board = self.0.board_locks.get(board_id).write_owned().await;
+        let posted = self
+            .0
+            .store
+            .append_swarm_message(board_id, "system".into(), text, Vec::new())
+            .await;
+        if posted.is_ok()
+            && let Ok(board) = self.require_board(thread_id).await
+        {
+            self.emit_board(&board);
+        }
     }
 
     /// Returns a board note when the worktree was snapshotted or had to be kept.
@@ -1235,9 +1258,12 @@ impl RunCoordinator {
                     } else {
                         "Ask the sender for one shortened resend through a regular mention."
                     };
+                    let preview = sanitize_partial_summary(&text)
+                        .map(|summary| format!(" preview: {summary}"))
+                        .unwrap_or_default();
                     let _ = writeln!(
                         failures,
-                        "- swarm_post_message: sender {sender}, run {run_id}, {} UTF-8 bytes (limit {MAX_MESSAGE_BYTES}). The original response is in the sender's thread. {resend}",
+                        "- swarm_post_message: sender {sender}, run {run_id}, {} UTF-8 bytes (limit {MAX_MESSAGE_BYTES}). The original response is in the sender's thread. {resend}{preview}",
                         text.len()
                     );
                     continue;
