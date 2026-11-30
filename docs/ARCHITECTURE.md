@@ -4,7 +4,7 @@ Personal, zero-telemetry, high-performance Rust rewrite of T3 Code (`pingdotgg/t
 
 ## Core Design Principles
 1. **Zero Telemetry & Zero Credential Reading**: Never reads `~/.codex/auth.json`, `~/.claude.json`, or `~/.t3/userdata/clerk`. Zero PostHog/OTLP/Clerk/T3 Connect calls. The ONLY permitted outbound HTTP request in the entire binary is the explicitly configured Cloudflare Access JWKS endpoint (`https://<team>/cdn-cgi/access/certs`) when `--auth cloudflare-access` is active.
-2. **4 Active Providers Only**: `Claude`, `Codex`, `Antigravity` (standalone `agy`), `OpenCode` (free cloud + local LLMs), plus `Mock` for tests.
+2. **Active Providers**: `Claude`, `Codex`, `OpenCode` (free cloud + local LLMs), plus `Mock` for tests. Gemini for Mac uses the separate screen automation route.
 3. **Storage Efficiency**: SQLite WAL + zstd compression for `TurnItem` payloads > 4 KiB + blake3 content-addressed blob deduplication + SQLite FTS5 `tokenize='trigram'` for instant Japanese full-text search.
 4. **Native Multi-Provider Orchestration**: Built-in MCP server (`t3-mcp`) injected into spawned turns, supporting `delegate_task` (`shared` / `worktree` isolation), reactive parent wakeups, context handoff/forking, rate-limit auto-resume, and built-in `orch_stats`.
 5. **Single Binary Deployment**: Axum HTTP/WebSocket API + embedded Japanese-first Web/Mobile PWA (`rust-embed` from `web/`).
@@ -13,7 +13,7 @@ Personal, zero-telemetry, high-performance Rust rewrite of T3 Code (`pingdotgg/t
 - `crates/core` (`t3-core`): Domain types, config validation, privacy invariants, `ProviderDriver` and `Store` traits, WS/Stream events.
 - `crates/store` (`t3-store`): `SqliteStore` implementing `t3_core::Store`, zstd+blake3 blob dedup table, FTS5 trigram search, `orch_stats`, `db_stats`, optional read-only T3 project importer (reads ONLY `projection_projects`).
 - `crates/git` (`t3-git`): `GitManager` for `worktree` add/remove/list, branch info, and whitespace-ignoring stacked diffs (`DiffSummary`).
-- `crates/providers` (`t3-providers`): `ProviderRegistry`, `ClaudeDriver`, `CodexDriver`, `AntigravityDriver`, `OpenCodeDriver`, `MockDriver`, process-group teardown (`setpgid` / `killpg`), rate-limit auto-resume coordinator, steer/queue manager.
+- `crates/providers` (`t3-providers`): `ProviderRegistry`, `ClaudeDriver`, `CodexDriver`, `OpenCodeDriver`, `MockDriver`, process-group teardown (`setpgid` / `killpg`), rate-limit auto-resume coordinator, steer/queue manager.
 - `crates/mcp` (`t3-mcp`): JSON-RPC 2.0 MCP server (stdio + HTTP handler) exposing `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_cancel`, `thread_list`, `thread_read`, `thread_send`, `thread_fork`, `orch_stats`.
 - `crates/server` (`t3-server`): Axum HTTP/WS server, Cloudflare Access RS256 JWKS JWT auth (header `Cf-Access-Jwt-Assertion` + cookie `CF_Authorization`), loopback-only Tailscale header auth (`Tailscale-User-Login`), Bearer token, LocalOnly, attachment upload/download, embedded `web/` assets.
 - `crates/cli` (`t3d`): Binary entrypoint (`serve`, `mcp`, `status`, `stats`, `import-projects`, `audit-privacy`, `cf-tunnel`, `launchd-plist`).

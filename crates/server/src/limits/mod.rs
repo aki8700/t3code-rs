@@ -200,7 +200,7 @@ fn provider_key(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "claude",
         ProviderId::Codex => "codex",
-        ProviderId::Antigravity => "unknown",
+        ProviderId::Unknown => "unknown",
         ProviderId::OpenCode => "open-code",
         ProviderId::GeminiApp => "gemini-app",
         ProviderId::Mock => "mock",
@@ -220,7 +220,7 @@ fn provider_label(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "Claude Code",
         ProviderId::Codex => "Codex",
-        ProviderId::Antigravity => "Unknown provider",
+        ProviderId::Unknown => "Unknown provider",
         ProviderId::OpenCode => "OpenCode",
         ProviderId::GeminiApp => "Gemini for Mac",
         ProviderId::Mock => "Mock",

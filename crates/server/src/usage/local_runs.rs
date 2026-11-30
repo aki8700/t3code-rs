@@ -19,20 +19,22 @@ pub(super) fn read_local_runs(path: &Path, since: DateTime<Utc>) -> CoreResult<V
         let mut query = db.prepare(
             "SELECT provider, thread_id, model, input_tokens, output_tokens, cache_read_tokens,
                 cache_creation_tokens, reasoning_tokens, coalesce(completed_at, started_at)
-             FROM runs WHERE provider IN (?1, ?2, ?3)
-             AND julianday(coalesce(completed_at, started_at)) >= julianday(?4)",
+             FROM runs WHERE provider IN (?1, ?2, ?3, ?4)
+             AND julianday(coalesce(completed_at, started_at)) >= julianday(?5)",
         )?;
         query
             .query_map(
                 params![
                     r#""antigravity""#,
+                    r#""unknown""#,
                     r#""open-code""#,
                     r#""mock""#,
                     since.to_rfc3339()
                 ],
                 |row| {
                     let provider = match row.get_ref(0)?.as_str()? {
-                        r#""antigravity""# => ProviderId::Antigravity,
+                        r#""antigravity""# => ProviderId::Unknown,
+                        r#""unknown""# => ProviderId::Unknown,
                         r#""open-code""# => ProviderId::OpenCode,
                         _ => ProviderId::Mock,
                     };

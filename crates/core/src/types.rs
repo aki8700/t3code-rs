@@ -9,11 +9,12 @@ use uuid::Uuid;
 pub enum ProviderId {
     Claude,
     Codex,
-    Antigravity,
     #[serde(alias = "opencode")]
     OpenCode,
     GeminiApp,
     Mock,
+    #[serde(other)]
+    Unknown,
 }
 
 impl ProviderId {
@@ -21,10 +22,10 @@ impl ProviderId {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
             Self::GeminiApp => "gemini-app",
             Self::Mock => "mock",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -32,10 +33,10 @@ impl ProviderId {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
-            Self::Antigravity => "Antigravity (Gemini)",
             Self::OpenCode => "OpenCode",
             Self::GeminiApp => "Gemini for Mac",
             Self::Mock => "Mock (Test)",
+            Self::Unknown => "Unknown provider",
         }
     }
 }

@@ -630,13 +630,17 @@ async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
         None,
     )
     .await;
-    assert_eq!(
-        detail["thread"]["model_selection"]["provider"],
-        "antigravity"
-    );
-    assert_eq!(detail["runs"][0]["provider"], "antigravity");
+    assert_eq!(detail["thread"]["model_selection"]["provider"], "unknown");
+    assert_eq!(detail["runs"][0]["provider"], "unknown");
     let stats = json_req(&restarted, Method::GET, "/api/stats/orch", None).await;
     assert!(!stats.as_array().unwrap().is_empty());
+    assert!(
+        stats
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["provider"] == "unknown")
+    );
     let board = json_req(
         &restarted,
         Method::GET,
@@ -644,13 +648,13 @@ async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
         None,
     )
     .await;
-    assert_eq!(board["members"][0]["provider"], "antigravity");
+    assert_eq!(board["members"][0]["provider"], "unknown");
     assert!(
         board["members"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|member| member["provider"] == "antigravity")
+            .any(|member| member["provider"] == "unknown")
     );
 }
 

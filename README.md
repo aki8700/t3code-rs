@@ -7,7 +7,7 @@ A zero-telemetry, privacy-hardened Rust rewrite of [T3 Code](https://github.com/
 - **Zero Telemetry & Zero Credential File Access**
   - Never reads `~/.codex/auth.json`, `~/.claude.json`, `~/.t3/userdata/clerk`, or `~/.config/opencode/config.json`.
   - Zero PostHog / OTLP / Clerk / external relay calls; zero external CDN requests (strict CSP, local system fonts only).
-  - Child CLIs are always launched with `DO_NOT_TRACK=1`, `AGY_DISABLE_TELEMETRY=1`, `DISABLE_TELEMETRY=1`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+  - Child CLIs are always launched with `DO_NOT_TRACK=1`, `DISABLE_TELEMETRY=1`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
   - Self-auditable at any time with `t3d audit-privacy`.
 - **T3 Code-Inspired Right Sidebar & Context Window Inspector (`⌘I`)**
   - **Context Window Ring & Multi-Segment Bar**: Real-time token usage (`live` → SQLite `stored` → transcript `session` → `run` → `estimated`) with cache-read / cache-write / fresh-input / output breakdown and 75% / 90% warnings.
@@ -15,7 +15,7 @@ A zero-telemetry, privacy-hardened Rust rewrite of [T3 Code](https://github.com/
   - **Context Breakdown**: Per-item-kind token/byte composition (messages, reasoning, tool I/O, commands, file changes, subagents).
   - **Unified Right Rail**: Switch smoothly between **Context**, **Git Diff** (with **All / Latest Turn** scope filter and zero-dependency syntax highlighting), and **Swarm** tabs — with a draggable resize handle persisted in `localStorage`.
 - **Multi-Provider Engine & Native `/swarm` Orchestration**
-  - Supports **Claude Code**, **Codex**, **Antigravity (Gemini)**, **OpenCode** (free cloud & local LLMs), plus a deterministic **Mock** provider for testing.
+  - Supports **Claude Code**, **Codex**, **OpenCode** (free cloud & local LLMs), plus a deterministic **Mock** provider for testing. Gemini for Mac remains available through the separate screen automation route.
   - Built-in JSON-RPC 2.0 MCP server (`POST /mcp` + `t3d mcp` stdio bridge) for cross-provider `delegate_task` (`shared` / `git worktree` isolation), `thread_fork` (with automatic redacted handoff summaries), and `/swarm` shared message board coordination.
   - Per-run internal MCP tokens bound to caller project scope and enforcing child permission ceilings (`child <= parent`).
 - **Composer Command Palette (`/`, `@file`) & Live Streaming Shell Execution (`!`)**
@@ -23,9 +23,9 @@ A zero-telemetry, privacy-hardened Rust rewrite of [T3 Code](https://github.com/
   - Type `@` for workspace file path completion, or `!<command>` (or `/sh <command>`) to stream shell output live over WebSocket (`POST /api/threads/{id}/exec/stream`) with instant cancel (`POST /api/exec/{exec_id}/cancel`), zero-telemetry env isolation, bounded output, process-group timeout cleanup, and persistent timeline recording.
 - **Safe Harness Guardrails, Auto-Fix Verification, Worktree Merge & Multi-Thread Monitor**
   - Automatic pre-turn Git tree checkpoints with one-click per-turn **Rollback**, **Stage / Discard / Commit** actions inside the Diff panel, worktree child thread **Diff-vs-Parent & Merge** (`task_diff` / `task_merge` MCP tools + HTTP + UI), and post-turn `verify_command` **auto-fix loops** (detecting changes via Git tree diff, cancelling cleanly, stopping on no-progress).
-  - Interactive Claude `stream-json` tool approval relay (`control_request` / `control_response`), quota-exhausted automatic provider fallback (`fallback_models`), `compaction_econ` context compaction advisor, zero-secret Antigravity (`agy`) native MCP (`t3d setup-agy-mcp` + per-run env vars), multi-thread active monitor (`/monitor` & `GET /api/monitor`), repeated tool-loop & configurable idle-turn watchdogs (`T3_IDLE_TIMEOUT_SECS`, default `900s`), live runtime settings (`GET/PATCH /api/settings`), redacted thread Markdown export (`GET /api/threads/{id}/export`), native macOS notifications & Dock bounce, and CLI thread & workspace operations (`t3d threads / send / interrupt / limits / diff / merge / monitor / export`).
+  - Interactive Claude `stream-json` tool approval relay (`control_request` / `control_response`), quota-exhausted automatic provider fallback (`fallback_models`), `compaction_econ` context compaction advisor, multi-thread active monitor (`/monitor` & `GET /api/monitor`), repeated tool-loop & configurable idle-turn watchdogs (`T3_IDLE_TIMEOUT_SECS`, default `900s`), live runtime settings (`GET/PATCH /api/settings`), redacted thread Markdown export (`GET /api/threads/{id}/export`), native macOS notifications & Dock bounce, and CLI thread & workspace operations (`t3d threads / send / interrupt / limits / diff / merge / monitor / export`).
 - **Usage & Quota Limits Dashboard (`⌘U`)**
-  - Interactive daily/hourly cost & token charts, cache hit rates, model rankings, DB compression stats, and pooled provider quota limits (Claude, Codex with reset-credit redemption, and Antigravity).
+  - Interactive daily/hourly cost & token charts, cache hit rates, model rankings, DB compression stats, and provider quota limits (Claude and Codex with reset-credit redemption).
 - **Ultra-Low Memory & Storage Footprint**
   - Single native Rust binary (`t3d`) + lightweight native macOS app (`T3 Code RS.app`, ~19 MB, no Electron / no Node runtime).
   - SQLite WAL + transparent **zstd** compression (`>4 KiB` payloads) + **blake3** content-addressed deduplication + Japanese-capable **FTS5 trigram** full-text search + `t3d gc`.
@@ -132,7 +132,6 @@ t3d gc [--apply]                            # Inspect or compact orphan blobs, a
 t3d import-projects                         # Read-only project import from official T3 Code DB
 t3d import-history                          # Full read-only thread history import from official T3 Code DB
 t3d mcp                                     # Stdio MCP bridge to running t3d server (supports T3_SERVER_URL / T3_THREAD_ID env)
-t3d setup-agy-mcp [--url ...] [--dry-run]   # Register/remove zero-secret static MCP entry in Antigravity (`agy`)
 t3d threads / send / interrupt / limits     # Inspect threads, send messages, interrupt runs, and view provider quota limits
 t3d diff / merge / monitor / export         # Inspect workspace diffs, merge child worktrees, monitor active runs, and export redacted Markdown (`-o` writes 0600)
 t3d launchd-plist --port 3774               # Generate macOS LaunchAgent plist
@@ -148,7 +147,7 @@ t3d launchd-plist --port 3774               # Generate macOS LaunchAgent plist
 | `crates/store` (`t3-store`) | SQLite WAL, zstd + blake3 deduplication, Japanese FTS5 trigram search, persisted thread context, GC, history import |
 | `crates/git` (`t3-git`) | Hardened Git worktree lifecycle & whitespace-ignoring diffs |
 | `crates/maki` (`t3-maki`) | Local syntax-aware code indexing, slicing, grep, and diff utilities |
-| `crates/providers` (`t3-providers`) | Claude / Codex / Antigravity / OpenCode / Mock CLI drivers, NDJSON parsers, process-group supervision, rate-limit retry |
+| `crates/providers` (`t3-providers`) | Claude / Codex / OpenCode / Mock CLI drivers, NDJSON parsers, process-group supervision, rate-limit retry |
 | `crates/mcp` (`t3-mcp`) | JSON-RPC 2.0 MCP server (`2025-03-26`) for orchestration & Swarm tools |
 | `crates/server` (`t3-server`) | Axum HTTP/WS server, Cloudflare/Tailscale/Bearer auth, Usage/Limits probes, embedded `web/` assets |
 | `crates/desktop` (`t3-desktop`) | Native macOS `WKWebView` shell (`T3 Code RS.app`) |

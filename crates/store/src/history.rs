@@ -864,7 +864,7 @@ fn model_selection(
 fn provider(name: &str) -> ProviderId {
     match name {
         "codex" => ProviderId::Codex,
-        "antigravity" => ProviderId::Antigravity,
+        "antigravity" => ProviderId::Unknown,
         "opencode" | "open-code" => ProviderId::OpenCode,
         "mock" => ProviderId::Mock,
         _ => ProviderId::Claude,

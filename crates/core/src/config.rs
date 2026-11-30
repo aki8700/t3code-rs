@@ -53,13 +53,7 @@ pub enum AuthConfig {
 pub struct ProviderBinaryConfig {
     pub claude_bin: PathBuf,
     pub codex_bin: PathBuf,
-    pub antigravity_bin: PathBuf,
     pub opencode_bin: PathBuf,
-    /// Isolated data directory for Antigravity ACP/CLI (never touches official ~/.t3)
-    pub antigravity_data_dir: Option<PathBuf>,
-    /// Optional override endpoints for Antigravity quota probe (primarily for tests).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub antigravity_quota_endpoints: Option<Vec<String>>,
     /// Optional path to the SwiftCUA `cua` CLI binary for macOS Computer Use MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cua_bin: Option<PathBuf>,
@@ -70,10 +64,7 @@ impl Default for ProviderBinaryConfig {
         Self {
             claude_bin: PathBuf::from("/opt/homebrew/bin/claude"),
             codex_bin: PathBuf::from("/opt/homebrew/bin/codex"),
-            antigravity_bin: PathBuf::from("/opt/homebrew/bin/agy"),
             opencode_bin: PathBuf::from("/opt/homebrew/bin/opencode"),
-            antigravity_data_dir: None,
-            antigravity_quota_endpoints: None,
             cua_bin: None,
         }
     }
@@ -118,8 +109,6 @@ pub struct RuntimeSettings {
     pub rate_limit_max_retries: u32,
     pub fallback_models: Vec<ModelSelection>,
     pub verify_max_auto_fixes: u32,
-    pub antigravity_mcp_enabled: bool,
-    pub antigravity_quota_probe: bool,
 }
 
 impl Default for RuntimeSettings {
@@ -131,8 +120,6 @@ impl Default for RuntimeSettings {
             rate_limit_max_retries: 2,
             fallback_models: Vec::new(),
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
-            antigravity_mcp_enabled: false,
-            antigravity_quota_probe: false,
         }
     }
 }
@@ -152,10 +139,6 @@ pub struct RuntimeSettingsPatch {
     pub fallback_models: Option<Vec<ModelSelection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_max_auto_fixes: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub antigravity_mcp_enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub antigravity_quota_probe: Option<bool>,
 }
 
 impl RuntimeSettings {
@@ -211,12 +194,6 @@ impl RuntimeSettings {
         if let Some(verify_max_auto_fixes) = patch.verify_max_auto_fixes {
             candidate.verify_max_auto_fixes = verify_max_auto_fixes;
         }
-        if let Some(antigravity_mcp_enabled) = patch.antigravity_mcp_enabled {
-            candidate.antigravity_mcp_enabled = antigravity_mcp_enabled;
-        }
-        if let Some(antigravity_quota_probe) = patch.antigravity_quota_probe {
-            candidate.antigravity_quota_probe = antigravity_quota_probe;
-        }
         candidate.validate()?;
         *self = candidate;
         Ok(())
@@ -236,18 +213,12 @@ pub struct ServerConfig {
     pub auto_resume_limited_threads: bool,
     pub rate_limit_max_retries: u32,
     pub enabled_providers: Vec<ProviderId>,
-    /// Opt-in direct Antigravity Cloud Code quota query (`retrieveUserQuotaSummary`).
-    #[serde(default)]
-    pub antigravity_quota_probe: bool,
     /// Ordered fallback models to try after a hard rate limit or quota exhaustion.
     #[serde(default)]
     pub fallback_models: Vec<ModelSelection>,
     /// Maximum automatic fix attempts when a project's verify command fails.
     #[serde(default = "default_verify_max_auto_fixes")]
     pub verify_max_auto_fixes: u32,
-    /// Opt-in per-run env injection for a pre-registered Antigravity (`agy`) MCP entry.
-    #[serde(default)]
-    pub antigravity_mcp_enabled: bool,
     /// Opt-in SwiftCUA macOS Computer Use MCP injection (`cua mcp`) for supported providers.
     #[serde(default)]
     pub computer_use_enabled: bool,
@@ -273,16 +244,9 @@ impl Default for ServerConfig {
             follow_up_behavior: FollowUpBehavior::Steer,
             auto_resume_limited_threads: true,
             rate_limit_max_retries: 2,
-            enabled_providers: vec![
-                ProviderId::Claude,
-                ProviderId::Codex,
-                ProviderId::Antigravity,
-                ProviderId::OpenCode,
-            ],
-            antigravity_quota_probe: false,
+            enabled_providers: vec![ProviderId::Claude, ProviderId::Codex, ProviderId::OpenCode],
             fallback_models: Vec::new(),
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
-            antigravity_mcp_enabled: false,
             computer_use_enabled: false,
             task_board_helper: None,
         }
@@ -314,8 +278,6 @@ impl ServerConfig {
             rate_limit_max_retries: self.rate_limit_max_retries,
             fallback_models: self.fallback_models.clone(),
             verify_max_auto_fixes: self.verify_max_auto_fixes,
-            antigravity_mcp_enabled: self.antigravity_mcp_enabled,
-            antigravity_quota_probe: self.antigravity_quota_probe,
         }
     }
 
@@ -326,15 +288,6 @@ impl ServerConfig {
         self.rate_limit_max_retries = s.rate_limit_max_retries;
         self.fallback_models = s.fallback_models.clone();
         self.verify_max_auto_fixes = s.verify_max_auto_fixes;
-        self.antigravity_mcp_enabled = s.antigravity_mcp_enabled;
-        self.antigravity_quota_probe = s.antigravity_quota_probe;
-    }
-
-    pub fn antigravity_dir(&self) -> PathBuf {
-        self.providers
-            .antigravity_data_dir
-            .clone()
-            .unwrap_or_else(|| self.data_dir.join("providers").join("antigravity"))
     }
 
     pub fn resolved_cua_bin(&self) -> Option<PathBuf> {
@@ -395,10 +348,9 @@ impl ServerConfig {
     }
 
     /// Returns the exact set of outbound URL prefixes permitted by this configuration.
-    /// Strict zero-telemetry invariant: empty unless Cloudflare Access auth or opt-in
-    /// Antigravity quota probing is enabled.
+    /// Strict zero-telemetry invariant: empty unless Cloudflare Access auth is enabled.
     pub fn allowed_outbound_urls(&self) -> Vec<String> {
-        let mut urls = match &self.auth {
+        match &self.auth {
             AuthConfig::CloudflareAccess {
                 team_domain,
                 jwks_url_override,
@@ -415,32 +367,7 @@ impl ServerConfig {
                 }
             }
             _ => Vec::new(),
-        };
-        if self.antigravity_quota_probe {
-            let endpoints = self
-                .providers
-                .antigravity_quota_endpoints
-                .as_deref()
-                .unwrap_or(&[]);
-            if endpoints.is_empty() {
-                urls.push(
-                    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-                        .into(),
-                );
-                urls.push(
-                    "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-                        .into(),
-                );
-            } else {
-                for ep in endpoints {
-                    urls.push(format!(
-                        "{}/v1internal:retrieveUserQuotaSummary",
-                        ep.trim_end_matches('/')
-                    ));
-                }
-            }
         }
-        urls
     }
 }
 
@@ -488,6 +415,20 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_provider_and_legacy_settings_decode_as_unknown_and_are_ignored() {
+        let selection: ModelSelection =
+            serde_json::from_str(r#"{"provider":"antigravity","model":"legacy-model"}"#).unwrap();
+        assert_eq!(selection.provider, ProviderId::Unknown);
+        assert_eq!(selection.provider.as_str(), "unknown");
+
+        let patch: RuntimeSettingsPatch = serde_json::from_str(
+            r#"{"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,
+        )
+        .unwrap();
+        assert_eq!(patch, RuntimeSettingsPatch::default());
+    }
 
     #[test]
     fn default_config_is_valid_and_zero_outbound() {
@@ -562,17 +503,14 @@ mod tests {
         let obj = json.as_object_mut().unwrap();
         obj.remove("fallback_models");
         obj.remove("verify_max_auto_fixes");
-        obj.remove("antigravity_mcp_enabled");
 
         let parsed: ServerConfig = serde_json::from_value(json).unwrap();
         assert!(parsed.fallback_models.is_empty());
         assert_eq!(parsed.verify_max_auto_fixes, 2);
-        assert!(!parsed.antigravity_mcp_enabled);
 
         let defaults = ServerConfig::default();
         assert!(defaults.fallback_models.is_empty());
         assert_eq!(defaults.verify_max_auto_fixes, 2);
-        assert!(!defaults.antigravity_mcp_enabled);
     }
 
     #[test]
@@ -603,14 +541,12 @@ mod tests {
             auto_resume_limited_threads: Some(false),
             rate_limit_max_retries: Some(2),
             fallback_models: Some(vec![ModelSelection {
-                provider: ProviderId::Antigravity,
-                model: "gemini-4-neon".into(),
+                provider: ProviderId::Claude,
+                model: "claude-sonnet-5-5".into(),
                 effort: None,
                 agent: None,
             }]),
             verify_max_auto_fixes: Some(10),
-            antigravity_mcp_enabled: Some(true),
-            antigravity_quota_probe: Some(true),
         })
         .unwrap();
 
@@ -637,7 +573,6 @@ mod tests {
         let err = rt
             .apply_patch(RuntimeSettingsPatch {
                 verify_max_auto_fixes: Some(MAX_VERIFY_AUTO_FIXES + 1),
-                antigravity_mcp_enabled: Some(true),
                 ..Default::default()
             })
             .unwrap_err();
@@ -654,7 +589,6 @@ mod tests {
         let err = rt
             .apply_patch(RuntimeSettingsPatch {
                 rate_limit_max_retries: Some(MAX_RATE_LIMIT_RETRIES + 1),
-                antigravity_quota_probe: Some(true),
                 ..Default::default()
             })
             .unwrap_err();
@@ -699,7 +633,7 @@ mod tests {
                         agent: None,
                     },
                     ModelSelection {
-                        provider: ProviderId::Antigravity,
+                        provider: ProviderId::Codex,
                         model: "".into(),
                         effort: None,
                         agent: None,

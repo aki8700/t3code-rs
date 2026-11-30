@@ -98,7 +98,7 @@ pub(crate) fn provider_session_resumable(
             has_session_line(&path, |line| line.kind.as_deref() == Some("session_meta"))
         }),
         ProviderId::OpenCode | ProviderId::GeminiApp | ProviderId::Mock => true,
-        ProviderId::Antigravity => true,
+        ProviderId::Unknown => false,
     }
 }
 
