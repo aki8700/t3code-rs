@@ -110,6 +110,59 @@ fn handoff_includes_modified_files_and_recent_commands() {
 }
 
 #[test]
+fn handoff_deduplicates_paths_and_commands_after_selecting_latest_facts() {
+    let item = |ordinal, kind, payload| TurnItem {
+        id: Uuid::new_v4(),
+        thread_id: Uuid::nil(),
+        run_id: Uuid::nil(),
+        ordinal,
+        kind,
+        summary: None,
+        payload,
+        raw_bytes: 0,
+        compressed_bytes: None,
+        created_at: Utc::now(),
+    };
+    let summary = format_handoff(
+        "Source",
+        &[
+            item(
+                1,
+                TurnItemKind::FileChange,
+                json!({"path":"src/repeated.rs"}),
+            ),
+            item(
+                2,
+                TurnItemKind::CommandExecution,
+                json!({"command":"cargo test", "exit_code":1}),
+            ),
+            item(3, TurnItemKind::FileChange, json!({"path":"src/unique.rs"})),
+            item(
+                4,
+                TurnItemKind::FileChange,
+                json!({"path":"src/repeated.rs"}),
+            ),
+            item(
+                5,
+                TurnItemKind::CommandExecution,
+                json!({"command":"cargo test", "exit_code":1}),
+            ),
+            item(
+                6,
+                TurnItemKind::CommandExecution,
+                json!({"command":"cargo test", "exit_code":0}),
+            ),
+        ],
+        &[],
+    );
+
+    assert_eq!(summary.matches("src/repeated.rs").count(), 1);
+    assert_eq!(summary.matches("cargo test (exit code 1)").count(), 1);
+    assert_eq!(summary.matches("cargo test (exit code 0)").count(), 1);
+    assert!(summary.find("src/unique.rs").unwrap() < summary.find("src/repeated.rs").unwrap());
+}
+
+#[test]
 fn preserves_provider_tool_errors_from_nested_payloads() {
     for payload in [
         json!({"is_error": true, "content": [{"type": "text", "text": "File missing"}]}),

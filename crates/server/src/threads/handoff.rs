@@ -125,21 +125,34 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
             summary.push_str(&entry);
         }
     }
+    let mut seen_paths = std::collections::HashSet::new();
     let modified_files: Vec<_> = items
         .iter()
         .rev()
         .filter(|item| item.kind == TurnItemKind::FileChange)
-        .filter_map(|item| {
-            let path = item.payload["path"].as_str().or_else(|| {
-                item.payload["changes"]
-                    .as_array()?
-                    .iter()
-                    .find_map(|change| change["path"].as_str())
-            });
-            path.or(item.summary.as_deref())
-                .map(|path| handoff_excerpt(path, 180))
+        .flat_map(|item| {
+            let paths = item.payload["changes"]
+                .as_array()
+                .map(|changes| {
+                    changes
+                        .iter()
+                        .filter_map(|change| change["path"].as_str())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if paths.is_empty() {
+                item.payload["path"]
+                    .as_str()
+                    .or(item.summary.as_deref())
+                    .into_iter()
+                    .collect()
+            } else {
+                paths
+            }
         })
+        .filter(|path| seen_paths.insert((*path).to_owned()))
         .take(12)
+        .map(|path| handoff_excerpt(path, 180))
         .collect();
     if !modified_files.is_empty() {
         summary.push_str("\n\n## Modified Files");
@@ -148,6 +161,7 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
             summary.push_str(&path);
         }
     }
+    let mut seen_commands = std::collections::HashSet::new();
     let recent_commands: Vec<_> = items
         .iter()
         .rev()
@@ -157,6 +171,9 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
                 .as_str()
                 .or(item.summary.as_deref())?;
             let exit_code = item.payload["exit_code"].as_i64()?;
+            if !seen_commands.insert((command.to_owned(), exit_code)) {
+                return None;
+            }
             Some(format!(
                 "{} (exit code {exit_code})",
                 handoff_excerpt(command, 180)
