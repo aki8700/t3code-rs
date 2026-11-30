@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::OptionalExtension;
 
 impl RunCoordinator {
     /// Stores the reasoning and reply text still buffered when a turn ends.
@@ -430,6 +431,31 @@ impl RunCoordinator {
             || hold.provider.as_str().to_owned(),
             |model| format!("{}/{model}", hold.provider.as_str()),
         );
+        let until = hold.until.to_rfc3339();
+        let notice_exists = self
+            .sql(move |db| {
+                let present: Option<i64> = db
+                    .query_row(
+                        "SELECT 1 FROM turn_items WHERE run_id=?1 AND kind=?2
+                         AND json_extract(payload_text,'$.held_until')=?3 LIMIT 1",
+                        rusqlite::params![
+                            run_id.to_string(),
+                            json!(TurnItemKind::SystemNotice).to_string(),
+                            until
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(present.is_some())
+            })
+            .await;
+        match notice_exists {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, %run_id, "Could not check for an existing provider hold notice")
+            }
+        }
         let until = hold.until.to_rfc3339();
         let notice =
             format!("{target} の利用上限が {until} に解除されるまで、この run は待機します");

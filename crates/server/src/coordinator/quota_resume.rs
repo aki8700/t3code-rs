@@ -98,7 +98,7 @@ impl RunCoordinator {
             if let Some(hold) = restored_provider_hold(provider, model, error, ended)
                 && hold.until > Utc::now()
             {
-                self.0.holds.record(hold);
+                self.hold_provider(hold);
             }
         }
         Ok(())

@@ -5779,3 +5779,209 @@ print(json.dumps({"type": "result", "subtype": "success", "result": response}, e
         println!("manual wake: one shortened action accepted");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_restores_quota_hold_before_dispatching_queued_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new();
+    let count_file = tmp.0.join("claude-calls");
+    let script = format!(
+        r#"#!/bin/sh
+model=
+while test "$#" -gt 0; do
+    if test "$1" = "--model"; then model=$2; shift 2; else shift; fi
+done
+IFS= read -r prompt
+printf '%s\n' "$model" >> '{}'
+if test "$model" = "claude-opus-5-5" && test "$(grep -c '^claude-opus-5-5$' '{}')" -eq 1; then
+    reset=$(( $(date +%s) + 12 ))
+    printf '{{"type":"rate_limit_event","message":"Opus limit","rate_limit_info":{{"status":"rejected","resetsAt":%s,"rateLimitType":"five_hour"}}}}\n' "$reset"
+else
+    printf '%s\n' '{{"type":"result","subtype":"success","result":"done"}}'
+fi
+"#,
+        count_file.display(),
+        count_file.display()
+    );
+    let fake_claude = tmp.0.join("fixture-claude");
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let claude_calls = || {
+        std::fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let opus_calls = || {
+        std::fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .filter(|model| *model == "claude-opus-5-5")
+            .count()
+    };
+
+    let mut config = ServerConfig {
+        data_dir: tmp.0.join("server"),
+        host: "127.0.0.1".into(),
+        port: 0,
+        enabled_providers: vec![ProviderId::Mock, ProviderId::Claude],
+        ..Default::default()
+    };
+    config.providers.claude_bin = fake_claude;
+    let state = ServerState::new(config.clone(), "http://127.0.0.1:3774".into()).unwrap();
+    let app = router(state);
+    let workspace = tmp.0.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let id = create_parent(&app, &workspace).await;
+    json_req(
+        &app,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"rate_limit_max_retries":0})),
+    )
+    .await;
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{id}/messages"),
+        Some(json!({
+            "prompt":"Opus limit trigger",
+            "model_selection":{"provider":"claude","model":"claude-opus-5-5"}
+        })),
+    )
+    .await;
+    let detail = wait_for_runs(&app, id, 1).await;
+    let reset: i64 = detail["runs"][0]["error_message"]
+        .as_str()
+        .unwrap()
+        .rsplit_once("reset_at: ")
+        .unwrap()
+        .1
+        .trim_end_matches(')')
+        .parse()
+        .unwrap();
+    assert_eq!(opus_calls(), 1);
+
+    let held_workspace = tmp.0.join("held-workspace");
+    std::fs::create_dir(&held_workspace).unwrap();
+    let held = create_parent(&app, &held_workspace).await;
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{held}/messages"),
+        Some(json!({
+            "prompt":"queued claude task",
+            "model_selection":{"provider":"claude","model":"claude-opus-5-5"}
+        })),
+    )
+    .await;
+    let held_detail = wait_for_runs(&app, held, 1).await;
+    assert_eq!(held_detail["runs"][0]["status"], "queued");
+    let held_run_id = held_detail["runs"][0]["id"].as_str().unwrap().to_owned();
+
+    let independent_workspace = tmp.0.join("independent-workspace");
+    std::fs::create_dir(&independent_workspace).unwrap();
+    let independent = create_parent(&app, &independent_workspace).await;
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{independent}/messages"),
+        Some(json!({
+            "prompt":"independent mock task",
+            "model_selection":{"provider":"mock","model":"mock"}
+        })),
+    )
+    .await;
+    let independent_detail = wait_for_runs(&app, independent, 1).await;
+    assert_eq!(independent_detail["runs"][0]["status"], "completed");
+    let other_model_workspace = tmp.0.join("other-model-workspace");
+    std::fs::create_dir(&other_model_workspace).unwrap();
+    let other_model = create_parent(&app, &other_model_workspace).await;
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{other_model}/messages"),
+        Some(json!({
+            "prompt":"independent Sonnet task",
+            "model_selection":{"provider":"claude","model":"claude-sonnet-5-5"}
+        })),
+    )
+    .await;
+    let other_model_detail = wait_for_runs(&app, other_model, 1).await;
+    assert_eq!(other_model_detail["runs"][0]["status"], "completed");
+    drop(app);
+
+    let db = rusqlite::Connection::open(config.db_path()).unwrap();
+    let runs = |thread_id: Uuid| {
+        let mut stmt = db
+            .prepare("SELECT status,started_at FROM runs WHERE thread_id=?1 ORDER BY ordinal")
+            .unwrap();
+        stmt.query_map([thread_id.to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+
+    let mut server = tokio::spawn(t3_server::serve(config));
+    let target = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let mock = &runs(independent)[0];
+            let queued = &runs(held)[0];
+            if mock.0 == "\"completed\"" && chrono::Utc::now().timestamp() >= reset - 1 {
+                break (mock.clone(), queued.clone());
+            }
+            if server.is_finished() {
+                panic!("restarted serve exited early: {:?}", (&mut server).await);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the restarted server remains available until the reset");
+    assert_eq!(target.0.0, "\"completed\"");
+    assert_eq!(
+        target.1.0, "\"queued\"",
+        "the hold is restored before queue dispatch"
+    );
+    assert_eq!(opus_calls(), 1, "Opus must not start before its reset");
+    let resumed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let rows = runs(held);
+            if rows.len() == 1 && rows[0].0 == "\"completed\"" {
+                break rows[0].1.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+            }
+            assert!(!server.is_finished());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the queued Claude task resumes after reset");
+    assert!(
+        resumed.timestamp() >= reset,
+        "queued run started before reset_at"
+    );
+    assert_eq!(claude_calls(), 3, "the other model ran once before reset");
+    assert_eq!(
+        opus_calls(),
+        2,
+        "the queued Opus task starts once after reset"
+    );
+    let notices: i64 = db
+        .query_row(
+            "SELECT count(*) FROM turn_items WHERE run_id=?1 AND kind=?2
+             AND json_type(payload_text,'$.held_until')='text'",
+            rusqlite::params![held_run_id, json!(TurnItemKind::SystemNotice).to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        notices, 1,
+        "the non-Swarm wait notice is stored exactly once"
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
