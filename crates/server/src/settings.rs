@@ -3,8 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use t3_core::{
-    CoreError, CoreResult, ProviderId, RuntimeSettings, RuntimeSettingsPatch, ServerConfig,
-    create_private_dir,
+    CoreError, CoreResult, ModelSelection, ProviderId, RuntimeSettings, RuntimeSettingsPatch,
+    ServerConfig, create_private_dir,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -88,11 +88,11 @@ impl SettingsStore {
         patch: RuntimeSettingsPatch,
         enabled_providers: &[ProviderId],
     ) -> CoreResult<RuntimeSettings> {
-        validate_patch_providers(&patch, enabled_providers)?;
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        validate_patch_providers(&patch, &guard.snapshot, enabled_providers)?;
         let mut next = guard.snapshot.clone();
         next.apply_patch(patch.clone())
             .map_err(|err| CoreError::InvalidArgument(err.to_string()))?;
@@ -130,23 +130,54 @@ fn merge_patch(target: &mut RuntimeSettingsPatch, update: RuntimeSettingsPatch) 
 
 fn validate_patch_providers(
     patch: &RuntimeSettingsPatch,
+    current: &RuntimeSettings,
     enabled_providers: &[ProviderId],
 ) -> CoreResult<()> {
-    if let Some(sel) = &patch.default_model
-        && !enabled_providers.contains(&sel.provider)
-    {
-        return Err(CoreError::InvalidArgument(format!(
-            "provider '{}' is not enabled",
-            sel.provider.as_str()
-        )));
+    if let Some(sel) = &patch.default_model {
+        match &sel.provider {
+            ProviderId::Unknown(value) => {
+                if current.default_model != *sel {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unknown provider '{value}'"
+                    )));
+                }
+            }
+            provider if !enabled_providers.contains(provider) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "provider '{}' is not enabled",
+                    provider.as_str()
+                )));
+            }
+            _ => {}
+        }
     }
     if let Some(fallbacks) = &patch.fallback_models {
+        let mut remaining_unknown: Vec<&ModelSelection> = current
+            .fallback_models
+            .iter()
+            .filter(|sel| matches!(sel.provider, ProviderId::Unknown(_)))
+            .collect();
         for sel in fallbacks {
-            if !enabled_providers.contains(&sel.provider) {
-                return Err(CoreError::InvalidArgument(format!(
-                    "fallback provider '{}' is not enabled",
-                    sel.provider.as_str()
-                )));
+            match &sel.provider {
+                ProviderId::Unknown(value) => {
+                    if let Some(pos) = remaining_unknown
+                        .iter()
+                        .position(|existing| *existing == sel)
+                    {
+                        remaining_unknown.swap_remove(pos);
+                    } else {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "unknown provider '{value}'"
+                        )));
+                    }
+                }
+                provider if !enabled_providers.contains(provider) => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "fallback provider '{}' is not enabled",
+                        provider.as_str()
+                    )));
+                }
+                _ => {}
             }
         }
     }
@@ -261,7 +292,7 @@ fn persist_atomic(path: &Path, overrides: &RuntimeSettingsPatch) -> CoreResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use t3_core::{FollowUpBehavior, ModelSelection};
+    use t3_core::FollowUpBehavior;
 
     struct TempDir(PathBuf);
 
@@ -494,18 +525,18 @@ mod tests {
     fn patch_preserves_unknown_provider_string_on_disk() {
         let dir = TempDir::new("unknown-provider-persist");
         let mut cfg = test_config(dir.path().to_path_buf());
-        let provider = ProviderId::Unknown("antigravity".into());
-        cfg.enabled_providers = vec![provider.clone()];
+        let legacy = ModelSelection {
+            provider: ProviderId::Unknown("antigravity".into()),
+            model: "legacy-model".into(),
+            effort: None,
+            agent: None,
+        };
+        cfg.default_model = legacy.clone();
         let store = SettingsStore::load_or_init(&cfg);
         store
             .patch(
                 RuntimeSettingsPatch {
-                    default_model: Some(ModelSelection {
-                        provider,
-                        model: "legacy-model".into(),
-                        effort: None,
-                        agent: None,
-                    }),
+                    default_model: Some(legacy),
                     ..RuntimeSettingsPatch::default()
                 },
                 &cfg.enabled_providers,
@@ -522,6 +553,126 @@ mod tests {
                 .as_str(),
             "antigravity"
         );
+    }
+
+    #[test]
+    fn patch_preserves_existing_unknown_fallback_models_and_rejects_new_ones() {
+        let dir = TempDir::new("unknown-fallback-preserve");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.enabled_providers = vec![ProviderId::Mock, ProviderId::Claude];
+        let legacy = ModelSelection {
+            provider: ProviderId::Unknown("antigravity".into()),
+            model: "legacy-model".into(),
+            effort: None,
+            agent: None,
+        };
+        let mock_entry = ModelSelection {
+            provider: ProviderId::Mock,
+            model: "mock-a".into(),
+            effort: None,
+            agent: None,
+        };
+        let claude_entry = ModelSelection {
+            provider: ProviderId::Claude,
+            model: "claude-sonnet-5-5".into(),
+            effort: None,
+            agent: None,
+        };
+        fs::write(
+            cfg.runtime_settings_path(),
+            serde_json::to_vec_pretty(&RuntimeSettingsPatch {
+                fallback_models: Some(vec![legacy.clone(), mock_entry.clone()]),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = SettingsStore::load_or_init(&cfg);
+        // Reorder
+        let reordered = store
+            .patch(
+                RuntimeSettingsPatch {
+                    fallback_models: Some(vec![mock_entry.clone(), legacy.clone()]),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert_eq!(
+            reordered.fallback_models,
+            vec![mock_entry.clone(), legacy.clone()]
+        );
+
+        // Add another enabled provider entry
+        let added = store
+            .patch(
+                RuntimeSettingsPatch {
+                    fallback_models: Some(vec![mock_entry, legacy.clone(), claude_entry.clone()]),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert_eq!(added.fallback_models.len(), 3);
+        assert_eq!(added.fallback_models[1], legacy);
+
+        // Delete a different entry while keeping legacy
+        let deleted = store
+            .patch(
+                RuntimeSettingsPatch {
+                    fallback_models: Some(vec![legacy.clone(), claude_entry.clone()]),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert_eq!(
+            deleted.fallback_models,
+            vec![legacy.clone(), claude_entry.clone()]
+        );
+        let raw = fs::read_to_string(cfg.runtime_settings_path()).unwrap();
+        assert!(raw.contains(r#""provider": "antigravity""#), "{raw}");
+
+        // Adding a new unknown provider, a different unknown model, or duplicating the existing
+        // unknown entry must all be rejected without mutating state.
+        for invalid in [
+            vec![
+                legacy.clone(),
+                ModelSelection {
+                    provider: ProviderId::Unknown("future-provider".into()),
+                    model: "future-model".into(),
+                    effort: None,
+                    agent: None,
+                },
+            ],
+            vec![
+                legacy.clone(),
+                ModelSelection {
+                    provider: ProviderId::Unknown("antigravity".into()),
+                    model: "other-model".into(),
+                    effort: None,
+                    agent: None,
+                },
+            ],
+            vec![legacy.clone(), legacy.clone()],
+        ] {
+            let err = store
+                .patch(
+                    RuntimeSettingsPatch {
+                        fallback_models: Some(invalid),
+                        ..Default::default()
+                    },
+                    &cfg.enabled_providers,
+                )
+                .unwrap_err();
+            assert!(matches!(err, CoreError::InvalidArgument(_)), "{err:?}");
+            assert!(err.to_string().contains("unknown provider"), "{err}");
+            assert_eq!(
+                store.get().fallback_models,
+                vec![legacy.clone(), claude_entry.clone()]
+            );
+        }
     }
 
     #[test]
