@@ -177,6 +177,12 @@ impl SqliteStore {
                         [run_id.to_string()],
                     )
                     .map_err(storage_error)?;
+                transaction
+                    .execute(
+                        "DELETE FROM swarm_wake_deliveries WHERE run_id = ?1",
+                        [run_id.to_string()],
+                    )
+                    .map_err(storage_error)?;
                 recovered.cancelled.push(run_id);
             }
             transaction

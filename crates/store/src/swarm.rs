@@ -334,6 +334,31 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn delete_swarm_wake_deliveries(
+        &self,
+        thread_id: Uuid,
+        run_ids: &[Uuid],
+    ) -> CoreResult<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        let run_ids: Vec<String> = run_ids.iter().map(Uuid::to_string).collect();
+        self.with_writer(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            tx.execute(
+                "DELETE FROM swarm_wake_deliveries
+                 WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
+                params![thread_id.to_string(), encode(&run_ids)?],
+            )
+            .map_err(storage_error)?;
+            tx.commit().map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn list_swarm_messages(
         &self,
         board_id: Uuid,
