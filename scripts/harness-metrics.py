@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Summarize t3d run efficiency from its SQLite store (stdlib only)."""
+"""Summarize t3d run efficiency from its SQLite store (stdlib only).
+
+`total_tokens` retains its historical meaning: input + output + reasoning,
+with NULL treated as zero. Normalized input already includes cached input
+where the provider reports it that way, so cache read/write totals are
+diagnostics and are never added to `total_tokens`. Missing usage and measured
+zero are distinguished by each token field's `_recorded_runs` count.
+"""
 import argparse
 import datetime as dt
 import json
@@ -44,6 +51,7 @@ def summarize(rows):
         "wasted_tokens": wasted,
         "total_tokens": token_total,
         "wasted_token_share": wasted / token_total if token_total else 0,
+        **usage_counts(rows),
         "duration_ms_p50": percentile(durations, .5),
         "duration_ms_p90": percentile(durations, .9),
         "by_provider": group(rows, lambda r: str(decoded(r["provider"]))),
@@ -67,7 +75,28 @@ def summarize_counts(rows):
     wasted = sum(tokens(r) for r in rows if decoded(r["status"]) != "completed")
     return {"runs": n, "completed_runs": done, "completion_rate": done / n if n else 0,
             "wasted_tokens": wasted, "total_tokens": total,
-            "wasted_token_share": wasted / total if total else 0}
+            "wasted_token_share": wasted / total if total else 0,
+            **usage_counts(rows)}
+
+
+def usage_counts(rows):
+    fields = {
+        "input_tokens": "input_tokens",
+        "output_tokens": "output_tokens",
+        "reasoning_tokens": "reasoning_tokens",
+        "cache_read_tokens": "cache_read_tokens",
+        "cache_write_tokens": "cache_creation_tokens",
+    }
+    result = {}
+    for output, source in fields.items():
+        recorded = [r[source] for r in rows if r.get(source) is not None]
+        result[output] = sum(recorded)
+        result[f"{output}_recorded_runs"] = len(recorded)
+    result["usage_recorded_runs"] = sum(
+        any(r.get(source) is not None for source in fields.values()) for r in rows
+    )
+    result["usage_missing_runs"] = len(rows) - result["usage_recorded_runs"]
+    return result
 
 
 def top_errors(rows):
