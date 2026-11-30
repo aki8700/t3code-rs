@@ -358,7 +358,7 @@ impl RunCoordinator {
                 .append_swarm_message_with_run(
                     board_id,
                     "system".into(),
-                    format!("[system] {name} ended ({status:?}). 利用枠のリセット予定 {until}"),
+                    format!("[system] {name} run {run_id} ended ({status:?}). 利用枠のリセット予定 {until}"),
                     vec![],
                     Some(run_id),
                 )

@@ -197,7 +197,7 @@ impl SqliteStore {
                 .query_row(
                     "SELECT 1 FROM swarm_messages
                      WHERE board_id = ?1 AND sender = ?2
-                       AND (sender_run_id = ?3 OR created_at >= ?4)
+                       AND (sender_run_id = ?3 OR (sender_run_id IS NULL AND created_at >= ?4))
                      LIMIT 1",
                     params![
                         board_id.to_string(),
@@ -514,7 +514,9 @@ mod tests {
 
         let run_a = Uuid::new_v4();
         let run_b = Uuid::new_v4();
+        let run_c = Uuid::new_v4();
         let future_since = Utc::now() + Duration::hours(1);
+        let earlier_since = Utc::now() - Duration::hours(1);
 
         assert!(
             !store
@@ -544,5 +546,94 @@ mod tests {
                 .await
                 .unwrap()
         );
+        store
+            .append_swarm_message_with_run(
+                board.board_id,
+                "worker-1".into(),
+                "@coordinator [done] result: next request".into(),
+                vec!["coordinator".into()],
+                Some(run_b),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_c, earlier_since)
+                .await
+                .unwrap(),
+            "a later run's report cannot satisfy an earlier run"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_notice_late_report_and_next_run_stay_associated_with_their_runs() {
+        let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+        let project = store
+            .create_project("p".into(), PathBuf::from("/tmp/p"))
+            .await
+            .unwrap();
+        let coord = test_thread(project.id, "coordinator");
+        store.create_thread(coord.clone()).await.unwrap();
+        let board = store.ensure_swarm_board(coord).await.unwrap();
+        let run_a = Uuid::new_v4();
+        let run_b = Uuid::new_v4();
+        let since = Utc::now() - Duration::minutes(1);
+
+        // No report at end: the coordinator records one run-specific notice.
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_a, since)
+                .await
+                .unwrap()
+        );
+        store
+            .append_swarm_message_with_run(
+                board.board_id,
+                "system".into(),
+                format!("worker run {run_a} ended without posting"),
+                vec![],
+                Some(run_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.count_swarm_messages(board.board_id).await.unwrap(), 1);
+
+        // A new request from the same named worker cannot fill the earlier request.
+        store
+            .append_swarm_message_with_run(
+                board.board_id,
+                "worker-1".into(),
+                "@coordinator [done] result: next request".into(),
+                vec!["coordinator".into()],
+                Some(run_b),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_a, since)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.count_swarm_messages(board.board_id).await.unwrap(), 2);
+
+        // A delayed result for the ended run remains that run's result and does not erase its notice.
+        store
+            .append_swarm_message_with_run(
+                board.board_id,
+                "worker-1".into(),
+                "@coordinator [done] result: original request".into(),
+                vec!["coordinator".into()],
+                Some(run_a),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .worker_posted_for_run(board.board_id, "worker-1", run_a, since)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.count_swarm_messages(board.board_id).await.unwrap(), 3);
     }
 }

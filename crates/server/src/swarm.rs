@@ -953,7 +953,7 @@ impl RunCoordinator {
         } else {
             None
         };
-        let text = silent_end_text_with_context(member, status, error, partial.as_deref());
+        let text = silent_end_text_with_context(member, run_id, status, error, partial.as_deref());
         // The ended run is still registered, so a coordinator that keeps re-waking a
         // silent worker accumulates depth even though it is idle between its turns.
         let coordinator = board.coordinator_thread_id;
@@ -1395,11 +1395,15 @@ fn sanitize_partial_summary(raw: &str) -> Option<String> {
 
 pub(crate) fn silent_end_text_with_context(
     member: &SwarmMember,
+    run_id: Uuid,
     status: RunStatus,
     error: Option<&str>,
     partial_summary: Option<&str>,
 ) -> String {
-    let base = silent_end_text(member, status, error);
+    let base = format!(
+        "{} [run_id: {run_id}]",
+        silent_end_text(member, status, error)
+    );
     let Some(partial) = partial_summary.and_then(sanitize_partial_summary) else {
         return t3_maki::cap_section_utf8(&base, MAX_MESSAGE_BYTES).0;
     };
@@ -1822,12 +1826,14 @@ mod tests {
         let noisy_partial = format!("Edited @worker-2 and @reviewer; {}", "あ".repeat(600));
         let msg = silent_end_text_with_context(
             &worker,
+            Uuid::from_u128(7),
             RunStatus::Cancelled,
             Some("turn budget exceeded"),
             Some(&noisy_partial),
         );
         assert!(msg.contains("partial: "));
         assert!(msg.contains("(at)worker-2"));
+        assert!(msg.contains("[run_id: 00000000-0000-0000-0000-000000000007]"));
         assert!(!msg.contains("@worker-2"));
         assert!(msg.len() <= MAX_MESSAGE_BYTES);
         validate_text(&msg).unwrap();
