@@ -1180,6 +1180,7 @@ async function copyThreadMarkdown(t) {
 // ───────────────────────── diff / context / rail ─────────────────────────
 /** The panel actually on screen: the Swarm board only shows for a thread that has one. */
 const shownRail = () => (S.rail === 'swarm' && !curBoard() ? null : S.rail);
+const railReturnFocus = new Map();
 function renderRail() {
   const shown = shownRail();
   const hasSwarm = !!curBoard();
@@ -1202,6 +1203,14 @@ function renderRail() {
   });
 }
 function setRail(name) {
+  if (name === 'diff' || name === 'context') {
+    if (shownRail() !== name) {
+      const active = document.activeElement;
+      const fromPanel = active?.closest?.('#context-panel, #diff-panel, #swarm-panel');
+      railReturnFocus.set(name, active && active !== document.body && !fromPanel
+        ? active : $(`#btn-${name}`));
+    }
+  } else if (name === 'swarm') railReturnFocus.clear();
   S.rail = name;
   ls.set('t3.rail', name || 'none');
   renderRail();
@@ -1211,8 +1220,15 @@ function setRail(name) {
     if (S.threadId && (!S.diffData || S.diffData.threadId !== S.threadId)) refreshDiffStat();
   }
 }
-const toggleDiff = () => setRail(shownRail() === 'diff' ? null : 'diff');
-const toggleContext = () => setRail(shownRail() === 'context' ? null : 'context');
+function closeRail() {
+  const name = shownRail();
+  const target = railReturnFocus.get(name) || (name === 'context' ? $('#btn-context') : $('#btn-diff'));
+  railReturnFocus.delete(name);
+  setRail(null);
+  target?.focus();
+}
+const toggleDiff = () => shownRail() === 'diff' ? closeRail() : setRail('diff');
+const toggleContext = () => shownRail() === 'context' ? closeRail() : setRail('context');
 
 const diffPanel = createDiffPanel({
   state: S,
@@ -1561,10 +1577,10 @@ function wire() {
   $('#stat-pill').onclick = (e) => usageDialog(e.target.closest('[data-utab]')?.dataset.utab || 'model');
   renderUsagePill();
   $('#btn-diff').onclick = toggleDiff;
-  $('#btn-diff-close').onclick = () => setRail(null);
+  $('#btn-diff-close').onclick = closeRail;
   $('#btn-context').onclick = toggleContext;
   $('#btn-ctx-meter').onclick = toggleContext;
-  $('#btn-ctx-close').onclick = () => setRail(null);
+  $('#btn-ctx-close').onclick = closeRail;
   $('#btn-ctx-refresh').onclick = () => {
     if (S.threadId) { loadDetail(S.threadId); refreshDiffStat(); }
     loadUsageLimits({ refresh: true });
@@ -1662,14 +1678,10 @@ function wire() {
       else if (!$('dialog[open]') && shownRail() === 'swarm' && (railOverlay() || $('#swarm-panel').contains(e.target))) { e.preventDefault(); closeSwarm(); }
       else if (!$('dialog[open]') && shownRail() === 'context' && (railOverlay() || $('#context-panel').contains(e.target))) {
         e.preventDefault();
-        const had = $('#context-panel').contains(document.activeElement);
-        setRail(null);
-        if (had) $('#btn-context')?.focus();
+        closeRail();
       } else if (!$('dialog[open]') && shownRail() === 'diff' && (railOverlay() || $('#diff-panel').contains(e.target))) {
         e.preventDefault();
-        const had = $('#diff-panel').contains(document.activeElement);
-        setRail(null);
-        if (had) $('#btn-diff')?.focus();
+        closeRail();
       } else if (!typing && !$('dialog[open]')) { e.preventDefault(); ta().focus(); }
       return;
     }
