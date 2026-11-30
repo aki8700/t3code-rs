@@ -5787,6 +5787,7 @@ async fn restart_restores_quota_hold_before_dispatching_queued_runs() {
 
     let tmp = TempDir::new();
     let count_file = tmp.0.join("claude-calls");
+    let reset_file = tmp.0.join("reset-at");
     let script = format!(
         r#"#!/bin/sh
 model=
@@ -5795,13 +5796,26 @@ while test "$#" -gt 0; do
 done
 IFS= read -r prompt
 printf '%s\n' "$model" >> '{}'
-if test "$model" = "claude-opus-5-5" && test "$(grep -c '^claude-opus-5-5$' '{}')" -eq 1; then
+if test ! -f '{}'; then
     reset=$(( $(date +%s) + 12 ))
-    printf '{{"type":"rate_limit_event","message":"Opus limit","rate_limit_info":{{"status":"rejected","resetsAt":%s,"rateLimitType":"five_hour"}}}}\n' "$reset"
+    printf '%s\n' "$reset" > '{}'
+else
+    reset=$(cat '{}')
+fi
+if test "$model" = "claude-opus-5-5" && test "$(grep -c '^claude-opus-5-5$' '{}')" -eq 1; then
+    message='Opus limit'
+elif test "$model" = "claude-haiku-5-5" && test "$(grep -c '^claude-haiku-5-5$' '{}')" -eq 1; then
+    message='Haiku limit'
 else
     printf '%s\n' '{{"type":"result","subtype":"success","result":"done"}}'
+    exit 0
 fi
+printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":"rejected","resetsAt":%s,"rateLimitType":"five_hour"}}}}\n' "$message" "$reset"
 "#,
+        count_file.display(),
+        reset_file.display(),
+        reset_file.display(),
+        reset_file.display(),
         count_file.display(),
         count_file.display()
     );
@@ -5839,7 +5853,10 @@ fi
         &app,
         Method::PATCH,
         "/api/settings",
-        Some(json!({"rate_limit_max_retries":0})),
+        Some(json!({
+            "rate_limit_max_retries":0,
+            "auto_resume_limited_threads":false
+        })),
     )
     .await;
     json_req(
@@ -5863,6 +5880,23 @@ fi
         .parse()
         .unwrap();
     assert_eq!(opus_calls(), 1);
+
+    let swarm_workspace = tmp.0.join("swarm-workspace");
+    std::fs::create_dir(&swarm_workspace).unwrap();
+    let swarm_thread = create_parent(&app, &swarm_workspace).await;
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{swarm_thread}/messages"),
+        Some(json!({
+            "prompt":"/swarm verify the quota end notice",
+            "model_selection":{"provider":"claude","model":"claude-haiku-5-5"}
+        })),
+    )
+    .await;
+    let swarm_limited = wait_for_runs(&app, swarm_thread, 1).await;
+    assert_eq!(swarm_limited["runs"][0]["status"], "rate-limited");
+    let swarm_limited_run_id = swarm_limited["runs"][0]["id"].as_str().unwrap().to_owned();
 
     let held_workspace = tmp.0.join("held-workspace");
     std::fs::create_dir(&held_workspace).unwrap();
@@ -5911,9 +5945,41 @@ fi
     .await;
     let other_model_detail = wait_for_runs(&app, other_model, 1).await;
     assert_eq!(other_model_detail["runs"][0]["status"], "completed");
+    let older_limit_workspace = tmp.0.join("older-limit-workspace");
+    std::fs::create_dir(&older_limit_workspace).unwrap();
+    let older_limit_thread = create_parent(&app, &older_limit_workspace).await;
     drop(app);
 
     let db = rusqlite::Connection::open(config.db_path()).unwrap();
+    let older_reset = reset - 3;
+    let older_ended = chrono::Utc::now();
+    db.execute(
+        "INSERT INTO runs (id,thread_id,ordinal,provider,model,status,prompt,error_message,started_at,completed_at)
+         VALUES (?1,?2,1,?3,?4,?5,'older quota fixture',?6,?7,?7)",
+        rusqlite::params![
+            Uuid::new_v4().to_string(),
+            older_limit_thread.to_string(),
+            json!(ProviderId::Claude).to_string(),
+            "claude-opus-5-5",
+            json!(RunStatus::RateLimited).to_string(),
+            format!("capacity: Opus limit (reset_at: {older_reset})"),
+            older_ended.to_rfc3339(),
+        ],
+    )
+    .unwrap();
+    let swarm_notice_count = || {
+        db.query_row(
+            "SELECT count(*) FROM swarm_messages WHERE sender='system' AND sender_run_id=?1",
+            [&swarm_limited_run_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        swarm_notice_count(),
+        1,
+        "one Swarm end notice exists before restart"
+    );
     let runs = |thread_id: Uuid| {
         let mut stmt = db
             .prepare("SELECT status,started_at FROM runs WHERE thread_id=?1 ORDER BY ordinal")
@@ -5948,6 +6014,11 @@ fi
         "the hold is restored before queue dispatch"
     );
     assert_eq!(opus_calls(), 1, "Opus must not start before its reset");
+    assert_eq!(
+        swarm_notice_count(),
+        1,
+        "restart preserves the single end notice"
+    );
     let resumed = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let rows = runs(held);
@@ -5964,7 +6035,11 @@ fi
         resumed.timestamp() >= reset,
         "queued run started before reset_at"
     );
-    assert_eq!(claude_calls(), 3, "the other model ran once before reset");
+    assert_eq!(
+        claude_calls(),
+        4,
+        "Haiku, Sonnet, and resumed Opus ran once each"
+    );
     assert_eq!(
         opus_calls(),
         2,
