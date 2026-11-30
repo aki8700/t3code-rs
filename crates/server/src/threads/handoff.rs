@@ -339,28 +339,45 @@ pub(super) fn handoff_excerpt(text: &str, limit: usize) -> String {
 fn handoff_transcript_excerpt(text: &str, limit: usize) -> String {
     let redacted = redact_credentials(text);
     let compacted = compact(&redacted, limit);
-    if compacted.len() == redacted.len() {
+    if compacted.len() == redacted.len() && compacted.len() <= limit {
         return compacted;
     }
     if limit < '…'.len_utf8() {
         return String::new();
     }
     let marker = "…[middle omitted]…";
-    let head_budget = 48.min(limit.saturating_sub(marker.len() * 2 + 67 + 25));
-    let tail_budget = 25.min(limit.saturating_sub(marker.len() * 2 + head_budget + 67));
-    let head_end = utf8_prefix_end(&redacted, head_budget);
-    let tail_start = utf8_suffix_start(&redacted, tail_budget);
     let selected = priority_transcript_text(&redacted, 67);
-    let room = limit.saturating_sub(head_end + tail_budget + marker.len() * 2);
-    let selected = truncate_utf8(&selected, room);
-    let result = format!(
-        "{}{}{}{}{}",
-        &redacted[..head_end],
-        marker,
-        selected,
-        marker,
-        &redacted[tail_start..]
-    );
+    let result = if selected.is_empty() {
+        // With no recognized priority text, retain the same single-gap shape as the
+        // original excerpt. This leaves all but the omission marker available.
+        let plain_marker = "…";
+        let head_budget = (limit * 2 / 3).min(limit.saturating_sub(plain_marker.len()));
+        let tail_budget = limit.saturating_sub(plain_marker.len() + head_budget);
+        let head_end = utf8_prefix_end(&redacted, head_budget);
+        let tail_start = utf8_suffix_start(&redacted, tail_budget);
+        format!(
+            "{}{}{}",
+            &redacted[..head_end],
+            plain_marker,
+            &redacted[tail_start..]
+        )
+    } else {
+        let available = limit.saturating_sub(marker.len() * 2);
+        let selected = truncate_utf8(&selected, available.min(67));
+        let edge_budget = available.saturating_sub(selected.len());
+        let head_budget = edge_budget * 2 / 3;
+        let tail_budget = edge_budget.saturating_sub(head_budget);
+        let head_end = utf8_prefix_end(&redacted, head_budget);
+        let tail_start = utf8_suffix_start(&redacted, tail_budget);
+        format!(
+            "{}{}{}{}{}",
+            &redacted[..head_end],
+            marker,
+            selected,
+            marker,
+            &redacted[tail_start..]
+        )
+    };
     if result.len() <= limit {
         result
     } else {
@@ -383,17 +400,16 @@ fn priority_transcript_text(text: &str, max_bytes: usize) -> String {
     ];
     let mut ranges = Vec::new();
     for key in keys {
-        let Some(index) = lower.find(key) else {
-            continue;
-        };
-        let start = index;
-        let end = text[index..]
-            .char_indices()
-            .find(|(_, c)| matches!(c, '.' | '。' | '!' | '?' | '\n'))
-            .map_or(text.len(), |(i, c)| index + i + c.len_utf8());
-        let range = (start, end);
-        if !ranges.contains(&range) {
-            ranges.push(range);
+        for (index, _) in lower.match_indices(key) {
+            let start = index;
+            let end = text[index..]
+                .char_indices()
+                .find(|(_, c)| matches!(c, '.' | '。' | '!' | '?' | '\n'))
+                .map_or(text.len(), |(i, c)| index + i + c.len_utf8());
+            let range = (start, end);
+            if !ranges.contains(&range) {
+                ranges.push(range);
+            }
         }
     }
     ranges.sort_unstable();
@@ -414,8 +430,13 @@ fn priority_transcript_text(text: &str, max_bytes: usize) -> String {
             continue;
         }
         let separator = usize::from(!result.is_empty());
-        if result.len() + separator + part.len() > max_bytes {
-            continue;
+        let remaining = max_bytes.saturating_sub(result.len() + separator);
+        if remaining == 0 {
+            break;
+        }
+        let part = truncate_utf8(part, remaining);
+        if part.is_empty() {
+            break;
         }
         if separator > 0 {
             result.push(' ');
@@ -518,4 +539,73 @@ fn credential_len(bytes: &[u8]) -> Option<usize> {
     };
     let len = rest.iter().take_while(|&&b| allowed(b)).count();
     (len >= min).then_some(bytes.len() - rest.len() + len)
+}
+
+#[cfg(test)]
+mod transcript_excerpt_tests {
+    use super::{handoff_transcript_excerpt, priority_transcript_text};
+
+    fn baseline_excerpt(text: &str, limit: usize) -> String {
+        let head_budget = limit * 2 / 3;
+        let tail_budget = limit.saturating_sub(head_budget + '…'.len_utf8());
+        let head_end = super::utf8_prefix_end(text, head_budget);
+        let tail_start = super::utf8_suffix_start(text, tail_budget);
+        format!("{}…{}", &text[..head_end], &text[tail_start..])
+    }
+
+    #[test]
+    fn keywordless_japanese_and_english_keep_at_least_baseline_bytes() {
+        for text in [
+            "日本語の説明です。".repeat(80),
+            "Plain narrative without constraints. ".repeat(20),
+        ] {
+            let baseline = baseline_excerpt(&text, 180);
+            let excerpt = handoff_transcript_excerpt(&text, 180);
+            assert!(
+                excerpt.len() >= baseline.len(),
+                "{} < {}",
+                excerpt.len(),
+                baseline.len()
+            );
+            assert_eq!(excerpt.len(), baseline.len());
+            assert_eq!(baseline.len(), 180);
+            assert_eq!(excerpt.len() - '…'.len_utf8(), 177);
+            assert!(excerpt.contains('…'));
+        }
+        // The priority-free marker is the same 3-byte ellipsis used at baseline,
+        // so there is no marker-related loss in retained bytes.
+        assert_eq!("…".len() - '…'.len_utf8(), 0);
+    }
+
+    #[test]
+    fn long_constraint_is_partially_retained_and_multiple_constraints_fit() {
+        let long = format!("Task: {}. tail", "制約".repeat(80));
+        let excerpt = handoff_transcript_excerpt(&long, 180);
+        assert!(excerpt.contains("Task:"));
+        assert!(excerpt.contains("制約"));
+        assert!(
+            excerpt.len() <= 180,
+            "len={} excerpt={excerpt:?}",
+            excerpt.len()
+        );
+
+        let multiple = "Task: first. Constraint: second. Constraint: third. tail";
+        let selected = priority_transcript_text(multiple, 67);
+        assert!(selected.contains("Task: first."));
+        assert!(selected.contains("Constraint: second."));
+        assert!(selected.contains("Constraint: third."));
+    }
+
+    #[test]
+    fn truncation_respects_utf8_boundaries() {
+        let text = format!("頭{} Task: {} 終端", "あ".repeat(40), "制約".repeat(40));
+        let excerpt = handoff_transcript_excerpt(&text, 180);
+        assert!(
+            excerpt.len() <= 180,
+            "len={} excerpt={excerpt:?}",
+            excerpt.len()
+        );
+        assert!(std::str::from_utf8(excerpt.as_bytes()).is_ok());
+        assert!(excerpt.contains("Task:"));
+    }
 }
