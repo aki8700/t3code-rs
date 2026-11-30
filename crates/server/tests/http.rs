@@ -5985,3 +5985,186 @@ fi
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn swarm_worker_reports_and_silent_end_notices_stay_bound_to_each_run() {
+    async fn completed_runs(app: &Router, thread_id: Uuid, count: usize) -> Value {
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let detail =
+                    json_req(app, Method::GET, &format!("/api/threads/{thread_id}"), None).await;
+                let runs = detail["runs"].as_array().unwrap();
+                if runs.len() >= count && runs.iter().all(|run| run["status"] == "completed") {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await;
+        match result {
+            Ok(detail) => detail,
+            Err(_) => {
+                let detail =
+                    json_req(app, Method::GET, &format!("/api/threads/{thread_id}"), None).await;
+                panic!("thread {thread_id} did not reach {count} completed runs: {detail}");
+            }
+        }
+    }
+
+    let tmp = TempDir::new();
+    let (app, coordinator) = swarm_fixture(
+        &tmp,
+        r#"#!/bin/sh
+IFS= read -r prompt
+marker=$(printf '%s' "$prompt" | grep -o 'T3_SWARM_ACTION [0-9a-f-]*' | head -n 1)
+if printf '%s' "$prompt" | grep -q 'You are coordinator.'; then
+    echo coordinator >> calls
+    if test ! -e added-worker; then
+        touch added-worker
+        text="$marker"' {\"tool\":\"swarm_add_worker\",\"name\":\"w1\",\"brief\":\"complete each assigned run\",\"provider\":\"claude\",\"model\":\"fixture\"}'
+    else
+        text='coordinator checked the board'
+    fi
+else
+    n=$(cat worker-calls 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > worker-calls
+    case "$n" in
+      1) text="$marker"' {\"tool\":\"swarm_post_message\",\"text\":\"@coordinator [done] report from run one\"}' ;;
+      2) text='run two ended without a report' ;;
+      *) text="$marker"' {\"tool\":\"swarm_post_message\",\"text\":\"@coordinator [done] report from run three\"}' ;;
+    esac
+fi
+printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\"}\n' "$text"
+"#,
+    )
+    .await;
+    start_swarm(&app, coordinator).await;
+    let _ = completed_runs(&app, coordinator, 1).await;
+    let board = json_req(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{coordinator}/swarm"),
+        None,
+    )
+    .await;
+    let worker = board["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["name"] == "w1")
+        .unwrap();
+    let worker_id: Uuid = serde_json::from_value(worker["thread_id"].clone()).unwrap();
+
+    let first_worker = completed_runs(&app, worker_id, 1).await;
+    let first_run: Uuid = serde_json::from_value(first_worker["runs"][0]["id"].clone()).unwrap();
+    let coordinator_detail = completed_runs(&app, coordinator, 2).await;
+    assert_eq!(coordinator_detail["runs"].as_array().unwrap().len(), 2);
+
+    let second_wake = mcp_tool(
+        &app,
+        "swarm_post_message",
+        json!({"thread_id":coordinator,"text":"@w1 second assigned run; do not report"}),
+    )
+    .await;
+    assert_eq!(second_wake["woken"], json!(["w1"]));
+    let second_worker = completed_runs(&app, worker_id, 2).await;
+    let second_run: Uuid = serde_json::from_value(second_worker["runs"][1]["id"].clone()).unwrap();
+    let coordinator_detail = completed_runs(&app, coordinator, 3).await;
+    assert_eq!(coordinator_detail["runs"].as_array().unwrap().len(), 3);
+
+    let late = mcp_tool(
+        &app,
+        "swarm_post_message",
+        json!({"thread_id":worker_id,"text":"@coordinator delayed report after run two ended"}),
+    )
+    .await;
+    assert_eq!(late["woken"], json!(["coordinator"]));
+    let coordinator_detail = completed_runs(&app, coordinator, 4).await;
+    assert_eq!(coordinator_detail["runs"].as_array().unwrap().len(), 4);
+
+    let third_wake = mcp_tool(
+        &app,
+        "swarm_post_message",
+        json!({"thread_id":coordinator,"text":"@w1 same worker name, new assigned run"}),
+    )
+    .await;
+    assert_eq!(third_wake["woken"], json!(["w1"]));
+    let third_worker = completed_runs(&app, worker_id, 3).await;
+    let third_run: Uuid = serde_json::from_value(third_worker["runs"][2]["id"].clone()).unwrap();
+    let coordinator_detail = completed_runs(&app, coordinator, 5).await;
+    assert_eq!(coordinator_detail["runs"].as_array().unwrap().len(), 5);
+
+    let config = ServerConfig {
+        data_dir: tmp.0.join("server"),
+        ..Default::default()
+    };
+    let db = rusqlite::Connection::open(config.db_path()).unwrap();
+    let board_id: String = board["board_id"].as_str().unwrap().to_owned();
+    let run_posts = |sender: &str, run_id: Uuid| -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM swarm_messages WHERE board_id=?1 AND sender=?2 AND sender_run_id=?3",
+            rusqlite::params![board_id, sender, run_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let run_notices = |run_id: Uuid| -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM swarm_messages WHERE board_id=?1 AND sender='system' AND sender_run_id=?2",
+            rusqlite::params![board_id, run_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        run_posts("w1", first_run),
+        1,
+        "first report is tied to its run"
+    );
+    assert_eq!(
+        run_notices(first_run),
+        0,
+        "a run that reported has no silent notice"
+    );
+    assert_eq!(
+        run_notices(second_run),
+        1,
+        "the silent end creates one notice"
+    );
+    assert_eq!(
+        run_posts("w1", second_run),
+        0,
+        "the delayed post cannot rewrite run two"
+    );
+    assert_eq!(
+        run_posts("w1", third_run),
+        1,
+        "the same member's next report uses run three"
+    );
+    assert_eq!(
+        run_notices(third_run),
+        0,
+        "run three's report suppresses only its own notice"
+    );
+    let late_posts_without_run: i64 = db
+        .query_row(
+            "SELECT count(*) FROM swarm_messages WHERE board_id=?1 AND sender='w1'
+             AND sender_run_id IS NULL AND instr(text,'delayed report after run two ended')>0",
+            [&board_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        late_posts_without_run, 1,
+        "a post after the run ended has no run identity"
+    );
+    let calls = std::fs::read_to_string(tmp.0.join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().filter(|role| *role == "coordinator").count(),
+        5
+    );
+    assert_eq!(third_worker["runs"].as_array().unwrap().len(), 3);
+    drop(db);
+}
