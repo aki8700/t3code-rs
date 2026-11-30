@@ -278,15 +278,15 @@ async fn project_metadata_migrates_and_updates() {
         .unwrap();
     assert_eq!(updated.title, "Updated title");
     assert_eq!(updated.default_model, Some(ModelSelection::default()));
-    assert_eq!(updated.instructions.as_deref(), Some("cargo test"));
+    assert_eq!(updated.instructions.as_deref(), Some("  cargo test  "));
     assert_eq!(updated.verify_command, None);
     let listed = store.list_projects().await.unwrap();
-    assert_eq!(listed[0].instructions.as_deref(), Some("cargo test"));
+    assert_eq!(listed[0].instructions.as_deref(), Some("  cargo test  "));
     drop(store);
 
     let reopened = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
     let persisted = reopened.get_project(id).await.unwrap();
-    assert_eq!(persisted.instructions.as_deref(), Some("cargo test"));
+    assert_eq!(persisted.instructions.as_deref(), Some("  cargo test  "));
 }
 
 #[tokio::test]

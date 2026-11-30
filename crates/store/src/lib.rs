@@ -398,7 +398,7 @@ impl SqliteStore {
             let title = title.unwrap_or(current.title);
             let default_model = default_model.unwrap_or(current.default_model);
             let instructions = instructions
-                .map(trimmed_optional)
+                .map(preserved_nonblank_optional)
                 .unwrap_or(current.instructions);
             let verify_command = verify_command
                 .map(trimmed_optional)

@@ -241,3 +241,7 @@ pub(super) fn trimmed_optional(value: Option<String>) -> Option<String> {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     })
 }
+
+pub(super) fn preserved_nonblank_optional(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
+}

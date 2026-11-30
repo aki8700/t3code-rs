@@ -67,7 +67,8 @@ fn cap_handoff_summary_enforces_per_section_and_total_utf8_budgets() {
     assert!(result.contains("## Changed Files"));
     assert!(result.contains("## Recent Commands"));
     assert!(result.contains("## Conversation Excerpt"));
-    assert_eq!(result.matches("[truncated]").count(), 3);
+    assert_eq!(result.matches("[earlier entries omitted]").count(), 3);
+    assert!(!result.contains("[truncated]"));
 
     let short = "## Changed Files\nsrc/lib.rs\n\n## Recent Commands\ncargo check";
     assert_eq!(cap_handoff_summary(short, HANDOFF_SUMMARY_MAX_BYTES), short);
@@ -160,6 +161,226 @@ fn handoff_deduplicates_paths_and_commands_after_selecting_latest_facts() {
     assert_eq!(summary.matches("cargo test (exit code 1)").count(), 1);
     assert_eq!(summary.matches("cargo test (exit code 0)").count(), 1);
     assert!(summary.find("src/unique.rs").unwrap() < summary.find("src/repeated.rs").unwrap());
+}
+
+#[test]
+fn capped_handoff_preserves_recent_user_edges_and_latest_facts() {
+    let item = |ordinal, kind, summary: Option<&str>, payload| TurnItem {
+        id: Uuid::new_v4(),
+        thread_id: Uuid::nil(),
+        run_id: Uuid::nil(),
+        ordinal,
+        kind,
+        summary: summary.map(str::to_owned),
+        payload,
+        raw_bytes: 0,
+        compressed_bytes: None,
+        created_at: Utc::now(),
+    };
+    let long_user = format!("USER_HEAD {} USER_TAIL", "日本語の制約。".repeat(180));
+    let items = vec![
+        item(
+            1,
+            TurnItemKind::UserMessage,
+            Some("Old user"),
+            json!({"text":"Old user"}),
+        ),
+        item(
+            2,
+            TurnItemKind::AssistantMessage,
+            Some("Old assistant"),
+            json!({"text":"Old assistant"}),
+        ),
+        item(
+            3,
+            TurnItemKind::UserMessage,
+            Some("Older request"),
+            json!({"text":"Older request"}),
+        ),
+        item(
+            4,
+            TurnItemKind::FileChange,
+            None,
+            json!({"path":"src/old.rs"}),
+        ),
+        item(
+            5,
+            TurnItemKind::CommandExecution,
+            None,
+            json!({"command":"cargo old", "exit_code":1}),
+        ),
+        item(
+            6,
+            TurnItemKind::UserMessage,
+            Some(&long_user),
+            json!({"text":long_user}),
+        ),
+        item(
+            7,
+            TurnItemKind::AssistantMessage,
+            Some("LATEST_ASSISTANT"),
+            json!({"text":"LATEST_ASSISTANT"}),
+        ),
+        item(
+            8,
+            TurnItemKind::ToolResult,
+            None,
+            json!({"status":"failed", "error":"LATEST_ERROR_8"}),
+        ),
+        item(
+            9,
+            TurnItemKind::FileChange,
+            None,
+            json!({"path":"src/latest.rs"}),
+        ),
+        item(
+            10,
+            TurnItemKind::CommandExecution,
+            None,
+            json!({"command":"cargo verify-latest", "exit_code":7}),
+        ),
+    ];
+    let summary = cap_handoff_summary(
+        &format_handoff("Source", &items, &[]),
+        HANDOFF_SUMMARY_MAX_BYTES,
+    );
+
+    assert!(summary.contains("USER_HEAD"), "{summary}");
+    assert!(summary.contains("USER_TAIL"), "{summary}");
+    assert!(
+        summary
+            .lines()
+            .filter_map(|line| line.strip_prefix("User: "))
+            .next_back()
+            .is_some_and(|line| line.len() <= 180),
+        "{summary}"
+    );
+    assert!(summary.contains("LATEST_ASSISTANT"), "{summary}");
+    assert!(summary.contains("LATEST_ERROR_8"), "{summary}");
+    assert!(summary.contains("src/latest.rs"), "{summary}");
+    assert!(
+        summary.contains("cargo verify-latest (exit code 7)"),
+        "{summary}"
+    );
+}
+
+#[tokio::test]
+async fn t3_74_measurement_fixtures() {
+    if std::env::var_os("T3_T74_MEASURE").is_none() {
+        return;
+    }
+    let item = |ordinal, kind, payload| TurnItem {
+        id: Uuid::new_v4(),
+        thread_id: Uuid::nil(),
+        run_id: Uuid::nil(),
+        ordinal,
+        kind,
+        summary: None,
+        payload,
+        raw_bytes: 0,
+        compressed_bytes: None,
+        created_at: Utc::now(),
+    };
+    let fixture = |repeated: bool| {
+        let mut items = Vec::new();
+        for n in 0..110 {
+            items.push(item(
+                n,
+                TurnItemKind::AssistantMessage,
+                json!({"text":format!("OLD_{n}")}),
+            ));
+        }
+        for n in 0..20 {
+            items.push(item(110 + n, TurnItemKind::FileChange, json!({"path":if repeated { "src/repeated.rs".to_owned() } else { format!("src/change-{n}.rs") }})));
+            items.push(item(130 + n, TurnItemKind::CommandExecution, json!({"command":if repeated { "cargo verify".to_owned() } else { format!("cargo verify-{n}") }, "exit_code":0})));
+        }
+        items.extend([
+            item(150, TurnItemKind::FileChange, json!({"changes":[{"path":"src/unique-a.rs"},{"path":"src/unique-b.rs"}]})),
+            item(151, TurnItemKind::FileChange, json!({"path":"src/unique-c.rs"})),
+            item(152, TurnItemKind::UserMessage, json!({"text":format!("日本語のタスクと制約。USER_HEAD {} USER_TAIL", "制約です。".repeat(180))})),
+            item(153, TurnItemKind::AssistantMessage, json!({"text":"LATEST_ASSISTANT"})),
+            item(154, TurnItemKind::ToolResult, json!({"status":"failed", "error":"LATEST_ERROR_154 sk-1234567890abcdef"})),
+            item(155, TurnItemKind::CommandExecution, json!({"command":"cargo test --workspace", "exit_code":101})),
+            item(156, TurnItemKind::CommandExecution, json!({"command":"cargo test --workspace", "exit_code":0})),
+        ]);
+        let runs = [Run {
+            id: Uuid::new_v4(),
+            thread_id: Uuid::nil(),
+            ordinal: 157,
+            provider: ProviderId::Mock,
+            model: "fixture".into(),
+            effort: None,
+            status: RunStatus::Failed,
+            prompt: "日本語の移行作業を継続する".into(),
+            provider_session_id: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            error_message: Some("LATEST_RUN_ERROR_157".into()),
+            started_at: Utc::now(),
+            completed_at: Some(Utc::now()),
+        }];
+        let summary = cap_handoff_summary(
+            &format_handoff("日本語の移行作業", &items, &runs),
+            HANDOFF_SUMMARY_MAX_BYTES,
+        );
+        format!(
+            "Project instructions:\n日本語で回答し、制約を維持する。\n\nContext from the previous run:\n{summary}\n\nCurrent request:\n最新の制約に従って続ける。"
+        )
+    };
+    for (name, repeated) in [("repeat", true), ("control", false)] {
+        let prompt = fixture(repeated);
+        let request = t3_core::TurnRequest {
+            thread_id: Uuid::nil(),
+            run_id: Uuid::new_v4(),
+            workspace_dir: PathBuf::from("/fixture/workspace"),
+            prompt,
+            claude_slash_context: None,
+            model_selection: t3_core::ModelSelection {
+                provider: t3_core::ProviderId::Mock,
+                model: "mock".into(),
+                effort: None,
+                agent: None,
+            },
+            runtime_mode: t3_core::RuntimeMode::default(),
+            interaction_mode: t3_core::InteractionMode::default(),
+            resume_session_id: None,
+            attachments: Vec::new(),
+            mcp_injection: None,
+        };
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        t3_providers::MockDriver::new()
+            .run_turn(request, tx)
+            .await
+            .unwrap();
+        let mut captured = String::new();
+        while let Some(event) = events.recv().await {
+            if let t3_core::StreamEvent::AssistantDelta { text } = event {
+                captured.push_str(&text);
+            }
+        }
+        let prompt = captured;
+        for marker in [
+            "USER_HEAD",
+            "USER_TAIL",
+            "LATEST_ASSISTANT",
+            "LATEST_ERROR_154",
+            "LATEST_RUN_ERROR_157",
+            "src/unique-c.rs",
+            "cargo test --workspace (exit code 101)",
+            "cargo test --workspace (exit code 0)",
+        ] {
+            assert!(prompt.contains(marker), "missing {marker}");
+        }
+        assert!(!prompt.contains("sk-1234567890abcdef"));
+        println!(
+            "T3_T74_MEASURE {name} {}",
+            serde_json::to_string(&prompt).unwrap()
+        );
+    }
 }
 
 #[test]

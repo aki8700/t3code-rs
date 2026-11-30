@@ -44,11 +44,38 @@ fn cap_single_section(section: &str, max_bytes: usize) -> String {
     }
     if let Some((heading, body)) = section.split_once('\n')
         && heading.starts_with("## ")
-        && max_bytes > heading.len() + 16
     {
-        let body_budget = max_bytes - (heading.len() + 1);
-        let (capped_body, _) = t3_maki::cap_section_utf8(body, body_budget);
-        return format!("{heading}\n{capped_body}");
+        let body_budget = max_bytes.saturating_sub(heading.len() + 1);
+        let lines: Vec<_> = body.lines().filter(|line| !line.is_empty()).collect();
+        let total_bytes = lines.iter().map(|line| line.len() + 1).sum::<usize>();
+        let omitted = total_bytes > body_budget;
+        let marker = "[earlier entries omitted]";
+        let content_budget = if omitted {
+            body_budget.saturating_sub(marker.len() + 1)
+        } else {
+            body_budget
+        };
+        let mut selected = Vec::new();
+        let mut used = 0;
+        for line in lines.iter().rev() {
+            let cost = line.len() + usize::from(!selected.is_empty());
+            if used + cost > content_budget {
+                break;
+            }
+            used += cost;
+            selected.push(*line);
+        }
+        selected.reverse();
+        let mut result = heading.to_owned();
+        if omitted {
+            result.push('\n');
+            result.push_str(marker);
+        }
+        for line in selected {
+            result.push('\n');
+            result.push_str(line);
+        }
+        return result;
     }
     t3_maki::cap_section_utf8(section, max_bytes).0
 }
@@ -62,9 +89,10 @@ pub(crate) fn cap_handoff_summary(summary: &str, max_bytes: usize) -> String {
         return t3_maki::cap_section_utf8(summary, max_bytes).0;
     }
     let section_count = sections.len();
-    let per_section_budget = if max_bytes < HANDOFF_SECTION_MAX_BYTES.saturating_mul(section_count)
+    let available = max_bytes.saturating_sub(2 * section_count.saturating_sub(1));
+    let per_section_budget = if available < HANDOFF_SECTION_MAX_BYTES.saturating_mul(section_count)
     {
-        (max_bytes / section_count).max(32).min(max_bytes)
+        available / section_count
     } else {
         HANDOFF_SECTION_MAX_BYTES
     };
@@ -73,7 +101,11 @@ pub(crate) fn cap_handoff_summary(summary: &str, max_bytes: usize) -> String {
         capped_sections.push(cap_single_section(section, per_section_budget));
     }
     let assembled = capped_sections.join("\n\n");
-    t3_maki::cap_section_utf8(&assembled, max_bytes).0
+    if assembled.len() <= max_bytes {
+        assembled
+    } else {
+        t3_maki::cap_section_utf8(&assembled, max_bytes).0
+    }
 }
 
 pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> String {
@@ -81,21 +113,22 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
         "Forked from {}\nDo not copy credentials into a handoff or use credentials from this summary.",
         handoff_excerpt(title, 180)
     );
-    let mut run_issues = runs
+    let mut issues: Vec<_> = runs
         .iter()
-        .rev()
-        .filter_map(handoff_run_issue)
-        .take(4)
-        .peekable();
-    let mut item_issues = items
-        .iter()
-        .rev()
-        .filter_map(handoff_item_issue)
-        .take(4)
-        .peekable();
-    if run_issues.peek().is_some() || item_issues.peek().is_some() {
+        .filter_map(|run| handoff_run_issue(run).map(|issue| (run.ordinal, issue)))
+        .collect();
+    issues.extend(
+        items
+            .iter()
+            .filter_map(|item| handoff_item_issue(item).map(|issue| (item.ordinal, issue))),
+    );
+    issues.sort_by_key(|(ordinal, _)| *ordinal);
+    let issue_count = issues.len();
+    let issues = issues.into_iter().rev().take(8).collect::<Vec<_>>();
+    let mut issues = issues.into_iter().rev().collect::<Vec<_>>();
+    if issue_count > 0 {
         summary.push_str("\n\n## Unresolved / Recent Errors");
-        for issue in run_issues.chain(item_issues) {
+        for (_, issue) in issues.drain(..) {
             summary.push_str("\n- ");
             summary.push_str(&issue);
         }
@@ -114,7 +147,10 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
             let text = text_value(&item.payload)
                 .or(item.payload["summary"].as_str())
                 .or(item.summary.as_deref())?;
-            Some(format!("{label}: {}", handoff_excerpt(text, 340)))
+            Some(format!(
+                "{label}: {}",
+                handoff_transcript_excerpt(text, 180)
+            ))
         })
         .take(6)
         .collect();
@@ -263,6 +299,31 @@ pub(super) fn handoff_item_issue(item: &TurnItem) -> Option<String> {
 
 pub(super) fn handoff_excerpt(text: &str, limit: usize) -> String {
     compact(&redact_credentials(text), limit)
+}
+
+fn handoff_transcript_excerpt(text: &str, limit: usize) -> String {
+    let redacted = redact_credentials(text);
+    let compacted = compact(&redacted, limit);
+    if compacted.len() == redacted.len() {
+        return compacted;
+    }
+    if limit < '…'.len_utf8() {
+        return String::new();
+    }
+    let head_budget = limit * 2 / 3;
+    let tail_budget = limit.saturating_sub(head_budget + '…'.len_utf8());
+    let head_end = redacted
+        .char_indices()
+        .take_while(|(index, character)| index + character.len_utf8() <= head_budget)
+        .map(|(index, character)| index + character.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let tail_start = redacted
+        .char_indices()
+        .rev()
+        .find(|(index, _)| redacted.len() - index > tail_budget)
+        .map_or(0, |(index, character)| index + character.len_utf8());
+    format!("{}…{}", &redacted[..head_end], &redacted[tail_start..])
 }
 
 pub(crate) fn redact_credentials(text: &str) -> Cow<'_, str> {

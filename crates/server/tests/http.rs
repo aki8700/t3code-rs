@@ -3770,13 +3770,13 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
         &format!("/api/projects/{pid}"),
         Some(json!({
             "title": "Meta Proj v2",
-            "instructions": "Always respond in Japanese.",
+            "instructions": "  Always respond in Japanese.\n  ",
             "verify_command": "echo ok"
         })),
     )
     .await;
     assert_eq!(updated["title"], "Meta Proj v2");
-    assert_eq!(updated["instructions"], "Always respond in Japanese.");
+    assert_eq!(updated["instructions"], "  Always respond in Japanese.\n  ");
     assert_eq!(updated["verify_command"], "echo ok");
 
     let meta = json_req(
@@ -3830,7 +3830,7 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
         .rfind(|item| item["kind"] == "assistant_message")
         .and_then(|item| item["payload"]["text"].as_str())
         .unwrap();
-    assert!(reply.contains("Project instructions:\nAlways respond in Japanese."));
+    assert!(reply.contains("Project instructions:\n  Always respond in Japanese.\n  "));
 
     // Native resume should reuse provider context without sending the instructions again.
     json_req(
@@ -3874,8 +3874,9 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
         .rfind(|item| item["kind"] == "assistant_message")
         .and_then(|item| item["payload"]["text"].as_str())
         .unwrap();
-    assert!(reply.starts_with("Project instructions:\nAlways respond in Japanese."));
+    assert!(reply.starts_with("Project instructions:\n  Always respond in Japanese.\n  "));
     assert!(reply.contains("Context from the previous run:"));
+    assert_eq!(reply.matches("Context from the previous run:").count(), 1);
     assert!(reply.contains("Current request:\ncontinue after switching models"));
 
     // A prior completed run without a provider session also starts fresh.
@@ -3918,7 +3919,7 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
         .rfind(|item| item["kind"] == "assistant_message")
         .and_then(|item| item["payload"]["text"].as_str())
         .unwrap();
-    assert!(reply.starts_with("Project instructions:\nAlways respond in Japanese."));
+    assert!(reply.starts_with("Project instructions:\n  Always respond in Japanese.\n  "));
     assert!(reply.contains("Context from the previous run:"));
     assert!(reply.contains("Current request:\ncontinue without a provider session"));
 }

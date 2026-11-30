@@ -103,8 +103,7 @@ impl RunCoordinator {
             && let Some(instructions) = project
                 .instructions
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
         {
             prompt = format!("Project instructions:\n{instructions}\n\n{prompt}");
         }
