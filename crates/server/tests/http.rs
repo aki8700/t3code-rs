@@ -4039,6 +4039,260 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"fixture complete"}
 
 #[cfg(unix)]
 #[tokio::test]
+async fn t3_74_http_handoff_capture() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new();
+    let workspace = tmp.0.join("repo");
+    std::fs::create_dir(&workspace).unwrap();
+    let driver = tmp.0.join("fixture-claude");
+    let capture = tmp.0.join("inputs.jsonl");
+    std::fs::write(
+        &driver,
+        format!(
+            r#"#!/bin/sh
+set -eu
+IFS= read -r line
+printf '%s\n' "$line" >> "{}"
+printf '%s\n' "$*" >> "{}"
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"fixture-session"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","result":"fixture complete"}}'
+"#,
+            capture.display(),
+            tmp.0.join("argv.txt").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut config = ServerConfig {
+        data_dir: tmp.0.join("server"),
+        enabled_providers: vec![ProviderId::Claude],
+        ..Default::default()
+    };
+    config.providers.claude_bin = driver.clone();
+    let state = ServerState::new(config, "http://127.0.0.1:3774".into()).unwrap();
+    let home = tmp.0.join("home");
+    state.coordinator.set_session_home(Some(home.clone()));
+    let store = state.store.clone();
+    let mut events = state.coordinator.subscribe();
+    let app = router(state);
+    let project = json_req(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"title":"T3-74 capture", "workspace_root":workspace})),
+    )
+    .await;
+    let pid = project["id"].as_str().unwrap();
+    json_req(
+        &app,
+        Method::PATCH,
+        &format!("/api/projects/{pid}"),
+        Some(json!({"instructions":"日本語で回答し、制約を維持する。"})),
+    )
+    .await;
+
+    // A native resume must send only the new request, with no handoff prefix.
+    let native = json_req(
+        &app,
+        Method::POST,
+        "/api/threads",
+        Some(json!({
+            "project_id":pid, "title":"T3-74 native", "model_selection":{"provider":"claude","model":"fixture"}
+        })),
+    )
+    .await;
+    let native_id: Uuid = native["id"].as_str().unwrap().parse().unwrap();
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{native_id}/messages"),
+        Some(json!({"prompt":"native first"})),
+    )
+    .await;
+    wait_for_thread(&mut events, native_id, ThreadStatus::Completed).await;
+    claude_transcript(&home, &workspace, "fixture-session");
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{native_id}/messages"),
+        Some(json!({"prompt":"native continuation"})),
+    )
+    .await;
+    wait_for_thread(&mut events, native_id, ThreadStatus::Completed).await;
+    let native_lines: Vec<Value> = std::fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let native_content = native_lines[1]["message"]["content"].as_str().unwrap();
+    assert_eq!(native_content, "native continuation");
+    assert!(!native_content.contains("Context from the previous run:"));
+    assert!(
+        std::fs::read_to_string(tmp.0.join("argv.txt"))
+            .unwrap_or_default()
+            .contains("--resume fixture-session")
+    );
+
+    for (kind, repeated) in [("repeat", true), ("control", false)] {
+        for branch in ["model-switch", "missing-session"] {
+            if branch == "missing-session" {
+                let physical_workspace = std::fs::canonicalize(&workspace).unwrap();
+                let project_key: String = physical_workspace
+                    .to_string_lossy()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                let _ = std::fs::remove_dir_all(
+                    home.join(".claude").join("projects").join(project_key),
+                );
+            }
+            let thread = json_req(
+                &app,
+                Method::POST,
+                "/api/threads",
+                Some(json!({
+                    "project_id":pid, "title":format!("T3-74 {kind} {branch}"),
+                    "model_selection":{"provider":"claude","model":"fixture"}
+                })),
+            )
+            .await;
+            let id: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
+            json_req(
+                &app,
+                Method::POST,
+                &format!("/api/threads/{id}/messages"),
+                Some(json!({"prompt":"fixed conversation starts"})),
+            )
+            .await;
+            wait_for_thread(&mut events, id, ThreadStatus::Completed).await;
+            let prior_run = store
+                .list_runs(id)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+
+            // Seed identical older history rows. The same fixed conversation and final turn
+            // are queued over HTTP, and the fake CLI input is captured below.
+            for n in 0..110 {
+                store
+                    .append_turn_item(NewTurnItem {
+                        thread_id: id,
+                        run_id: prior_run.id,
+                        kind: TurnItemKind::AssistantMessage,
+                        summary: None,
+                        payload: json!({"text":format!("OLD_{n}")}),
+                        searchable_text: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            for n in 0..20 {
+                store.append_turn_item(NewTurnItem {
+                    thread_id:id, run_id:prior_run.id, kind:TurnItemKind::FileChange,
+                    summary:None, payload:json!({"path":if repeated {"src/repeated.rs".to_owned()} else {format!("src/change-{n}.rs")}}), searchable_text:None,
+                }).await.unwrap();
+                store.append_turn_item(NewTurnItem {
+                    thread_id:id, run_id:prior_run.id, kind:TurnItemKind::CommandExecution,
+                    summary:None, payload:json!({"command":if repeated {"cargo verify".to_owned()} else {format!("cargo verify-{n}")}, "exit_code":0}), searchable_text:None,
+                }).await.unwrap();
+            }
+            for (kind, payload) in [
+                (
+                    TurnItemKind::UserMessage,
+                    json!({"text":format!("日本語のタスクと制約。USER_HEAD {} USER_TAIL", "制約です。".repeat(180))}),
+                ),
+                (
+                    TurnItemKind::AssistantMessage,
+                    json!({"text":"LATEST_ASSISTANT"}),
+                ),
+                (
+                    TurnItemKind::ToolResult,
+                    json!({"status":"failed", "error":"LATEST_ERROR_154 [REDACTED]"}),
+                ),
+                (
+                    TurnItemKind::CommandExecution,
+                    json!({"command":"cargo test --workspace", "exit_code":101}),
+                ),
+                (
+                    TurnItemKind::CommandExecution,
+                    json!({"command":"cargo test --workspace", "exit_code":0}),
+                ),
+            ] {
+                store
+                    .append_turn_item(NewTurnItem {
+                        thread_id: id,
+                        run_id: prior_run.id,
+                        kind,
+                        summary: None,
+                        payload,
+                        searchable_text: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            for prompt in [
+                "Task: preserve the Japanese request. Constraint: keep USER_HEAD and USER_TAIL in context.",
+                "Task: continue the same migration. Constraint: preserve the Japanese request and prior decisions.",
+                "Task: verify the migration. Constraint: keep all requirements intact.",
+            ] {
+                json_req(
+                    &app,
+                    Method::POST,
+                    &format!("/api/threads/{id}/messages"),
+                    Some(json!({"prompt":prompt})),
+                )
+                .await;
+                wait_for_thread(&mut events, id, ThreadStatus::Completed).await;
+            }
+            let before = std::fs::read_to_string(&capture).unwrap().lines().count();
+            let mut message = json!({"prompt":"最新の制約に従って続ける"});
+            if branch == "model-switch" {
+                message["model_selection"] =
+                    json!({"provider":"claude", "model":"fixture-switched"});
+            }
+            json_req(
+                &app,
+                Method::POST,
+                &format!("/api/threads/{id}/messages"),
+                Some(message),
+            )
+            .await;
+            wait_for_thread(&mut events, id, ThreadStatus::Completed).await;
+            let lines: Vec<Value> = std::fs::read_to_string(&capture)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let content = lines[before]["message"]["content"].as_str().unwrap();
+            assert!(
+                content.contains("Context from the previous run:"),
+                "{kind}/{branch}: {content}"
+            );
+            assert!(content.contains("Current request:\n最新の制約に従って続ける"));
+            let args = std::fs::read_to_string(tmp.0.join("argv.txt")).unwrap();
+            let final_args = args.lines().nth(before).unwrap();
+            assert!(
+                !final_args.contains("--resume"),
+                "{kind}/{branch}: {final_args}"
+            );
+            if branch == "model-switch" {
+                assert!(final_args.contains("fixture-switched"), "{final_args}");
+            }
+            println!(
+                "T3_T74_HTTP {kind}/{branch} {}",
+                serde_json::to_string(content).unwrap()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn claude_pstack_slash_keeps_first_turn_context_and_native_resume() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new();
