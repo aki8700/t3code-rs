@@ -171,9 +171,6 @@ impl RunCoordinator {
         let run = store
             .start_queued_run(run_id, selection.clone(), resume_session_id)
             .await?;
-        // A resumed run keeps its original start, so posts made before the restart still count
-        // for the swarm's silent-exit check.
-        let run_started_at = run.started_at;
         let (cancel, cancellation) = watch::channel(false);
         let (done, completion) = self
             .0
@@ -257,7 +254,6 @@ impl RunCoordinator {
             fallback_attempts: queued.input.fallback_attempts,
             mcp_token,
             swarm,
-            started_at: run_started_at,
             workspace_dir,
             verify_command: project.verify_command,
         };

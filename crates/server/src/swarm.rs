@@ -2,7 +2,7 @@ use crate::{
     coordinator::{Message, RunCoordinator, ThreadGuard},
     threads::CreateThread,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::Deserialize;
 use std::{collections::HashMap, fmt::Write, path::Path};
 use t3_core::*;
@@ -390,14 +390,16 @@ impl RunCoordinator {
             last_read_seq: board.head_seq,
             created_at: Utc::now(),
         };
+        let caller_run_id = self.active().get(&caller_id).map(|run| run.id);
         let result = async {
             store.upsert_swarm_member(member.clone()).await?;
             let post = store
-                .append_swarm_message(
+                .append_swarm_message_with_run(
                     board.board_id,
                     actor.name.clone(),
                     text,
                     vec![member.name.clone()],
+                    caller_run_id,
                 )
                 .await?;
             let prompt = if desktop {
@@ -939,15 +941,14 @@ impl RunCoordinator {
     }
 
     /// Wakes the coordinator when a non-coordinator member's run ends without a board post
-    /// for `run_id` or since `run_started_at`, so a coordinator waiting on that worker cannot
-    /// stall forever. The notice is a follow-up queued on the coordinator, so an in-progress
+    /// for `run_id`, so a coordinator waiting on that worker cannot stall forever. The notice is
+    /// a follow-up queued on the coordinator, so an in-progress
     /// coordinator turn finishes first and then picks it up.
     pub(crate) async fn notify_worker_ended_silently(
         &self,
         guard: &ThreadGuard,
         thread_id: Uuid,
         run_id: Uuid,
-        run_started_at: DateTime<Utc>,
         status: RunStatus,
         error: Option<&str>,
     ) -> CoreResult<()> {
@@ -966,7 +967,7 @@ impl RunCoordinator {
             || self
                 .0
                 .store
-                .worker_posted_for_run(board.board_id, &member.name, run_id, run_started_at)
+                .worker_posted_for_run(board.board_id, &member.name, run_id)
                 .await?
         {
             return Ok(());
@@ -1380,13 +1381,6 @@ fn next_wake_depth(depth: u8) -> u8 {
     depth.saturating_add(1)
 }
 
-#[cfg(test)]
-fn posted_since(messages: &[SwarmMessage], sender: &str, since: DateTime<Utc>) -> bool {
-    messages
-        .iter()
-        .any(|message| message.sender == sender && message.created_at >= since)
-}
-
 /// The notice names the worker without an `@` so that posting it does not wake the ended worker.
 fn silent_end_text(member: &SwarmMember, status: RunStatus, error: Option<&str>) -> String {
     let name = &member.name;
@@ -1527,6 +1521,7 @@ fn mentions_in(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
 
     #[test]
     fn failed_wake_redelivery_intersects_both_mode_ceilings() {
@@ -1841,22 +1836,6 @@ mod tests {
     fn independent_worker_reports_share_their_coordinator_turn_depth() {
         let reports = (0..12).map(|_| next_wake_depth(1)).collect::<Vec<_>>();
         assert_eq!(reports, vec![2; 12]);
-    }
-
-    #[test]
-    fn worker_post_must_match_sender_and_run_start() {
-        let start = Utc::now();
-        let before = start - chrono::Duration::seconds(5);
-        let after = start + chrono::Duration::seconds(5);
-        let messages = [message(1, "reviewer", after), message(2, "coder", before)];
-        assert!(!posted_since(&messages, "coder", start));
-        assert!(posted_since(&messages, "reviewer", start));
-        assert!(posted_since(&messages, "reviewer", after));
-        assert!(!posted_since(
-            &messages,
-            "reviewer",
-            after + chrono::Duration::seconds(1)
-        ));
     }
 
     #[test]

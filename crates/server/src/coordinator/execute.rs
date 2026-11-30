@@ -20,7 +20,6 @@ impl RunCoordinator {
             fallback_attempts,
             mcp_token,
             swarm,
-            started_at: run_started_at,
             workspace_dir,
             verify_command,
         } = turn;
@@ -291,7 +290,7 @@ impl RunCoordinator {
                 may_notify = !self
                     .0
                     .store
-                    .worker_posted_for_run(turn.board_id, name, run_id, run_started_at)
+                    .worker_posted_for_run(turn.board_id, name, run_id)
                     .await
                     .unwrap_or(false);
             }
@@ -776,14 +775,7 @@ impl RunCoordinator {
             && !(thread.model_selection.provider == ProviderId::Mock
                 && status == RunStatus::Completed)
             && let Err(error) = self
-                .notify_worker_ended_silently(
-                    &guard,
-                    thread_id,
-                    run_id,
-                    run_started_at,
-                    status,
-                    error.as_deref(),
-                )
+                .notify_worker_ended_silently(&guard, thread_id, run_id, status, error.as_deref())
                 .await
         {
             tracing::error!(%error, %run_id, "Could not notify coordinator of silent worker exit");

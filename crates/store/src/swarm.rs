@@ -189,7 +189,6 @@ impl SqliteStore {
         board_id: Uuid,
         sender: &str,
         run_id: Uuid,
-        since: DateTime<Utc>,
     ) -> CoreResult<bool> {
         let sender = sender.to_owned();
         self.with_reader(move |connection| {
@@ -197,14 +196,9 @@ impl SqliteStore {
                 .query_row(
                     "SELECT 1 FROM swarm_messages
                      WHERE board_id = ?1 AND sender = ?2
-                       AND (sender_run_id = ?3 OR (sender_run_id IS NULL AND created_at >= ?4))
+                       AND sender_run_id = ?3
                      LIMIT 1",
-                    params![
-                        board_id.to_string(),
-                        sender,
-                        run_id.to_string(),
-                        timestamp(since)
-                    ],
+                    params![board_id.to_string(), sender, run_id.to_string()],
                     |row| row.get(0),
                 )
                 .optional()
@@ -515,12 +509,9 @@ mod tests {
         let run_a = Uuid::new_v4();
         let run_b = Uuid::new_v4();
         let run_c = Uuid::new_v4();
-        let future_since = Utc::now() + Duration::hours(1);
-        let earlier_since = Utc::now() - Duration::hours(1);
-
         assert!(
             !store
-                .worker_posted_for_run(board.board_id, "worker-1", run_a, future_since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
                 .await
                 .unwrap()
         );
@@ -536,13 +527,13 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .worker_posted_for_run(board.board_id, "worker-1", run_a, future_since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .worker_posted_for_run(board.board_id, "worker-1", run_b, future_since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_b)
                 .await
                 .unwrap()
         );
@@ -558,7 +549,7 @@ mod tests {
             .unwrap();
         assert!(
             !store
-                .worker_posted_for_run(board.board_id, "worker-1", run_c, earlier_since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_c)
                 .await
                 .unwrap(),
             "a later run's report cannot satisfy an earlier run"
@@ -577,12 +568,10 @@ mod tests {
         let board = store.ensure_swarm_board(coord).await.unwrap();
         let run_a = Uuid::new_v4();
         let run_b = Uuid::new_v4();
-        let since = Utc::now() - Duration::minutes(1);
-
         // No report at end: the coordinator records one run-specific notice.
         assert!(
             !store
-                .worker_posted_for_run(board.board_id, "worker-1", run_a, since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
                 .await
                 .unwrap()
         );
@@ -611,7 +600,7 @@ mod tests {
             .unwrap();
         assert!(
             !store
-                .worker_posted_for_run(board.board_id, "worker-1", run_a, since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
                 .await
                 .unwrap()
         );
@@ -630,10 +619,52 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .worker_posted_for_run(board.board_id, "worker-1", run_a, since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
                 .await
                 .unwrap()
         );
         assert_eq!(store.count_swarm_messages(board.board_id).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn legacy_null_run_report_after_next_run_starts_does_not_suppress_its_notice() {
+        let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+        let project = store
+            .create_project("p".into(), PathBuf::from("/tmp/p"))
+            .await
+            .unwrap();
+        let coord = test_thread(project.id, "coordinator");
+        store.create_thread(coord.clone()).await.unwrap();
+        let board = store.ensure_swarm_board(coord).await.unwrap();
+        let run_a = Uuid::new_v4();
+        let run_b = Uuid::new_v4();
+        // Simulate a delayed legacy post after B has started. Old versions stored NULL here.
+        let run_b_started = Utc::now() - Duration::seconds(1);
+        let delayed = store
+            .append_swarm_message(
+                board.board_id,
+                "worker-1".into(),
+                "@coordinator [done] result: delayed A".into(),
+                vec!["coordinator".into()],
+            )
+            .await
+            .unwrap();
+        assert!(delayed.created_at >= run_b_started);
+
+        // B produced no report. A NULL run ID is ambiguous and must not count as B's report.
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_b)
+                .await
+                .unwrap(),
+            "a NULL sender_run_id cannot be attributed to the next run by timestamp"
+        );
+        // The same fixture is also not misattributed to A after the fact.
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
+                .await
+                .unwrap()
+        );
     }
 }

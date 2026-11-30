@@ -349,7 +349,6 @@ struct RunningTurn {
     fallback_attempts: u8,
     mcp_token: Option<RunMcpToken>,
     swarm: Option<SwarmTurn>,
-    started_at: chrono::DateTime<Utc>,
     workspace_dir: std::path::PathBuf,
     verify_command: Option<String>,
 }
