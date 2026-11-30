@@ -159,6 +159,14 @@ pub enum WsServerMessage {
     },
 }
 
+/// A server message encoded in the sequenced WebSocket wire format.
+#[derive(Debug, Clone, Serialize)]
+pub struct SequencedWsServerMessage {
+    #[serde(flatten)]
+    pub message: WsServerMessage,
+    pub seq: u64,
+}
+
 /// Messages sent from WebSocket clients to the server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -220,5 +228,38 @@ mod tests {
                 ..
             } if id == exec_id && iid == item_id
         ));
+    }
+
+    #[test]
+    fn sequenced_ws_messages_match_the_existing_top_level_wire_shape() {
+        let resync = SequencedWsServerMessage {
+            message: WsServerMessage::Resync { thread_id: None },
+            seq: 42,
+        };
+        assert_eq!(
+            serde_json::to_value(resync).unwrap(),
+            serde_json::json!({"type":"resync", "thread_id":null, "seq":42})
+        );
+
+        let usage = SequencedWsServerMessage {
+            message: WsServerMessage::RunUsageUpdated {
+                thread_id: Uuid::nil(),
+                run_id: Uuid::from_u128(7),
+                context_tokens: 100,
+                input_tokens: 80,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+                cache_write_tokens: 5,
+            },
+            seq: 43,
+        };
+        assert_eq!(
+            serde_json::to_value(usage).unwrap(),
+            serde_json::json!({
+                "type":"run_usage_updated", "thread_id":Uuid::nil(), "run_id":Uuid::from_u128(7),
+                "context_tokens":100, "input_tokens":80, "output_tokens":20,
+                "cache_read_tokens":30, "cache_write_tokens":5, "seq":43
+            })
+        );
     }
 }

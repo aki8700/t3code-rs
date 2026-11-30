@@ -9,7 +9,9 @@ use axum::{
 };
 use futures_util::{Sink, SinkExt, StreamExt};
 use std::collections::{HashSet, VecDeque};
-use t3_core::{AuthIdentity, TELEMETRY_ENABLED, WsClientMessage, WsServerMessage};
+use t3_core::{
+    AuthIdentity, SequencedWsServerMessage, TELEMETRY_ENABLED, WsClientMessage, WsServerMessage,
+};
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
@@ -20,11 +22,10 @@ pub(crate) fn serialize_with_seq(
     message: &WsServerMessage,
     seq: u64,
 ) -> serde_json::Result<String> {
-    let mut value = serde_json::to_value(message)?;
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("seq".to_owned(), serde_json::Value::from(seq));
-    }
-    serde_json::to_string(&value)
+    serde_json::to_string(&SequencedWsServerMessage {
+        message: message.clone(),
+        seq,
+    })
 }
 
 /// Three-lane bounded per-client outbound queue:
