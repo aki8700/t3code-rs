@@ -28,6 +28,7 @@ import { createComposerShell } from './js/composer-shell.js';
 import { createUsageMonitor } from './js/usage-monitor.js';
 import { reconcilePending } from './js/pending-requests.js';
 import { createReconnectReconciler } from './js/reconnect-reconcile.js';
+import { focusReturnTarget } from './js/focus-return.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -1222,10 +1223,10 @@ function setRail(name) {
 }
 function closeRail() {
   const name = shownRail();
-  const target = railReturnFocus.get(name) || (name === 'context' ? $('#btn-context') : $('#btn-diff'));
+  const target = railReturnFocus.get(name);
   railReturnFocus.delete(name);
   setRail(null);
-  target?.focus();
+  focusReturnTarget(target, ta());
 }
 const toggleDiff = () => shownRail() === 'diff' ? closeRail() : setRail('diff');
 const toggleContext = () => shownRail() === 'context' ? closeRail() : setRail('context');
