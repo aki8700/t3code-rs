@@ -82,7 +82,9 @@ impl Store for SqliteStore {
 
     async fn delete_project(&self, id: Uuid) -> CoreResult<()> {
         self.with_writer(move |connection| {
-            let transaction = connection.transaction().map_err(storage_error)?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             require_change(
                 transaction.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()]),
                 "project",
@@ -98,7 +100,9 @@ impl Store for SqliteStore {
 
     async fn create_thread(&self, thread: Thread) -> CoreResult<Thread> {
         self.with_writer(move |connection| {
-            let transaction = connection.transaction().map_err(storage_error)?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             insert_thread(&transaction, &thread)?;
             transaction.commit().map_err(storage_error)?;
             Ok(thread)
@@ -209,7 +213,9 @@ impl Store for SqliteStore {
 
     async fn update_thread_title(&self, id: Uuid, title: String) -> CoreResult<()> {
         self.with_writer(move |connection| {
-            let transaction = connection.transaction().map_err(storage_error)?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let key = id.to_string();
             require_change(
                 transaction.execute(
@@ -276,7 +282,9 @@ impl Store for SqliteStore {
         error_message: Option<String>,
     ) -> CoreResult<()> {
         self.with_writer(move |connection| {
-            let transaction = connection.transaction().map_err(storage_error)?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             require_change(
                 transaction.execute(
                     "UPDATE runs SET status = ?2, provider_session_id = COALESCE(?3, provider_session_id),

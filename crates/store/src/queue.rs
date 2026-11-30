@@ -154,7 +154,9 @@ impl SqliteStore {
     ) -> CoreResult<bool> {
         let cfg = self.storage_cfg.clone();
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let changed = tx
                 .execute(
                     "UPDATE runs SET prompt = ?3 WHERE id = ?1 AND thread_id = ?2 AND status = ?4",
@@ -173,8 +175,11 @@ impl SqliteStore {
                 )
                 .map_err(storage_error)?;
                 let payload = serde_json::json!({"text": prompt});
-                let text = serde_json::to_string(&payload).map_err(storage_error)?;
+                let mut text = encode(&payload)?;
                 let raw_bytes = text.len();
+                if raw_bytes > cfg.max_payload_bytes {
+                    (_, text) = prune::prune_payload(payload, text, cfg.max_payload_bytes)?;
+                }
                 let (blob_hash, compressed_bytes) =
                     store_item_blob(&tx, &text, raw_bytes, &cfg)?;
                 let item_id: Option<String> = tx
@@ -206,12 +211,41 @@ impl SqliteStore {
                         ],
                     )
                     .map_err(storage_error)?;
-                    tx.execute(
-                        "UPDATE fts_entries SET body = ?2
-                         WHERE rowid = (SELECT fts_rowid FROM fts_item_rows WHERE item_id = ?1)",
-                        params![item_id, prompt],
-                    )
-                    .map_err(storage_error)?;
+                    let indexed_body = &prompt[..prompt.floor_char_boundary(PREVIEW_BYTES)];
+                    if !indexed_body.is_empty() {
+                        let fts_updated = tx
+                            .execute(
+                                "UPDATE fts_entries SET body = ?2
+                                 WHERE rowid = (SELECT fts_rowid FROM fts_item_rows WHERE item_id = ?1)",
+                                params![&item_id, indexed_body],
+                            )
+                            .map_err(storage_error)?;
+                        if fts_updated == 0 {
+                            let thread_key = thread_id.to_string();
+                            tx.execute(
+                                "INSERT INTO fts_entries (thread_id, item_id, body) VALUES (?1, ?2, ?3)",
+                                params![&thread_key, &item_id, indexed_body],
+                            )
+                            .map_err(storage_error)?;
+                            let fts_rowid: i64 = tx
+                                .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
+                                .map_err(storage_error)?;
+                            tx.execute(
+                                "INSERT INTO fts_item_rows (item_id, thread_id, fts_rowid) VALUES (?1, ?2, ?3)",
+                                params![&item_id, &thread_key, fts_rowid],
+                            )
+                            .map_err(storage_error)?;
+                        }
+                    } else {
+                        tx.execute(
+                            "DELETE FROM fts_entries
+                             WHERE rowid = (SELECT fts_rowid FROM fts_item_rows WHERE item_id = ?1)",
+                            [&item_id],
+                        )
+                        .map_err(storage_error)?;
+                        tx.execute("DELETE FROM fts_item_rows WHERE item_id = ?1", [&item_id])
+                            .map_err(storage_error)?;
+                    }
                     if let Some(old_blob_hash) = old_blob_hash {
                         tx.execute(
                             "DELETE FROM blob_store WHERE hash = ?1
@@ -246,7 +280,9 @@ impl SqliteStore {
 
     pub async fn cancel_queued_run(&self, thread_id: Uuid, run_id: Uuid) -> CoreResult<bool> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let changed = tx
                 .execute(
                     "UPDATE runs SET status = ?3, completed_at = ?4, error_message = 'Interrupted'
@@ -284,26 +320,30 @@ impl SqliteStore {
         pre_tree: String,
     ) -> CoreResult<String> {
         self.with_writer(move |connection| {
-            connection
-                .execute(
-                    "INSERT INTO run_checkpoints (run_id, thread_id, pre_tree, created_at)
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            tx.execute(
+                "INSERT INTO run_checkpoints (run_id, thread_id, pre_tree, created_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(run_id) DO NOTHING",
-                    params![
-                        run_id.to_string(),
-                        thread_id.to_string(),
-                        pre_tree,
-                        timestamp(Utc::now())
-                    ],
-                )
-                .map_err(storage_error)?;
-            connection
+                params![
+                    run_id.to_string(),
+                    thread_id.to_string(),
+                    pre_tree,
+                    timestamp(Utc::now())
+                ],
+            )
+            .map_err(storage_error)?;
+            let saved = tx
                 .query_row(
                     "SELECT pre_tree FROM run_checkpoints WHERE run_id = ?1",
                     [run_id.to_string()],
                     |row| row.get(0),
                 )
-                .map_err(storage_error)
+                .map_err(storage_error)?;
+            tx.commit().map_err(storage_error)?;
+            Ok(saved)
         })
         .await
     }
@@ -359,7 +399,9 @@ impl SqliteStore {
         session: Option<String>,
     ) -> CoreResult<Run> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let now = timestamp(Utc::now());
             let run = tx
                 .query_row(
@@ -401,7 +443,9 @@ impl SqliteStore {
 
     pub async fn cancel_queued_runs(&self, thread_id: Uuid) -> CoreResult<Vec<Uuid>> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let ids: Vec<Uuid> = query_all(
                 &tx,
                 "UPDATE runs SET status = ?2, completed_at = ?3, error_message = 'Interrupted'
@@ -414,10 +458,11 @@ impl SqliteStore {
                 ],
                 |row| parse(row, 0),
             )?;
-            for id in &ids {
+            if !ids.is_empty() {
+                let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
                 tx.execute(
-                    "DELETE FROM queued_run_inputs WHERE run_id = ?1",
-                    [id.to_string()],
+                    "DELETE FROM queued_run_inputs WHERE run_id IN (SELECT value FROM json_each(?1))",
+                    [encode(&id_strings)?],
                 )
                 .map_err(storage_error)?;
             }
@@ -988,5 +1033,193 @@ mod tests {
             store.list_run_checkpoints(thread_id).await.unwrap(),
             vec![run.id]
         );
+    }
+
+    #[tokio::test]
+    async fn updating_queued_run_prunes_oversized_payload() {
+        let cfg = StorageConfig {
+            max_payload_bytes: 256,
+            zstd_threshold_bytes: 64,
+            ..StorageConfig::default()
+        };
+        let store = SqliteStore::open_in_memory(cfg.clone()).unwrap();
+        let project = store
+            .create_project("Prune queue".into(), "/tmp/prune-queue".into())
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let thread = store
+            .create_thread(Thread {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "Prune".into(),
+                model_selection: ModelSelection::default(),
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                interaction_mode: InteractionMode::Plan,
+                status: ThreadStatus::Idle,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let run = queued_run(thread.id);
+        let item = NewTurnItem {
+            thread_id: thread.id,
+            run_id: run.id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: None,
+            payload: serde_json::json!({"text": "initial"}),
+            searchable_text: None,
+        };
+        let input = QueuedRunInput {
+            model_selection: mock_selection(),
+            attachment_ids: Vec::new(),
+            notify_parent: false,
+            wake_depth: 0,
+            mode_ceiling: None,
+            verify_fix_depth: 0,
+            last_verify_signature: None,
+            verify_dead_ends: Vec::new(),
+            fallback_attempts: 0,
+        };
+        let (run, item) = store.enqueue_run(run, item, input.clone()).await.unwrap();
+
+        let oversized = "oversized prompt ".repeat(100);
+        let original_len = serde_json::to_string(&serde_json::json!({"text": &oversized}))
+            .unwrap()
+            .len();
+        assert!(original_len > cfg.max_payload_bytes);
+
+        assert!(
+            store
+                .update_queued_run(thread.id, run.id, oversized, input)
+                .await
+                .unwrap()
+        );
+
+        let history = store.list_turn_items(thread.id, 10, 0).await.unwrap();
+        let updated = history.iter().find(|entry| entry.id == item.id).unwrap();
+        let encoded_len = serde_json::to_string(&updated.payload).unwrap().len();
+        assert!(encoded_len <= cfg.max_payload_bytes);
+        assert_eq!(updated.raw_bytes, original_len);
+    }
+
+    #[tokio::test]
+    async fn updating_queued_run_inserts_fts_when_initial_prompt_was_empty() {
+        let (store, thread_id) = fixture().await;
+        let run = queued_run(thread_id);
+        let item = NewTurnItem {
+            thread_id,
+            run_id: run.id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: None,
+            payload: serde_json::json!({"text": ""}),
+            searchable_text: None,
+        };
+        let input = QueuedRunInput {
+            model_selection: mock_selection(),
+            attachment_ids: Vec::new(),
+            notify_parent: false,
+            wake_depth: 0,
+            mode_ceiling: None,
+            verify_fix_depth: 0,
+            last_verify_signature: None,
+            verify_dead_ends: Vec::new(),
+            fallback_attempts: 0,
+        };
+        let (run, item) = store.enqueue_run(run, item, input.clone()).await.unwrap();
+        assert!(
+            store
+                .search_fts("freshneedle", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(
+            store
+                .update_queued_run(thread_id, run.id, "added freshneedle".into(), input.clone())
+                .await
+                .unwrap()
+        );
+        let hits = store.search_fts("freshneedle", 10).await.unwrap();
+        assert!(hits.iter().any(|hit| hit.item_id == Some(item.id)));
+
+        assert!(
+            store
+                .update_queued_run(thread_id, run.id, String::new(), input)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .search_fts("freshneedle", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_runs_removes_all_queued_inputs() {
+        let (store, thread_id) = fixture().await;
+        let input = QueuedRunInput {
+            model_selection: mock_selection(),
+            attachment_ids: Vec::new(),
+            notify_parent: false,
+            wake_depth: 0,
+            mode_ceiling: None,
+            verify_fix_depth: 0,
+            last_verify_signature: None,
+            verify_dead_ends: Vec::new(),
+            fallback_attempts: 0,
+        };
+        let run_a = queued_run(thread_id);
+        let item_a = NewTurnItem {
+            thread_id,
+            run_id: run_a.id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: None,
+            payload: serde_json::json!({"text": "first"}),
+            searchable_text: None,
+        };
+        let (run_a, _) = store
+            .enqueue_run(run_a, item_a, input.clone())
+            .await
+            .unwrap();
+        let run_b = queued_run(thread_id);
+        let item_b = NewTurnItem {
+            thread_id,
+            run_id: run_b.id,
+            kind: t3_core::TurnItemKind::UserMessage,
+            summary: None,
+            payload: serde_json::json!({"text": "second"}),
+            searchable_text: None,
+        };
+        let (run_b, _) = store.enqueue_run(run_b, item_b, input).await.unwrap();
+
+        let cancelled = store.cancel_queued_runs(thread_id).await.unwrap();
+        assert_eq!(cancelled.len(), 2);
+        assert!(cancelled.contains(&run_a.id));
+        assert!(cancelled.contains(&run_b.id));
+        assert!(store.list_queued_runs(thread_id).await.unwrap().is_empty());
+        let remaining_inputs: i64 = store
+            .with_reader(|connection| {
+                connection
+                    .query_row("SELECT count(*) FROM queued_run_inputs", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining_inputs, 0);
     }
 }
