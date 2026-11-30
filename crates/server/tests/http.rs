@@ -537,6 +537,124 @@ async fn create_parent(app: &Router, workspace: &Path) -> Uuid {
 }
 
 #[tokio::test]
+async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
+    let tmp = TempDir::new();
+    let state = tmp.state(AuthConfig::LocalOnly);
+    let config = state.config.clone();
+    let store = state.store.clone();
+    let app = router(state);
+    let thread_id = create_parent(&app, &tmp.0).await;
+    let thread = store.get_thread(thread_id).await.unwrap();
+    let board = store.ensure_swarm_board(thread.clone()).await.unwrap();
+    let run_id = Uuid::new_v4();
+    store
+        .create_run(Run {
+            id: run_id,
+            thread_id,
+            ordinal: 1,
+            provider: ProviderId::Mock,
+            model: "legacy-model".into(),
+            effort: None,
+            status: RunStatus::Completed,
+            prompt: "legacy fixture".into(),
+            provider_session_id: Some("legacy-session".into()),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: Some(1),
+            error_message: None,
+            started_at: chrono::Utc::now(),
+            completed_at: Some(chrono::Utc::now()),
+        })
+        .await
+        .unwrap();
+
+    // Model a database and settings file written before the provider was removed.
+    let db = rusqlite::Connection::open(config.db_path()).unwrap();
+    db.execute(
+        "UPDATE threads SET model_selection = ?2 WHERE id = ?1",
+        rusqlite::params![
+            thread_id.to_string(),
+            r#"{"provider":"antigravity","model":"legacy-model"}"#
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE runs SET provider = ?2 WHERE id = ?1",
+        rusqlite::params![run_id.to_string(), r#""antigravity""#],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE swarm_members SET provider = ?2 WHERE board_id = ?1",
+        rusqlite::params![board.board_id.to_string(), r#""antigravity""#],
+    )
+    .unwrap();
+    drop(db);
+    std::fs::write(
+        config.runtime_settings_path(),
+        r#"{"default_model":{"provider":"antigravity","model":"legacy-model"},"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,
+    ).unwrap();
+
+    drop(app);
+    drop(store);
+    let state = ServerState::new(
+        ServerConfig {
+            data_dir: config.data_dir.clone(),
+            enabled_providers: vec![ProviderId::Mock],
+            auth: AuthConfig::LocalOnly,
+            ..Default::default()
+        },
+        "http://127.0.0.1:3774".into(),
+    )
+    .unwrap();
+    state.store.get_thread(thread_id).await.unwrap();
+    state.store.list_runs(thread_id).await.unwrap();
+    let restarted = router(state);
+    assert_eq!(
+        status(&restarted, "/healthz", LOCAL, &[]).await,
+        StatusCode::OK
+    );
+    let list = json_req(&restarted, Method::GET, "/api/threads", None).await;
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|thread| thread["id"] == thread_id.to_string())
+    );
+    let detail = json_req(
+        &restarted,
+        Method::GET,
+        &format!("/api/threads/{thread_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        detail["thread"]["model_selection"]["provider"],
+        "antigravity"
+    );
+    assert_eq!(detail["runs"][0]["provider"], "antigravity");
+    let stats = json_req(&restarted, Method::GET, "/api/stats/orch", None).await;
+    assert!(!stats.as_array().unwrap().is_empty());
+    let board = json_req(
+        &restarted,
+        Method::GET,
+        &format!("/api/threads/{thread_id}/swarm"),
+        None,
+    )
+    .await;
+    assert_eq!(board["members"][0]["provider"], "antigravity");
+    assert!(
+        board["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|member| member["provider"] == "antigravity")
+    );
+}
+
+#[tokio::test]
 async fn rest_delegation_respects_runtime_and_plan_permissions() {
     let tmp = TempDir::new();
     let state = tmp.state(AuthConfig::LocalOnly);
