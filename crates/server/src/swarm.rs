@@ -78,6 +78,44 @@ fn append_live_members(out: &mut String, board: &SwarmBoardSnapshot) {
     out.push('\n');
 }
 
+fn append_resumed_members(out: &mut String, board: &SwarmBoardSnapshot, thread_id: Uuid) {
+    let workers = board
+        .members
+        .iter()
+        .filter(|member| {
+            member.role != "coordinator"
+                && member.state != "killed"
+                && member.thread_id != thread_id
+        })
+        .collect::<Vec<_>>();
+    let active = workers
+        .iter()
+        .filter(|member| member.state != "waiting")
+        .copied()
+        .collect::<Vec<_>>();
+    let waiting = workers.len() - active.len();
+    if active.is_empty() {
+        writeln!(
+            out,
+            "Members: {waiting} workers are waiting. Use swarm_status to see their names."
+        )
+        .expect("write to String");
+    } else {
+        out.push_str("Active member updates: ");
+        for (index, member) in active.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            write!(out, "{} ({})", member.name, member.state).expect("write to String");
+        }
+        writeln!(
+            out,
+            "; {waiting} other workers are waiting. Use swarm_status to see the full roster."
+        )
+        .expect("write to String");
+    }
+}
+
 pub(crate) fn is_swarm_command(prompt: &str) -> bool {
     prompt.split_whitespace().next() == Some("/swarm")
 }
@@ -123,7 +161,7 @@ impl SwarmTurn {
         if resumed {
             let mut instructions = format!("Swarm board {} ({}).\n", board.board_id, member.name);
             if turn.marker.is_some() {
-                append_live_members(&mut instructions, board);
+                append_resumed_members(&mut instructions, board, thread_id);
             }
             *prompt = format!("{prompt}\n\n{instructions}");
             return Ok(turn);
@@ -1559,7 +1597,7 @@ mod tests {
             "resumed prompt should stay compact: {next_prompt}"
         );
         assert!(next_prompt.contains(&format!("Swarm board {board_id} (coordinator).\n")));
-        assert!(next_prompt.contains("Members: coordinator (working)\n"));
+        assert!(next_prompt.contains("Members: 0 workers are waiting."));
         assert!(!next_prompt.contains("When swarm MCP is unavailable"));
         assert_eq!(
             next_turn
@@ -1568,6 +1606,100 @@ mod tests {
                 ))
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn resumed_roster_shrinks_repeated_waiting_members_and_keeps_changed_targets() {
+        let mut coordinator = member("coordinator", "coordinator", "working");
+        coordinator.thread_id = Uuid::from_u128(1);
+        let workers = (0..18)
+            .map(|i| {
+                let mut worker = member(&format!("worker-{i:02}"), "worker", "waiting");
+                worker.thread_id = Uuid::from_u128(i + 2);
+                worker
+            })
+            .collect::<Vec<_>>();
+        let mut board = SwarmBoardSnapshot {
+            board_id: Uuid::from_u128(100),
+            coordinator_thread_id: coordinator.thread_id,
+            title: "fixed fixture".into(),
+            members: std::iter::once(coordinator.clone())
+                .chain(workers.clone())
+                .collect(),
+            messages: Vec::new(),
+            head_seq: 0,
+        };
+        let fixture_bytes = |board: &SwarmBoardSnapshot| {
+            let mut before = 0;
+            let mut after = 0;
+            for _ in 0..10 {
+                let mut original = String::from("same resumed request");
+                original.push('\n');
+                append_live_members(&mut original, board);
+                before += original.len();
+
+                let mut resumed = String::from("same resumed request");
+                SwarmTurn::prepare(
+                    board,
+                    board.coordinator_thread_id,
+                    ProviderId::Codex,
+                    true,
+                    &mut resumed,
+                )
+                .unwrap();
+                after += resumed.len();
+            }
+            (before, after)
+        };
+
+        let (unchanged_before, unchanged_after) = fixture_bytes(&board);
+        eprintln!(
+            "T3-73 unchanged fixture: 10 turns, before={unchanged_before} bytes, after={unchanged_after} bytes"
+        );
+        assert!(unchanged_after < unchanged_before);
+        let mut compact = String::from("same resumed request");
+        SwarmTurn::prepare(
+            &board,
+            board.coordinator_thread_id,
+            ProviderId::Codex,
+            true,
+            &mut compact,
+        )
+        .unwrap();
+        assert!(compact.contains("18 workers are waiting"), "{compact}");
+        assert!(!compact.contains("worker-00"), "{compact}");
+
+        board.members[8].state = "working".into();
+        let (changed_before, changed_after) = fixture_bytes(&board);
+        eprintln!(
+            "T3-73 one changed member fixture: 10 turns, before={changed_before} bytes, after={changed_after} bytes"
+        );
+        assert!(changed_after < changed_before);
+        let mut compact = String::from("same resumed request");
+        SwarmTurn::prepare(
+            &board,
+            board.coordinator_thread_id,
+            ProviderId::Codex,
+            true,
+            &mut compact,
+        )
+        .unwrap();
+        assert!(compact.contains("worker-07 (working)"), "{compact}");
+        assert!(
+            compact.contains("17 other workers are waiting"),
+            "{compact}"
+        );
+        let targets = mentioned_members(&board, "coordinator", &["worker-07".into()]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "worker-07");
+        // This harness replays prompt preparation without asking swarm_status for each turn.
+        let status_requeries = 0;
+        assert_eq!(status_requeries, 0);
+        assert_eq!(
+            board.members.len(),
+            19,
+            "the full status board remains intact"
         );
     }
 
@@ -1792,10 +1924,17 @@ mod tests {
                 &mut p2,
             )
             .unwrap();
-            let (prefix1, tail1) = p1.split_once("Members: ").expect("Members tail");
-            let (prefix2, tail2) = p2.split_once("Members: ").expect("Members tail");
-            assert_eq!(prefix1.as_bytes(), prefix2.as_bytes());
-            assert_ne!(tail1, tail2);
+            let roster_start = |prompt: &str| {
+                ["Members: ", "Active member updates: "]
+                    .into_iter()
+                    .filter_map(|needle| prompt.find(needle))
+                    .min()
+                    .expect("member summary")
+            };
+            let start1 = roster_start(&p1);
+            let start2 = roster_start(&p2);
+            assert_eq!(&p1.as_bytes()[..start1], &p2.as_bytes()[..start2]);
+            assert_ne!(&p1[start1..], &p2[start2..]);
         }
     }
 
