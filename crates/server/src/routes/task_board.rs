@@ -140,7 +140,7 @@ mod tests {
         let count = temp.0.join("count");
         let helper = temp.0.join("helper.sh");
         fs::write(&helper, format!(
-            "#!/bin/sh\nprintf x >> '{}'\nsleep 0.2\nprintf '%s' '{{\"url\":\"https://drive.google.com/board\",\"cards\":[]}}'\n",
+            "#!/bin/sh\nprintf x >> '{}'\nsleep 0.2\nprintf '%s' '{{\"url\":\"https://github.com/example/board/issues\",\"cards\":[]}}'\n",
             count.display()
         )).unwrap();
         let mut permissions = fs::metadata(&helper).unwrap().permissions();
