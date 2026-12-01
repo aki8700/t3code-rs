@@ -17,10 +17,14 @@ pub enum CoreError {
     NotFound(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("provider error: {0}")]
     Provider(String),
+    #[error("provider unavailable: {0}")]
+    ProviderUnavailable(String),
     #[error("git error: {0}")]
     Git(String),
     #[error("auth error: {0}")]

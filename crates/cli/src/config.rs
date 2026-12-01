@@ -1,6 +1,6 @@
 use crate::{
-    CliResult,
     args::{AuthMode, ServeArgs},
+    error::{CliError, CliResult},
 };
 use std::{
     fs,
@@ -95,13 +95,13 @@ pub(super) fn read_config(path: Option<&Path>) -> CliResult<ServerConfig> {
     };
     let mut config = toml::Value::try_from(defaults)?;
     let text = std::fs::read_to_string(path)?;
-    let provided = text
-        .parse::<toml::Value>()
-        .map_err(|_| format!("invalid TOML configuration in {}", path.display()))?;
+    let provided = text.parse::<toml::Value>().map_err(|_| {
+        CliError::Config(format!("invalid TOML configuration in {}", path.display()))
+    })?;
     merge(&mut config, provided);
     config
         .try_into()
-        .map_err(|_| format!("invalid server settings in {}", path.display()).into())
+        .map_err(|_| CliError::Config(format!("invalid server settings in {}", path.display())))
 }
 
 pub(super) fn merge(base: &mut toml::Value, overlay: toml::Value) {
@@ -139,7 +139,9 @@ pub(super) fn legacy_source(from: Option<PathBuf>, destination: &Path) -> CliRes
             same_path || (source.dev(), source.ino()) == (destination.dev(), destination.ino())
         };
         if same_path {
-            return Err("source and destination databases must differ".into());
+            return Err(CliError::Config(
+                "source and destination databases must differ".into(),
+            ));
         }
     }
     Ok(source)

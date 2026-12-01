@@ -546,26 +546,27 @@ async fn failed_swarm_text_action_is_reported_to_the_coordinator() {
 #[tokio::test]
 async fn repeated_failing_swarm_action_stops_at_the_wake_depth_limit() {
     let tmp = TempDir::new();
-    let (app, id) = swarm_text_action_fixture(&tmp, u32::MAX).await;
+    let (app, id, mut events) = swarm_text_action_fixture_with_events(&tmp, u32::MAX).await;
     start_swarm(&app, id).await;
-    wait_for_runs(&app, id, 2).await;
-    let mut last = 0;
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let calls: u32 = std::fs::read_to_string(tmp.0.join("calls"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        if calls == last && calls > 1 {
-            break;
-        }
-        last = calls;
-    }
-    if !(2..=10).contains(&last) {
-        let detail = json_req(&app, Method::GET, &format!("/api/threads/{id}"), None).await;
-        panic!("coordinator woken {last} times; runs={}", detail["runs"]);
-    }
+    wait_for_swarm_message(
+        &app,
+        &mut events,
+        id,
+        "wake depth limit",
+        Duration::from_secs(15),
+    )
+    .await;
+    let detail = wait_for_runs_settled(&app, &mut events, id, 2).await;
+    let calls: u32 = std::fs::read_to_string(tmp.0.join("calls"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        (2..=10).contains(&calls),
+        "coordinator woken {calls} times; runs={}",
+        detail["runs"]
+    );
 }
 
 // A coordinator that keeps re-waking a worker which never reports must stop at the
@@ -573,9 +574,7 @@ async fn repeated_failing_swarm_action_stops_at_the_wake_depth_limit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn silent_worker_retry_loop_stops_at_the_wake_depth_limit_and_says_so() {
-    let tmp = TempDir::new();
-    let (app, id) = swarm_fixture(
-        &tmp,
+    let (mut test_app, id) = TestApp::with_claude_script(
         r#"#!/bin/sh
 IFS= read -r prompt
 echo x >> calls
@@ -594,15 +593,25 @@ printf '{"type":"result","subtype":"success","result":"%s"}\n' "$text"
 "#,
     )
     .await;
-    start_swarm(&app, id).await;
-    let calls = settled_calls(&tmp).await;
-    assert!((3..=10).contains(&calls), "providers ran {calls} times");
-    let messages = mcp_tool(
-        &app,
-        "swarm_read_board",
-        json!({"thread_id":id,"since_seq":0,"limit":200}),
+    start_swarm(&test_app.app, id).await;
+    wait_for_swarm_message(
+        &test_app.app,
+        &mut test_app.events,
+        id,
+        "wake depth limit",
+        Duration::from_secs(15),
     )
     .await;
+    wait_for_runs_settled(&test_app.app, &mut test_app.events, id, 2).await;
+    let calls = std::fs::read_to_string(test_app.dir.0.join("calls"))
+        .map_or(0, |calls| calls.lines().count());
+    assert!((3..=10).contains(&calls), "providers ran {calls} times");
+    let messages = test_app
+        .mcp_tool(
+            "swarm_read_board",
+            json!({"thread_id":id,"since_seq":0,"limit":200}),
+        )
+        .await;
     let held = messages
         .as_array()
         .unwrap()
@@ -791,46 +800,46 @@ printf '{"type":"result","subtype":"success","result":"noted"}\n'
 #[cfg(unix)]
 #[tokio::test]
 async fn wake_queued_behind_a_running_wake_skips_its_posts() {
-    let tmp = TempDir::new();
-    let (app, id) = swarm_fixture(
-        &tmp,
+    let wait_release = shell_wait_for_file("release-first-wake");
+    let script = format!(
         r#"#!/bin/sh
 IFS= read -r prompt
-case "$prompt" in *"first"*) sleep 1 ;; esac
-printf '{"type":"result","subtype":"success","result":"noted"}\n'
-"#,
-    )
-    .await;
-    start_swarm(&app, id).await;
-    wait_for_runs(&app, id, 1).await;
-    let worker = mcp_tool(
-        &app,
-        "swarm_add_worker",
-        json!({
-            "thread_id":id,"name":"w1","brief":"check","provider":"mock","model":"mock",
-        }),
-    )
-    .await;
-    for text in ["@coordinator first", "@coordinator second"] {
-        mcp_tool(
-            &app,
-            "swarm_post_message",
-            json!({"thread_id":worker["thread_id"],"text":text}),
+case "$prompt" in *"first"*) touch first-wake-started; {wait_release} ;; esac
+printf '{{"type":"result","subtype":"success","result":"noted"}}\n'
+"#
+    );
+    let (mut test_app, id) = TestApp::with_claude_script(&script).await;
+    start_swarm(&test_app.app, id).await;
+    wait_for_runs_settled(&test_app.app, &mut test_app.events, id, 1).await;
+    let worker = test_app
+        .mcp_tool(
+            "swarm_add_worker",
+            json!({
+                "thread_id":id,"name":"w1","brief":"check","provider":"mock","model":"mock",
+            }),
         )
         .await;
-    }
-    let detail = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let detail = wait_for_runs(&app, id, 3).await;
-            if detail["runs"][2]["status"] == "completed" {
-                return detail;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("queued wake did not complete");
+    test_app
+        .mcp_tool(
+            "swarm_post_message",
+            json!({"thread_id":worker["thread_id"],"text":"@coordinator first"}),
+        )
+        .await;
+    wait_for_file(
+        &test_app.dir.0.join("first-wake-started"),
+        Duration::from_secs(5),
+    )
+    .await;
+    test_app
+        .mcp_tool(
+            "swarm_post_message",
+            json!({"thread_id":worker["thread_id"],"text":"@coordinator second"}),
+        )
+        .await;
+    std::fs::write(test_app.dir.0.join("release-first-wake"), "ready").unwrap();
+    let detail = wait_for_runs_settled(&test_app.app, &mut test_app.events, id, 3).await;
     assert_eq!(detail["runs"][1]["status"], "completed");
+    assert_eq!(detail["runs"][2]["status"], "completed");
     let prompt = detail["runs"][2]["prompt"].as_str().unwrap();
     assert!(
         prompt.contains("second") && !prompt.contains("first"),
@@ -1112,9 +1121,8 @@ printf '{"type":"result","subtype":"success","result":"noted"}\n'
 #[cfg(unix)]
 #[tokio::test]
 async fn repeated_failed_first_batch_does_not_redeliver_more_than_once() {
-    let tmp = TempDir::new();
-    let (app, id) = swarm_fixture(
-        &tmp,
+    let wait_release = shell_wait_for_file("release-wake");
+    let script = format!(
         r#"#!/bin/sh
 IFS= read -r prompt
 echo x >> calls
@@ -1123,46 +1131,46 @@ case "$prompt" in
     echo x >> wake_calls
     if [ "$(wc -l < wake_calls)" -eq 1 ]; then
       touch first-wake-started
-      while [ ! -f release-wake ]; do sleep 0.01; done
+      {wait_release}
     fi
     echo boom >&2; exit 1 ;;
 esac
-printf '{"type":"result","subtype":"success","result":"noted"}\n'
-"#,
-    )
-    .await;
-    start_swarm(&app, id).await;
-    wait_for_runs(&app, id, 1).await;
-    let worker = mcp_tool(
-        &app,
-        "swarm_add_worker",
-        json!({"thread_id":id,"name":"w1","brief":"check","provider":"mock","model":"mock"}),
-    )
-    .await;
-    mcp_tool(
-        &app,
-        "swarm_post_message",
-        json!({"thread_id":worker["thread_id"],"text":"@coordinator post-0"}),
-    )
-    .await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !tmp.0.join("first-wake-started").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("first wake did not start");
-    for index in 1..20 {
-        mcp_tool(
-            &app,
-            "swarm_post_message",
-            json!({"thread_id":worker["thread_id"],"text":format!("@coordinator post-{index}")}),
+printf '{{"type":"result","subtype":"success","result":"noted"}}\n'
+"#
+    );
+    let (mut test_app, id) = TestApp::with_claude_script(&script).await;
+    start_swarm(&test_app.app, id).await;
+    wait_for_runs_settled(&test_app.app, &mut test_app.events, id, 1).await;
+    let worker = test_app
+        .mcp_tool(
+            "swarm_add_worker",
+            json!({"thread_id":id,"name":"w1","brief":"check","provider":"mock","model":"mock"}),
         )
         .await;
+    test_app
+        .mcp_tool(
+            "swarm_post_message",
+            json!({"thread_id":worker["thread_id"],"text":"@coordinator post-0"}),
+        )
+        .await;
+    wait_for_file(
+        &test_app.dir.0.join("first-wake-started"),
+        Duration::from_secs(5),
+    )
+    .await;
+    for index in 1..20 {
+        test_app
+            .mcp_tool(
+                "swarm_post_message",
+                json!({"thread_id":worker["thread_id"],"text":format!("@coordinator post-{index}")}),
+            )
+            .await;
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let detail = json_req(&app, Method::GET, &format!("/api/threads/{id}"), None).await;
+            let detail = test_app
+                .json(Method::GET, &format!("/api/threads/{id}"), None)
+                .await;
             let queued = detail["runs"]
                 .as_array()
                 .unwrap()
@@ -1183,13 +1191,15 @@ printf '{"type":"result","subtype":"success","result":"noted"}\n'
     })
     .await
     .expect("multiple wake batches were not queued");
-    std::fs::write(tmp.0.join("release-wake"), "ready").unwrap();
-    let calls = settled_calls(&tmp).await;
+    std::fs::write(test_app.dir.0.join("release-wake"), "ready").unwrap();
+    wait_for_runs_settled(&test_app.app, &mut test_app.events, id, 3).await;
+    let calls = std::fs::read_to_string(test_app.dir.0.join("calls"))
+        .map_or(0, |calls| calls.lines().count());
     assert!(
         calls <= 4,
         "failed multi-batch wakes caused {calls} provider calls"
     );
-    let wake_calls = std::fs::read_to_string(tmp.0.join("wake_calls")).unwrap();
+    let wake_calls = std::fs::read_to_string(test_app.dir.0.join("wake_calls")).unwrap();
     assert!(wake_calls.lines().count() <= 6, "{wake_calls}");
 }
 
@@ -1231,9 +1241,7 @@ async fn oversized_swarm_post_error_says_to_pass_a_file_reference() {
 #[cfg(unix)]
 #[tokio::test]
 async fn worker_limit_holds_the_same_provider_coordinator_before_waking_it() {
-    let tmp = TempDir::new();
-    let (app, id) = swarm_fixture(
-        &tmp,
+    let (mut test_app, id) = TestApp::with_claude_script(
         r#"#!/bin/sh
 IFS= read -r prompt
 echo x >> calls
@@ -1249,15 +1257,23 @@ esac
 "#,
     )
     .await;
-    start_swarm(&app, id).await;
-    assert_eq!(
-        settled_calls(&tmp).await,
-        2,
-        "the woken coordinator ran into the limit"
-    );
-    let detail = wait_for_runs(&app, id, 2).await;
+    start_swarm(&test_app.app, id).await;
+    wait_for_ws_event(&mut test_app.events, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            WsServerMessage::ThreadStatusChanged {
+                thread_id,
+                status: ThreadStatus::RateLimited,
+            } if *thread_id != id
+        )
+    })
+    .await;
+    let detail = wait_for_runs(&test_app.app, id, 2).await;
     let runs = detail["runs"].as_array().unwrap();
     assert_eq!(runs[1]["status"], "queued", "{}", runs[1]);
+    let calls = std::fs::read_to_string(test_app.dir.0.join("calls"))
+        .map_or(0, |calls| calls.lines().count());
+    assert_eq!(calls, 2, "the woken coordinator ran into the limit");
 }
 
 #[cfg(unix)]

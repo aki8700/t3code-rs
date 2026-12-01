@@ -40,7 +40,7 @@ impl McpTokens {
         );
         self.0
             .write()
-            .expect("MCP token lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(token.clone(), run);
         Ok(RunMcpToken {
             registry: self.clone(),
@@ -51,7 +51,7 @@ impl McpTokens {
     pub(crate) fn revoke_run(&self, id: Uuid) {
         self.0
             .write()
-            .expect("MCP token lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|_, run| run.run_id != id);
     }
 }
@@ -66,7 +66,7 @@ impl Drop for RunMcpToken {
         self.registry
             .0
             .write()
-            .expect("MCP token lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.token);
     }
 }
@@ -167,9 +167,7 @@ impl AuthLayer {
                     || (uri.path() == "/ws"
                         && uri.query().is_some_and(|query| {
                             // Use the same percent-decoding rules as the browser.
-                            let mut parsed = Url::parse("http://localhost").expect("literal URL");
-                            parsed.set_query(Some(query));
-                            parsed.query_pairs().any(|(name, value)| {
+                            url::form_urlencoded::parse(query.as_bytes()).any(|(name, value)| {
                                 name == "token" && matches_token(Some(&value), token)
                             })
                         }))
@@ -494,6 +492,28 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn mcp_tokens_recover_from_poisoned_lock_without_panicking() {
+        let tokens = McpTokens::default();
+        let poisoned = tokens.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = poisoned.0.write().unwrap();
+            panic!("poison mcp token lock");
+        }));
+
+        let run_id = Uuid::new_v4();
+        let token = tokens
+            .register(ActiveMcpToken {
+                thread_id: Uuid::new_v4(),
+                run_id,
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Plan,
+            })
+            .unwrap();
+        tokens.revoke_run(run_id);
+        drop(token);
+    }
+
     #[tokio::test]
     async fn internal_token_only_opens_mcp_for_loopback_peers() {
         let config = ServerConfig {
@@ -625,6 +645,11 @@ mod tests {
         )
         .await
         .unwrap();
+        state
+            .coordinator
+            .set_thread_mcp_settings(caller.id, Some(t3_core::McpToolProfile::Orchestrator), None)
+            .await
+            .unwrap();
         let same_project = create(
             project_a.id,
             RuntimeMode::FullAccess,
