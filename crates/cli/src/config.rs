@@ -27,7 +27,7 @@ impl ServeArgs {
             AuthConfig::CloudflareAccess { .. } => AuthMode::CloudflareAccess,
         });
         cfg.auth = match (mode, cfg.auth) {
-            (AuthMode::LocalOnly, _) => AuthMode::LocalOnly,
+            (AuthMode::LocalOnly, _) => AuthConfig::LocalOnly,
             (AuthMode::Bearer, existing) => {
                 let token = self
                     .bearer_token
