@@ -63,7 +63,7 @@ impl SqliteStore {
     }
 }
 
-fn open_legacy_source(path: &Path) -> CoreResult<Connection> {
+pub(super) fn open_legacy_source(path: &Path) -> CoreResult<Connection> {
     let path = fs::canonicalize(path).map_err(storage_error)?;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");

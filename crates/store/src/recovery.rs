@@ -108,7 +108,9 @@ impl SqliteStore {
     /// those that ended rate limited, keep their status.
     pub fn recover_interrupted_runs(&self) -> CoreResult<RecoveredRuns> {
         let mut connection = lock_connection(&self.connections.writer)?;
-        let transaction = connection.transaction().map_err(storage_error)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
         let now = timestamp(Utc::now());
         let in_flight = query_all(
             &transaction,
@@ -172,6 +174,12 @@ impl SqliteStore {
                 transaction
                     .execute(
                         "DELETE FROM queued_run_inputs WHERE run_id = ?1",
+                        [run_id.to_string()],
+                    )
+                    .map_err(storage_error)?;
+                transaction
+                    .execute(
+                        "DELETE FROM swarm_wake_deliveries WHERE run_id = ?1",
                         [run_id.to_string()],
                     )
                     .map_err(storage_error)?;

@@ -243,7 +243,16 @@ impl RunCoordinator {
     }
 
     fn wake_depth(&self, id: Uuid) -> u8 {
-        self.active().get(&id).map_or(0, |run| run.wake_depth)
+        let active_depth = self.active().get(&id).map_or(0, |run| run.wake_depth);
+        let persisted_depth = self
+            .deliveries()
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|delivery| delivery.wake_depth)
+            .max()
+            .unwrap_or(0);
+        active_depth.max(persisted_depth)
     }
 
     pub(crate) async fn ensure_board(&self, thread: &Thread) -> CoreResult<()> {
@@ -319,6 +328,7 @@ impl RunCoordinator {
                 "swarm name is already in use".into(),
             ));
         }
+        let _ = self.ensure_deliveries_loaded(caller_id).await;
         let depth = self.wake_depth(caller_id);
         if depth >= MAX_WAKE_DEPTH {
             return Err(CoreError::InvalidArgument(
@@ -481,6 +491,7 @@ impl RunCoordinator {
     ) -> CoreResult<(SwarmBoardSnapshot, SwarmPostResult)> {
         let _board = self.lock_board(caller_id).await?;
         let guard = self.lock_thread(caller_id).await;
+        let _ = self.ensure_deliveries_loaded(caller_id).await;
         let depth = self.wake_depth(caller_id);
         self.post_locked(
             &guard,
@@ -741,6 +752,47 @@ impl RunCoordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(crate) fn clear_wake_delivery_cache(&self, thread_id: Uuid, run_id: Uuid) {
+        let mut deliveries = self.deliveries();
+        if let Some(list) = deliveries.get_mut(&thread_id) {
+            list.retain(|delivery| delivery.run_id != run_id);
+            if list.is_empty() {
+                deliveries.remove(&thread_id);
+            }
+        }
+    }
+
+    pub(crate) async fn discard_wake_delivery(&self, thread_id: Uuid, run_id: Uuid) {
+        let _ = self.ensure_deliveries_loaded(thread_id).await;
+        let remaining_rows = {
+            let mut deliveries = self.deliveries();
+            let Some(list) = deliveries.get_mut(&thread_id) else {
+                return;
+            };
+            let before = list.len();
+            list.retain(|delivery| delivery.run_id != run_id);
+            if list.len() == before {
+                return;
+            }
+            let remaining_rows: Vec<SwarmWakeDeliveryRow> = list
+                .iter()
+                .map(|delivery| delivery.to_row(thread_id))
+                .collect();
+            if list.is_empty() {
+                deliveries.remove(&thread_id);
+            }
+            remaining_rows
+        };
+        if let Err(error) = self
+            .0
+            .store
+            .replace_swarm_wake_deliveries(thread_id, remaining_rows)
+            .await
+        {
+            tracing::warn!(%error, %thread_id, %run_id, "Could not clear swarm wake delivery");
+        }
+    }
+
     async fn ensure_deliveries_loaded(&self, thread_id: Uuid) -> CoreResult<()> {
         let needs_load = {
             let deliveries = self.deliveries();
@@ -753,7 +805,30 @@ impl RunCoordinator {
         if rows.is_empty() {
             return Ok(());
         }
-        let loaded: Vec<WakeDelivery> = rows.into_iter().map(WakeDelivery::from_row).collect();
+        let active_run_id = self.active().get(&thread_id).map(|run| run.id);
+        let queued_run_ids: std::collections::HashSet<Uuid> = self
+            .0
+            .store
+            .list_queued_runs(thread_id)
+            .await?
+            .into_iter()
+            .map(|run| run.id)
+            .collect();
+        let live_rows: Vec<SwarmWakeDeliveryRow> = rows
+            .iter()
+            .filter(|row| Some(row.run_id) == active_run_id || queued_run_ids.contains(&row.run_id))
+            .cloned()
+            .collect();
+        if live_rows.len() != rows.len() {
+            self.0
+                .store
+                .replace_swarm_wake_deliveries(thread_id, live_rows.clone())
+                .await?;
+        }
+        if live_rows.is_empty() {
+            return Ok(());
+        }
+        let loaded: Vec<WakeDelivery> = live_rows.into_iter().map(WakeDelivery::from_row).collect();
         let mut deliveries = self.deliveries();
         let entry = deliveries.entry(thread_id).or_default();
         if entry.is_empty() {
@@ -949,6 +1024,9 @@ impl RunCoordinator {
     /// for `run_id`, so a coordinator waiting on that worker cannot stall forever. The notice is
     /// a follow-up queued on the coordinator, so an in-progress
     /// coordinator turn finishes first and then picks it up.
+    ///
+    /// Callers must acquire `board_locks` for the board before locking `thread_id` (and must not
+    /// re-enter `lock_board` here while holding `guard`).
     pub(crate) async fn notify_worker_ended_silently(
         &self,
         guard: &ThreadGuard,
@@ -1001,6 +1079,8 @@ impl RunCoordinator {
         // The ended run is still registered, so a coordinator that keeps re-waking a
         // silent worker accumulates depth even though it is idle between its turns.
         let coordinator = board.coordinator_thread_id;
+        let _ = self.ensure_deliveries_loaded(thread_id).await;
+        let _ = self.ensure_deliveries_loaded(coordinator).await;
         let depth = self.wake_depth(thread_id).max(self.wake_depth(coordinator));
         self.post_locked(
             guard,
@@ -1160,18 +1240,25 @@ impl RunCoordinator {
                 }
             };
             if let Some(text) = note {
-                let posted = coordinator
-                    .0
-                    .store
-                    .append_swarm_message(board_id, "system".into(), text, Vec::new())
+                coordinator
+                    .post_cleanup_note(board_id, thread_id, text)
                     .await;
-                if posted.is_ok()
-                    && let Ok(board) = coordinator.require_board(thread_id).await
-                {
-                    coordinator.emit_board(&board);
-                }
             }
         });
+    }
+
+    async fn post_cleanup_note(&self, board_id: Uuid, thread_id: Uuid, text: String) {
+        let _board = self.0.board_locks.get(board_id).write_owned().await;
+        let posted = self
+            .0
+            .store
+            .append_swarm_message(board_id, "system".into(), text, Vec::new())
+            .await;
+        if posted.is_ok()
+            && let Ok(board) = self.require_board(thread_id).await
+        {
+            self.emit_board(&board);
+        }
     }
 
     /// Returns a board note when the worktree was snapshotted or had to be kept.
@@ -1235,9 +1322,12 @@ impl RunCoordinator {
                     } else {
                         "Ask the sender for one shortened resend through a regular mention."
                     };
+                    let preview = sanitize_partial_summary(&text)
+                        .map(|summary| format!(" preview: {summary}"))
+                        .unwrap_or_default();
                     let _ = writeln!(
                         failures,
-                        "- swarm_post_message: sender {sender}, run {run_id}, {} UTF-8 bytes (limit {MAX_MESSAGE_BYTES}). The original response is in the sender's thread. {resend}",
+                        "- swarm_post_message: sender {sender}, run {run_id}, {} UTF-8 bytes (limit {MAX_MESSAGE_BYTES}). The original response is in the sender's thread. {resend}{preview}",
                         text.len()
                     );
                     continue;
@@ -1976,5 +2066,272 @@ mod tests {
         assert!(!msg.contains("@worker-2"));
         assert!(msg.len() <= MAX_MESSAGE_BYTES);
         validate_text(&msg).unwrap();
+    }
+
+    struct SwarmTestDir(std::path::PathBuf);
+
+    impl SwarmTestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("t3-swarm-test-{}", Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for SwarmTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_server_config(dir: &std::path::Path) -> ServerConfig {
+        ServerConfig {
+            data_dir: dir.join("server"),
+            port: 0,
+            enabled_providers: vec![ProviderId::Mock],
+            ..ServerConfig::default()
+        }
+    }
+
+    async fn setup_swarm_pair(
+        state: &crate::ServerState,
+        workspace: &std::path::Path,
+    ) -> (Thread, Thread, Uuid) {
+        let project = state
+            .store
+            .create_project("Swarm test".into(), workspace.to_path_buf())
+            .await
+            .unwrap();
+        let selection = ModelSelection {
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            ..ModelSelection::default()
+        };
+        let now = Utc::now();
+        let coordinator = state
+            .store
+            .create_thread(Thread {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "coordinator".into(),
+                model_selection: selection.clone(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                status: ThreadStatus::Idle,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        state.coordinator.ensure_board(&coordinator).await.unwrap();
+        let board = state
+            .coordinator
+            .get_board(coordinator.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let worker = state
+            .store
+            .create_thread(Thread {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                parent_thread_id: Some(coordinator.id),
+                relationship: Some("swarm-worker".into()),
+                title: "coder".into(),
+                model_selection: selection.clone(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                status: ThreadStatus::Idle,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_swarm_member(SwarmMember {
+                board_id: board.board_id,
+                name: "coder".into(),
+                thread_id: worker.id,
+                provider: selection.provider,
+                model: selection.model,
+                effort: selection.effort,
+                state: "waiting".into(),
+                role: "worker".into(),
+                last_read_seq: board.head_seq,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        (coordinator, worker, board.board_id)
+    }
+
+    #[tokio::test]
+    async fn cancelled_max_depth_wake_does_not_suppress_wakes_after_restart() {
+        let dir = SwarmTestDir::new();
+        let config = test_server_config(&dir.0);
+        let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+        let (coordinator, _worker, _board_id) = setup_swarm_pair(&state, &dir.0).await;
+
+        let queued_run_id = Uuid::new_v4();
+        let now = Utc::now();
+        let selection = ModelSelection {
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            ..ModelSelection::default()
+        };
+        state
+            .store
+            .enqueue_run(
+                Run {
+                    id: queued_run_id,
+                    thread_id: coordinator.id,
+                    ordinal: 1,
+                    provider: ProviderId::Mock,
+                    model: "mock".into(),
+                    effort: None,
+                    status: RunStatus::Queued,
+                    prompt: "queued max-depth wake".into(),
+                    provider_session_id: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                    reasoning_tokens: None,
+                    duration_ms: None,
+                    error_message: None,
+                    started_at: now,
+                    completed_at: None,
+                },
+                NewTurnItem {
+                    thread_id: coordinator.id,
+                    run_id: queued_run_id,
+                    kind: TurnItemKind::UserMessage,
+                    summary: None,
+                    payload: serde_json::json!({"text": "queued max-depth wake"}),
+                    searchable_text: None,
+                },
+                t3_store::QueuedRunInput {
+                    model_selection: selection,
+                    attachment_ids: Vec::new(),
+                    notify_parent: false,
+                    wake_depth: MAX_WAKE_DEPTH,
+                    mode_ceiling: None,
+                    verify_fix_depth: 0,
+                    last_verify_signature: None,
+                    verify_dead_ends: Vec::new(),
+                    fallback_attempts: 0,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .coordinator
+            .record_delivery(
+                coordinator.id,
+                WakeDelivery {
+                    run_id: queued_run_id,
+                    from: 0,
+                    to: 1,
+                    redeliveries: 0,
+                    wake_depth: MAX_WAKE_DEPTH,
+                    mode_ceiling: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Interrupt cancels the queued wake while keeping the member alive.
+        state.coordinator.interrupt(coordinator.id).await.unwrap();
+        assert!(
+            state
+                .store
+                .list_swarm_wake_deliveries(coordinator.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(state);
+
+        // Restart with a fresh coordinator and store instance.
+        let restarted = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+        let (board, result) = restarted
+            .coordinator
+            .post_message_outcome(coordinator.id, None, "@coder please resume".into())
+            .await
+            .unwrap();
+        restarted.coordinator.interrupt_all().await;
+
+        assert_eq!(result.woken, vec!["coder".to_owned()]);
+        assert!(
+            !board
+                .messages
+                .iter()
+                .any(|message| message.text.contains("wake depth limit")),
+            "cancelled max-depth wake must not hold subsequent wakes: {:?}",
+            board.messages
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_persisted_max_depth_delivery_is_pruned_on_load_after_restart() {
+        let dir = SwarmTestDir::new();
+        let config = test_server_config(&dir.0);
+        let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+        let (coordinator, _worker, _board_id) = setup_swarm_pair(&state, &dir.0).await;
+
+        // Simulate a stale persisted row whose run is neither active nor queued.
+        state
+            .store
+            .upsert_swarm_wake_delivery(SwarmWakeDeliveryRow {
+                thread_id: coordinator.id,
+                run_id: Uuid::new_v4(),
+                from_seq: 0,
+                to_seq: 1,
+                redeliveries: 0,
+                wake_depth: MAX_WAKE_DEPTH,
+                mode_ceiling: None,
+            })
+            .await
+            .unwrap();
+        drop(state);
+
+        let restarted = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+        let (board, result) = restarted
+            .coordinator
+            .post_message_outcome(coordinator.id, None, "@coder please resume".into())
+            .await
+            .unwrap();
+        restarted.coordinator.interrupt_all().await;
+
+        assert_eq!(result.woken, vec!["coder".to_owned()]);
+        assert!(
+            !board
+                .messages
+                .iter()
+                .any(|message| message.text.contains("wake depth limit")),
+            "stale persisted delivery must be pruned on load: {:?}",
+            board.messages
+        );
+        assert!(
+            restarted
+                .store
+                .list_swarm_wake_deliveries(coordinator.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
