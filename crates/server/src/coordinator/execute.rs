@@ -232,7 +232,11 @@ impl RunCoordinator {
                         if out.cancelled {
                             verify_cancelled = true;
                         } else if out.timed_out || out.exit_code != Some(0) {
-                            let tail = redact_and_tail(&combined, 4_000);
+                            let redacted = redact_secrets(&combined);
+                            let tail = crate::verify::extract_diagnostic_excerpt(
+                                &redacted,
+                                crate::verify::VERIFY_LOG_MAX_CHARS,
+                            );
                             let signature = crate::verify::outcome_signature(
                                 out.exit_code,
                                 out.timed_out,

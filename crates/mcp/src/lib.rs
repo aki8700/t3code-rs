@@ -93,10 +93,22 @@ pub struct WorktreeOverlap {
     pub workers: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ThreadReadOptions {
+    pub limit: usize,
+    pub before_ordinal: Option<i64>,
+    pub item_id: Option<Uuid>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ThreadRead {
     pub thread: Thread,
     pub items: Vec<TurnItem>,
+    pub total_items: usize,
+    pub truncated: bool,
+    pub original_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_before_ordinal: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -255,7 +267,11 @@ pub trait OrchestratorBackend: Send + Sync {
         include_archived: bool,
         limit: usize,
     ) -> CoreResult<Vec<Thread>>;
-    async fn thread_read(&self, thread_id: Uuid, limit: usize) -> CoreResult<ThreadRead>;
+    async fn thread_read(
+        &self,
+        thread_id: Uuid,
+        options: ThreadReadOptions,
+    ) -> CoreResult<ThreadRead>;
     async fn thread_send(
         &self,
         thread_id: Uuid,
@@ -587,7 +603,18 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 let args: ReadArgs = decode(args)?;
                 let id = resolve_thread(args.thread_id, thread_id)?;
                 self.scoped_thread(id, caller).await?;
-                encode(backend.thread_read(id, args.limit).await?)
+                encode(
+                    backend
+                        .thread_read(
+                            id,
+                            ThreadReadOptions {
+                                limit: args.limit,
+                                before_ordinal: args.before_ordinal,
+                                item_id: args.item_id,
+                            },
+                        )
+                        .await?,
+                )
             }
             ToolId::ThreadSend => {
                 let args: SendArgs = decode(args)?;
@@ -722,6 +749,9 @@ fn empty_object() -> Value {
 fn default_limit() -> usize {
     50
 }
+fn default_thread_read_limit() -> usize {
+    20
+}
 fn default_swarm_limit() -> usize {
     20
 }
@@ -812,8 +842,12 @@ struct ListArgs {
 #[derive(Deserialize)]
 struct ReadArgs {
     thread_id: Option<Uuid>,
-    #[serde(default = "default_limit")]
+    #[serde(default = "default_thread_read_limit")]
     limit: usize,
+    #[serde(default)]
+    before_ordinal: Option<i64>,
+    #[serde(default)]
+    item_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]

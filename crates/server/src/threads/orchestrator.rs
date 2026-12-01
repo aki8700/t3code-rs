@@ -303,10 +303,64 @@ impl OrchestratorBackend for RunCoordinator {
             .await
     }
 
-    async fn thread_read(&self, thread_id: Uuid, limit: usize) -> CoreResult<ThreadRead> {
+    async fn thread_read(
+        &self,
+        thread_id: Uuid,
+        options: t3_mcp::ThreadReadOptions,
+    ) -> CoreResult<ThreadRead> {
         let thread = self.0.store.get_thread(thread_id).await?;
-        let items = self.recent_items(thread_id, limit.min(1000)).await?;
-        Ok(ThreadRead { thread, items })
+        if let Some(item_id) = options.item_id {
+            let (offset, total_items) = self
+                .sql(move |db| {
+                    let total: usize = db.query_row(
+                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
+                        [thread_id.to_string()],
+                        |row| row.get(0),
+                    )?;
+                    let ordinal: Option<i64> =
+                        rusqlite::OptionalExtension::optional(db.query_row(
+                            "SELECT ordinal FROM turn_items WHERE id = ?1 AND thread_id = ?2",
+                            rusqlite::params![item_id.to_string(), thread_id.to_string()],
+                            |row| row.get(0),
+                        ))?;
+                    let Some(ordinal) = ordinal else {
+                        return Ok((None, total));
+                    };
+                    let offset: usize = db.query_row(
+                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
+                        rusqlite::params![thread_id.to_string(), ordinal],
+                        |row| row.get(0),
+                    )?;
+                    Ok((Some(offset), total))
+                })
+                .await?;
+            let Some(offset) = offset else {
+                return Err(CoreError::NotFound("turn item".into()));
+            };
+            let items = self.0.store.list_turn_items(thread_id, 1, offset).await?;
+            let mut result = ThreadRead {
+                thread,
+                items,
+                total_items,
+                truncated: false,
+                original_bytes: 0,
+                next_before_ordinal: None,
+            };
+            result.original_bytes = serialized_json_len(&result)?;
+            return Ok(result);
+        }
+
+        let limit = if options.limit == 0 {
+            THREAD_READ_DEFAULT_LIMIT
+        } else {
+            options.limit.min(THREAD_READ_MAX_LIMIT)
+        };
+        let (items, has_more, total_items) = self
+            .0
+            .store
+            .list_turn_items_page(thread_id, limit, options.before_ordinal)
+            .await?;
+        pack_thread_read(thread, items, has_more, total_items, THREAD_READ_MAX_BYTES)
     }
 
     async fn thread_send(
@@ -334,4 +388,174 @@ impl OrchestratorBackend for RunCoordinator {
     async fn orch_stats(&self) -> CoreResult<Vec<OrchModelStat>> {
         crate::orchestration_stats(&self.0.cfg).await
     }
+}
+
+pub(crate) const THREAD_READ_MAX_BYTES: usize = 8_192;
+const THREAD_READ_DEFAULT_LIMIT: usize = 20;
+const THREAD_READ_MAX_LIMIT: usize = 100;
+const THREAD_READ_FIELD_MAX_CHARS: usize = 400;
+
+fn serialized_json_len(value: &ThreadRead) -> CoreResult<usize> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|error| CoreError::Internal(error.to_string()))
+}
+
+fn pack_thread_read(
+    thread: Thread,
+    items: Vec<t3_core::TurnItem>,
+    has_more: bool,
+    total_items: usize,
+    max_bytes: usize,
+) -> CoreResult<ThreadRead> {
+    let next_before = if has_more {
+        items.first().map(|item| item.ordinal)
+    } else {
+        None
+    };
+    let mut response = ThreadRead {
+        thread,
+        items,
+        total_items,
+        truncated: false,
+        original_bytes: 0,
+        next_before_ordinal: next_before,
+    };
+    let original_bytes = serialized_json_len(&response)?;
+    response.original_bytes = original_bytes;
+    if serialized_json_len(&response)? <= max_bytes {
+        return Ok(response);
+    }
+
+    response.truncated = true;
+    for item in &mut response.items {
+        compress_turn_item(item, THREAD_READ_FIELD_MAX_CHARS);
+    }
+    if serialized_json_len(&response)? <= max_bytes {
+        return Ok(response);
+    }
+
+    while response.items.len() > 1 && serialized_json_len(&response)? > max_bytes {
+        response.items.remove(0);
+        response.next_before_ordinal = response.items.first().map(|item| item.ordinal);
+    }
+    if serialized_json_len(&response)? <= max_bytes {
+        return Ok(response);
+    }
+
+    if let Some(last) = response.items.first_mut() {
+        last.summary = last.summary.as_deref().map(|s| truncate_head_tail(s, 80));
+        last.payload = serde_json::json!({
+            "truncated": true,
+            "item_id": last.id,
+            "hint": "refetch full payload with thread_read(item_id=...)"
+        });
+    }
+    if serialized_json_len(&response)? > max_bytes {
+        response.items.clear();
+    }
+    Ok(response)
+}
+
+fn compress_turn_item(item: &mut t3_core::TurnItem, max_field_chars: usize) {
+    if let Some(summary) = item.summary.as_deref()
+        && summary.chars().count() > 160
+    {
+        item.summary = Some(truncate_head_tail(summary, 160));
+    }
+    let item_id = item.id;
+    let payload = &mut item.payload;
+    match item.kind {
+        t3_core::TurnItemKind::CommandExecution => {
+            if let Some(obj) = payload.as_object_mut() {
+                let mut changed = false;
+                for key in ["output", "stdout", "stderr"] {
+                    if let Some(text) = obj.get(key).and_then(|v| v.as_str())
+                        && text.chars().count() > max_field_chars
+                    {
+                        let excerpt =
+                            crate::verify::extract_diagnostic_excerpt(text, max_field_chars);
+                        obj.insert(key.to_owned(), serde_json::Value::String(excerpt));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    obj.insert("truncated".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert(
+                        "refetch_item_id".to_owned(),
+                        serde_json::Value::String(item_id.to_string()),
+                    );
+                }
+            }
+        }
+        t3_core::TurnItemKind::ToolResult => {
+            if let Some(obj) = payload.as_object_mut() {
+                let mut changed = false;
+                for key in ["output", "content", "text", "result", "error"] {
+                    if let Some(text) = obj.get(key).and_then(|v| v.as_str())
+                        && text.chars().count() > max_field_chars
+                    {
+                        let compact = truncate_head_tail(text, max_field_chars);
+                        obj.insert(key.to_owned(), serde_json::Value::String(compact));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    obj.insert("truncated".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert(
+                        "refetch_item_id".to_owned(),
+                        serde_json::Value::String(item_id.to_string()),
+                    );
+                }
+            }
+        }
+        _ => {
+            if let Some(obj) = payload.as_object_mut() {
+                let mut changed = false;
+                let keys: Vec<String> = obj.keys().cloned().collect();
+                for key in keys {
+                    if let Some(text) = obj.get(&key).and_then(|v| v.as_str())
+                        && text.chars().count() > max_field_chars
+                    {
+                        let compact = truncate_head_tail(text, max_field_chars);
+                        obj.insert(key, serde_json::Value::String(compact));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    obj.insert("truncated".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert(
+                        "refetch_item_id".to_owned(),
+                        serde_json::Value::String(item_id.to_string()),
+                    );
+                }
+            } else if let Some(text) = payload.as_str()
+                && text.chars().count() > max_field_chars
+            {
+                *payload = serde_json::json!({
+                    "text": truncate_head_tail(text, max_field_chars),
+                    "truncated": true,
+                    "refetch_item_id": item_id
+                });
+            }
+        }
+    }
+}
+
+fn truncate_head_tail(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    const SEP: &str = "…[truncated]…";
+    let sep_chars = SEP.chars().count();
+    if max_chars <= sep_chars + 2 {
+        return text.chars().take(max_chars).collect();
+    }
+    let budget = max_chars - sep_chars;
+    let head_len = budget / 2;
+    let tail_len = budget - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count - tail_len).collect();
+    format!("{head}{SEP}{tail}")
 }
