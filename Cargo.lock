@@ -3129,9 +3129,11 @@ dependencies = [
  "t3-core",
  "t3-server",
  "t3-store",
+ "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -3258,6 +3260,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "url",
  "uuid",
 ]
 
