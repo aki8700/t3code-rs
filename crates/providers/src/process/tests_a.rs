@@ -142,15 +142,17 @@ async fn stdout_accepts_a_line_at_the_limit_and_an_unterminated_final_line() {
     let (stop, _) = oneshot::channel();
     let outcome = read_events(
         input.as_slice(),
-        ProviderId::Claude,
-        None,
-        &tx,
-        None,
-        &ControlRequests::default(),
-        close,
-        stop,
-        DEFAULT_IDLE_STDOUT_TIMEOUT,
-        t3_core::McpToolProfile::Orchestrator,
+        StreamReadContext {
+            provider: ProviderId::Claude,
+            secret: None,
+            tx: &tx,
+            steer: None,
+            control_requests: &ControlRequests::default(),
+            close_stdin: close,
+            stop_process: stop,
+            idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
+            tool_profile: t3_core::McpToolProfile::Orchestrator,
+        },
     )
     .await
     .unwrap();
@@ -264,10 +266,13 @@ printf '{"type":"result","subtype":"success","result":"done"}\n'
         run_turn_with_idle_timeout(
             &active,
             run_id,
-            ProviderId::Claude,
-            cmd,
-            Input::None,
-            None,
+            TurnProcessConfig::new(
+                ProviderId::Claude,
+                cmd,
+                Input::None,
+                None,
+                t3_core::McpToolProfile::Orchestrator,
+            ),
             tx,
             Duration::from_secs(1),
         ),

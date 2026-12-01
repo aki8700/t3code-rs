@@ -74,11 +74,7 @@ impl Cli {
         process::run_turn_with_profile(
             &self.active,
             req.run_id,
-            provider,
-            cmd,
-            input,
-            secret,
-            tool_profile,
+            process::TurnProcessConfig::new(provider, cmd, input, secret, tool_profile),
             tx,
         )
         .await

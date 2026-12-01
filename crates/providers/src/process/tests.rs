@@ -1,10 +1,36 @@
-use super::*;
-use crate::{ClaudeDriver, CodexDriver, OpenCodeDriver, test_request};
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
-use t3_core::{
-    traits::ProviderDriver,
-    types::{McpInjectionSpec, PendingResponse},
+#[cfg(unix)]
+use super::startup;
+use super::{
+    ActiveProcess, ActiveRunMap, ControlRequests, DEFAULT_IDLE_STDOUT_TIMEOUT, Input, ReadOutcome,
+    StdinMsg, TOOL_FAILURE_LOOP_NOTICE, command,
+    lifecycle::{
+        GroupCleanup, RunGuard, classify_group_signal_error, parse_idle_timeout,
+        send_control_response, signal_group, wait_for_exit,
+    },
+    run::{TurnProcessConfig, run_turn_with_idle_timeout},
+    stream::{
+        StreamReadContext, detect_fatal_stderr_limit, normalize_process_start_time,
+        process_start_time, read_events, read_tail_watching_limit,
+    },
+    warn_agent_of_tool_failure,
 };
+use crate::{ClaudeDriver, CodexDriver, OpenCodeDriver, test_request};
+use serde_json::{Value, json};
+use std::{
+    fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::Duration,
+};
+use t3_core::{
+    protocol::StreamEvent,
+    traits::ProviderDriver,
+    types::{McpInjectionSpec, PendingResponse, ProviderId, TurnItemKind},
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
 
 pub(super) struct Fixture(pub(super) PathBuf);
 
@@ -90,7 +116,12 @@ wait
     let pid = pid.parse().unwrap();
     let grandchild = grandchild.parse().unwrap();
     // SAFETY: getpgid only queries process metadata.
-    assert_eq!(unsafe { libc::getpgid(grandchild) }, pid as i32);
+    #[expect(
+        unsafe_code,
+        reason = "test queries child process group ID via libc::getpgid"
+    )]
+    let pgid = unsafe { libc::getpgid(grandchild) };
+    assert_eq!(pgid, pid as i32);
     if interrupt_turn {
         driver.interrupt(id).await.unwrap();
         let event = receive(&mut rx).await;
@@ -124,10 +155,13 @@ printf '{{"type":"system","session_id":"%s:%s"}}\n' "$$" "$!"
         run_turn_with_idle_timeout(
             &active,
             run_id,
-            ProviderId::Claude,
-            cmd,
-            Input::None,
-            None,
+            TurnProcessConfig::new(
+                ProviderId::Claude,
+                cmd,
+                Input::None,
+                None,
+                t3_core::McpToolProfile::Orchestrator,
+            ),
             tx,
             Duration::from_secs(1),
         ),
@@ -161,10 +195,13 @@ pub(super) async fn run_claude_fixture(script: &str, idle: Duration) -> Vec<Stre
         run_turn_with_idle_timeout(
             &ActiveRunMap::default(),
             Uuid::new_v4(),
-            ProviderId::Claude,
-            command(&fixture.binary()),
-            Input::None,
-            None,
+            TurnProcessConfig::new(
+                ProviderId::Claude,
+                command(&fixture.binary()),
+                Input::None,
+                None,
+                t3_core::McpToolProfile::Orchestrator,
+            ),
             tx,
             idle,
         ),
