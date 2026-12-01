@@ -1,4 +1,32 @@
-use super::*;
+use super::{
+    ControlRequest, ControlRequests, Input, STDERR_LIMIT, STDOUT_LINE_LIMIT, StdinMsg,
+    command::prepare, startup_timeout, warn_agent, warn_agent_of_tool_failure,
+};
+use crate::{
+    parsers::Parser,
+    watchdog::{
+        BudgetAction, RepetitionWatchdog, ToolFailureAction, ToolFailureWatchdog, ToolLoopWatchdog,
+        TurnBudgetWatchdog,
+    },
+};
+use serde_json::json;
+use std::{
+    borrow::Cow,
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use t3_core::{
+    protocol::StreamEvent,
+    traits::CoreError,
+    types::{ProviderId, TurnItemKind},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, Command},
+    sync::{mpsc, oneshot},
+};
 
 #[cfg(unix)]
 pub(super) fn process_start_time(pid: u32) -> Option<String> {
@@ -80,19 +108,33 @@ pub(super) enum ReadOutcome {
     Stopped(Cow<'static, str>),
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StreamReadContext<'a> {
+    pub(super) provider: ProviderId,
+    pub(super) secret: Option<&'a str>,
+    pub(super) tx: &'a mpsc::UnboundedSender<StreamEvent>,
+    pub(super) steer: Option<&'a mpsc::UnboundedSender<StdinMsg>>,
+    pub(super) control_requests: &'a ControlRequests,
+    pub(super) close_stdin: oneshot::Sender<()>,
+    pub(super) stop_process: oneshot::Sender<()>,
+    pub(super) idle_timeout: Duration,
+    pub(super) tool_profile: t3_core::McpToolProfile,
+}
+
 pub(super) async fn read_events(
     stdout: impl AsyncRead + Unpin,
-    provider: ProviderId,
-    secret: Option<&str>,
-    tx: &mpsc::UnboundedSender<StreamEvent>,
-    steer: Option<&mpsc::UnboundedSender<StdinMsg>>,
-    control_requests: &ControlRequests,
-    close_stdin: oneshot::Sender<()>,
-    mut stop_process: oneshot::Sender<()>,
-    idle_timeout: Duration,
-    tool_profile: t3_core::McpToolProfile,
+    ctx: StreamReadContext<'_>,
 ) -> io::Result<ReadOutcome> {
+    let StreamReadContext {
+        provider,
+        secret,
+        tx,
+        steer,
+        control_requests,
+        close_stdin,
+        mut stop_process,
+        idle_timeout,
+        tool_profile,
+    } = ctx;
     let mut lines = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut parser = Parser::new(provider);
