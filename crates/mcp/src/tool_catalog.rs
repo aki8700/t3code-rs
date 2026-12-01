@@ -31,14 +31,13 @@ pub(super) enum ToolId {
 
 pub(super) struct ToolRegistration {
     pub(super) id: ToolId,
-    worker: bool,
     name: &'static str,
     listing: Value,
 }
 
 impl ToolRegistration {
     pub(super) fn allows(&self, profile: McpToolProfile) -> bool {
-        profile != McpToolProfile::Worker || self.worker
+        profile.allows_tool(self.name)
     }
 
     pub(super) fn validate_arguments(&self, args: &Value) -> CoreResult<()> {
@@ -116,19 +115,13 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
     let limit = json!({"type": "integer", "minimum": 0});
     let swarm_limit = json!({"type": "integer", "minimum": 0, "default": 20});
     let provider = json!({"enum": ["claude", "codex", "open-code", "opencode", "mock"]});
-    let make = |id,
-                worker,
-                name: &'static str,
-                description: &str,
-                properties: Value,
-                required: &[&str]| {
+    let make = |id, name: &'static str, description: &str, properties: Value, required: &[&str]| {
         let input_schema = json!({
             "type": "object", "properties": properties, "required": required,
             "additionalProperties": false
         });
         ToolRegistration {
             id,
-            worker,
             name,
             listing: json!({"name": name, "description": description, "inputSchema": input_schema}),
         }
@@ -136,7 +129,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
     vec![
         make(
             ToolId::OrchestratorCapabilities,
-            false,
             "orchestrator_capabilities",
             "List provider health and curated models by tier.",
             json!({}),
@@ -144,7 +136,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::PauseAll,
-            false,
             "pause_all",
             "Pause or resume unattended run dispatch for this server. Running turns finish and direct user messages can still start.",
             json!({"paused": {"type": "boolean"}}),
@@ -152,7 +143,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::SwarmStatus,
-            true,
             "swarm_status",
             "Get compact swarm status with live member records (killed members only as killed_count), worktree changed files, commits behind each base branch, and files shared by multiple workers.",
             json!({"thread_id": uuid}),
@@ -160,7 +150,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::SwarmAddWorker,
-            false,
             "swarm_add_worker",
             "Start a named worker and return its member record with brief_chars (not the brief text). The brief states the objective, expected output, boundaries, effort budget and stop condition.",
             json!({"thread_id": uuid, "name": string, "brief": string, "provider": {"enum":["claude","codex","open-code","opencode","mock","gemini-app"]},
@@ -169,7 +158,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::SwarmPostMessage,
-            true,
             "swarm_post_message",
             "Post to this swarm and return seq, board_id, and names of members woken. @name, @all, and @coordinator wake addressed members, up to a wake depth limit. At most 4096 bytes: report once and pass longer details as a file path.",
             json!({"thread_id": uuid, "text": string}),
@@ -177,7 +165,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::SwarmReadBoard,
-            true,
             "swarm_read_board",
             "Read messages after since_seq (defaults to the caller's last_read_seq), up to 20 by default. Text is limited to 2,000 characters; provide seq to fetch one message with full text.",
             json!({"thread_id": uuid, "since_seq": {"type": "integer", "minimum": 0}, "limit": swarm_limit,
@@ -186,7 +173,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::SwarmKillWorker,
-            false,
             "swarm_kill_worker",
             "Stop a worker and cancel its queued follow-ups. Return the affected member record.",
             json!({"thread_id": uuid, "name": string}),
@@ -194,7 +180,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::DelegateTask,
-            false,
             "delegate_task",
             "Start a child task, optionally in a separate Git worktree. The parent defaults to the current thread.",
             json!({
@@ -208,7 +193,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::TaskStatus,
-            false,
             "task_status",
             "Read a delegated task's status, summary, worktree changed files, commits behind its base, and overlapping workers.",
             json!({"task_id": uuid}),
@@ -216,7 +200,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::TaskCancel,
-            false,
             "task_cancel",
             "Interrupt a delegated task.",
             json!({"task_id": uuid}),
@@ -224,7 +207,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::TaskDiff,
-            false,
             "task_diff",
             "Inspect the Git diff of a delegated child worktree branch relative to its parent.",
             json!({"child_thread_id": uuid, "parent_thread_id": uuid}),
@@ -232,7 +214,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::TaskMerge,
-            false,
             "task_merge",
             "Merge a delegated child worktree branch into its parent workspace, optionally cleaning up the worktree and t3rs/* branch.",
             json!({
@@ -245,7 +226,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::ThreadList,
-            false,
             "thread_list",
             "List recent threads.",
             json!({"project_id": uuid, "include_archived": {"type": "boolean"}, "limit": limit}),
@@ -253,7 +233,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::ThreadRead,
-            false,
             "thread_read",
             "Read thread metadata and recent turn items.",
             json!({"thread_id": uuid, "limit": limit}),
@@ -261,7 +240,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::ThreadSend,
-            false,
             "thread_send",
             "Send a follow-up prompt to a thread.",
             json!({"thread_id": uuid, "prompt": string, "behavior": {"enum": ["steer", "queue"]}}),
@@ -269,7 +247,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::ThreadFork,
-            false,
             "thread_fork",
             "Fork a thread with a compact context handoff.",
             json!({
@@ -283,7 +260,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::OrchStats,
-            false,
             "orch_stats",
             "Read run and token statistics per provider and model.",
             json!({}),
@@ -291,7 +267,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::CodeIndex,
-            true,
             "code_index",
             "List source declarations and their line ranges for a file or directory.",
             json!({"path": string, "max_depth": limit, "max_lines": limit}),
@@ -299,7 +274,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::CodeSlice,
-            true,
             "code_slice",
             "Read a named symbol or a 1-based inclusive line range.",
             json!({
@@ -310,7 +284,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::CodeGrep,
-            true,
             "code_grep",
             "Search source lines with a regex and show their enclosing symbols. A glob without a slash matches file names at any depth.",
             json!({"path": string, "pattern": string, "glob": string, "max_hits": limit, "max_bytes": limit}),
@@ -318,7 +291,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::CodeDiff,
-            true,
             "code_diff",
             "Show compact tracked Git changes. The optional path is literal and relative to cwd. Pass a revision such as HEAD to compare against it.",
             json!({"cwd": string, "rev": string, "path": string, "max_bytes": limit}),
@@ -326,7 +298,6 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ),
         make(
             ToolId::CompactionEcon,
-            true,
             "compaction_econ",
             "Estimate prompt-cache compaction cost, per-turn savings, and break-even turns using prices in a common unit.",
             json!({
