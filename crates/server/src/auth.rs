@@ -625,6 +625,11 @@ mod tests {
         )
         .await
         .unwrap();
+        state
+            .coordinator
+            .set_thread_mcp_settings(caller.id, Some(t3_core::McpToolProfile::Orchestrator), None)
+            .await
+            .unwrap();
         let same_project = create(
             project_a.id,
             RuntimeMode::FullAccess,
