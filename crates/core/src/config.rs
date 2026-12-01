@@ -109,6 +109,7 @@ pub struct RuntimeSettings {
     pub rate_limit_max_retries: u32,
     pub fallback_models: Vec<ModelSelection>,
     pub verify_max_auto_fixes: u32,
+    pub auto_compact_enabled: bool,
 }
 
 impl Default for RuntimeSettings {
@@ -120,6 +121,7 @@ impl Default for RuntimeSettings {
             rate_limit_max_retries: 2,
             fallback_models: Vec::new(),
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
+            auto_compact_enabled: false,
         }
     }
 }
@@ -139,6 +141,8 @@ pub struct RuntimeSettingsPatch {
     pub fallback_models: Option<Vec<ModelSelection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_max_auto_fixes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_enabled: Option<bool>,
 }
 
 impl RuntimeSettings {
@@ -194,6 +198,9 @@ impl RuntimeSettings {
         if let Some(verify_max_auto_fixes) = patch.verify_max_auto_fixes {
             candidate.verify_max_auto_fixes = verify_max_auto_fixes;
         }
+        if let Some(auto_compact_enabled) = patch.auto_compact_enabled {
+            candidate.auto_compact_enabled = auto_compact_enabled;
+        }
         candidate.validate()?;
         *self = candidate;
         Ok(())
@@ -219,6 +226,9 @@ pub struct ServerConfig {
     /// Maximum automatic fix attempts when a project's verify command fails.
     #[serde(default = "default_verify_max_auto_fixes")]
     pub verify_max_auto_fixes: u32,
+    /// Opt-in automatic context compaction before turns when utilization and economics qualify.
+    #[serde(default)]
+    pub auto_compact_enabled: bool,
     /// Opt-in SwiftCUA macOS Computer Use MCP injection (`cua mcp`) for supported providers.
     #[serde(default)]
     pub computer_use_enabled: bool,
@@ -247,6 +257,7 @@ impl Default for ServerConfig {
             enabled_providers: vec![ProviderId::Claude, ProviderId::Codex, ProviderId::OpenCode],
             fallback_models: Vec::new(),
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
+            auto_compact_enabled: false,
             computer_use_enabled: false,
             task_board_helper: None,
         }
@@ -278,6 +289,7 @@ impl ServerConfig {
             rate_limit_max_retries: self.rate_limit_max_retries,
             fallback_models: self.fallback_models.clone(),
             verify_max_auto_fixes: self.verify_max_auto_fixes,
+            auto_compact_enabled: self.auto_compact_enabled,
         }
     }
 
@@ -288,6 +300,7 @@ impl ServerConfig {
         self.rate_limit_max_retries = s.rate_limit_max_retries;
         self.fallback_models = s.fallback_models.clone();
         self.verify_max_auto_fixes = s.verify_max_auto_fixes;
+        self.auto_compact_enabled = s.auto_compact_enabled;
     }
 
     pub fn resolved_cua_bin(&self) -> Option<PathBuf> {
@@ -557,6 +570,8 @@ mod tests {
         let defaults = ServerConfig::default();
         assert!(defaults.fallback_models.is_empty());
         assert_eq!(defaults.verify_max_auto_fixes, 2);
+        assert!(!defaults.auto_compact_enabled);
+        assert!(!parsed.auto_compact_enabled);
     }
 
     #[test]
@@ -593,6 +608,7 @@ mod tests {
                 agent: None,
             }]),
             verify_max_auto_fixes: Some(10),
+            auto_compact_enabled: Some(true),
         })
         .unwrap();
 

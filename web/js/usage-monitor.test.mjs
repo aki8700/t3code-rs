@@ -186,6 +186,7 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
             follow_up_behavior: 'steer',
             verify_max_auto_fixes: 2,
             auto_resume_limited_threads: true,
+            auto_compact_enabled: false,
             rate_limit_max_retries: 2,
             fallback_models: [],
           },
@@ -205,10 +206,13 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
   const find = (el, label) => el.getAttribute?.('aria-label') === label
     ? el : el.children?.map((child) => find(child, label)).find(Boolean);
   const retriesInput = find(form, '容量エラー時の最大リトライ回数');
+  const autoCompactChk = find(form, 'ターン前の自動圧縮');
+  assert.equal(autoCompactChk.checked, false);
   retriesInput.value = '1';
+  autoCompactChk.checked = true;
   await form.onsubmit({ preventDefault() {}, submitter: submitBtn });
   assert.equal(calls.length, 2);
   assert.equal(calls[1].opts.method, 'PATCH');
-  assert.deepEqual(calls[1].opts.json, { rate_limit_max_retries: 1 });
+  assert.deepEqual(calls[1].opts.json, { rate_limit_max_retries: 1, auto_compact_enabled: true });
   assert.equal(state.behavior, 'steer');
 });

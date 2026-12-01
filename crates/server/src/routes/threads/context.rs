@@ -90,7 +90,7 @@ pub(super) async fn build_thread_context(
     let (source, used_tokens, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
         if let Some(snap) = live {
             (
-                "live",
+                crate::compact::UsageSource::Live,
                 snap.context_tokens,
                 snap.input_tokens,
                 snap.output_tokens,
@@ -99,7 +99,7 @@ pub(super) async fn build_thread_context(
             )
         } else if let Some(snap) = stored {
             (
-                "stored",
+                crate::compact::UsageSource::Stored,
                 snap.context_tokens,
                 snap.input_tokens,
                 snap.output_tokens,
@@ -111,7 +111,7 @@ pub(super) async fn build_thread_context(
                 context_window = window;
             }
             (
-                "session",
+                crate::compact::UsageSource::Session,
                 sess.context_tokens,
                 sess.input_tokens,
                 sess.output_tokens,
@@ -126,19 +126,26 @@ pub(super) async fn build_thread_context(
         {
             let inp = last_run.input_tokens.unwrap_or(0);
             let out = last_run.output_tokens.unwrap_or(0);
-            ("run", inp.saturating_add(out), inp, out, 0, 0)
+            (
+                crate::compact::UsageSource::Run,
+                inp.saturating_add(out),
+                inp,
+                out,
+                0,
+                0,
+            )
         } else if total_raw_bytes > 0 {
             // Rough heuristic for mixed Japanese/code payloads (~3.5 bytes/token).
             let est = ((total_raw_bytes as f64) / 3.5).round() as u64;
-            ("estimated", est, est, 0, 0, 0)
+            (crate::compact::UsageSource::Estimated, est, est, 0, 0, 0)
         } else {
-            ("empty", 0, 0, 0, 0, 0)
+            (crate::compact::UsageSource::Empty, 0, 0, 0, 0, 0)
         };
 
     // Per-run tokens are the more precise source; the snapshot only prices a thread that reports none.
     let estimated_cost_usd: f64 = if runs_have_tokens {
         run_costs.values().filter_map(Value::as_f64).sum()
-    } else if matches!(source, "live" | "stored" | "session") {
+    } else if source.is_fresh_for_auto_compact() {
         crate::usage::estimate_tokens_cost(
             thread.model_selection.provider.clone(),
             &thread.model_selection.model,
@@ -151,58 +158,35 @@ pub(super) async fn build_thread_context(
         0.0
     };
 
-    let utilization_pct = if context_window > 0 {
-        ((used_tokens as f64 / context_window as f64) * 100.0).min(100.0)
-    } else {
-        0.0
-    };
-    let compaction = if used_tokens >= 8_000 {
-        let [input_rate, output_rate, cache_read_rate, cache_write_rate] =
-            crate::usage::model_rates_per_million(
-                thread.model_selection.provider.clone(),
-                &thread.model_selection.model,
-            )
-            .unwrap_or([3.0, 15.0, 0.30, 3.75]);
-        let prefix = (used_tokens * 15) / 100;
-        let tail = (used_tokens * 20) / 100;
-        let replaced = used_tokens.saturating_sub(prefix + tail);
-        let summary = (replaced / 8).clamp(800, 4_000);
-        let econ = t3_maki::compaction_econ(t3_maki::CompactionEconInput {
-            prefix,
-            replaced,
-            summary,
-            tail,
-            instruction: 600,
-            summarizer_reuses_prefix: true,
-            prices: t3_maki::Prices {
-                input: input_rate / 1_000_000.0,
-                output: output_rate / 1_000_000.0,
-                cache_read: cache_read_rate / 1_000_000.0,
-                cache_write: cache_write_rate / 1_000_000.0,
-            },
-            remaining_turns: Some(6.0),
-        });
-        let recommended = utilization_pct >= 80.0 && econ.worth_compacting == Some(true);
+    let eval =
+        crate::compact::evaluate_compaction(&crate::compact::CompactionEvalInput::for_model(
+            thread.model_selection.provider.clone(),
+            &thread.model_selection.model,
+            context_window,
+            used_tokens,
+            source,
+        ));
+    let compaction = if let Some(econ) = eval.econ {
         json!({
-            "utilization_pct": utilization_pct,
+            "utilization_pct": eval.utilization_pct,
             "one_time_cost": econ.one_time_cost,
             "saving_per_turn": econ.saving_per_turn,
             "break_even_turns": econ.break_even_turns,
-            "worth_compacting": econ.worth_compacting,
-            "recommended": recommended,
+            "worth_compacting": eval.worth_compacting,
+            "recommended": eval.recommended,
         })
     } else {
         json!({
-            "utilization_pct": utilization_pct,
-            "worth_compacting": false,
-            "recommended": false,
+            "utilization_pct": eval.utilization_pct,
+            "worth_compacting": eval.worth_compacting.unwrap_or(false),
+            "recommended": eval.recommended,
         })
     };
 
     json!({
         "context_window": context_window,
         "used_tokens": used_tokens,
-        "source": source,
+        "source": source.as_str(),
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cache_read_tokens": cache_read_tokens,

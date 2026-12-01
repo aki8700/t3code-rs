@@ -173,6 +173,16 @@ impl RunCoordinator {
         } else {
             (prompt, None)
         };
+        let pre_turn_compact = if !restarted
+            && !claude_slash
+            && let Some(session_id) = resume_session_id.as_deref()
+        {
+            self.pre_turn_auto_compact_plan(&thread, &selection, session_id)
+                .await
+        } else {
+            None
+        };
+        let compacting = Arc::new(AtomicBool::new(pre_turn_compact.is_some()));
         let sent_roster_hash = swarm_sections
             .as_ref()
             .and_then(|sections| sections.sent_roster_hash.clone());
@@ -226,6 +236,7 @@ impl RunCoordinator {
                 wake_depth: queued.input.wake_depth,
                 runtime_mode: thread.runtime_mode,
                 interaction_mode: thread.interaction_mode,
+                compacting: compacting.clone(),
                 pending: HashMap::new(),
             },
         );
@@ -285,8 +296,91 @@ impl RunCoordinator {
             swarm,
             workspace_dir,
             verify_command: project.verify_command,
+            compacting,
+            pre_turn_compact,
         };
         Ok(Some((ticket, turn)))
+    }
+
+    async fn pre_turn_auto_compact_plan(
+        &self,
+        thread: &Thread,
+        selection: &ModelSelection,
+        session_id: &str,
+    ) -> Option<AutoCompactPlan> {
+        if !self.0.settings.get().auto_compact_enabled {
+            return None;
+        }
+        if crate::compact::compaction_route(&selection.provider)
+            == crate::compact::CompactionRoute::Unsupported
+        {
+            return None;
+        }
+        let mut context_window =
+            t3_providers::context_window_for(selection.provider.clone(), &selection.model);
+        let is_codex = selection.provider == ProviderId::Codex;
+        let matches_selection = |snap: &LiveContextUsage| {
+            snap.provider == selection.provider
+                && snap.model == selection.model
+                && snap
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|saved| saved == session_id)
+        };
+        let live = if is_codex {
+            None
+        } else {
+            self.live_context(thread.id).await.filter(matches_selection)
+        };
+        let stored = if live.is_none() && !is_codex {
+            self.stored_context(thread.id)
+                .await
+                .filter(matches_selection)
+        } else {
+            None
+        };
+        let (usage_source, used_tokens) = if let Some(snap) = live {
+            (crate::compact::UsageSource::Live, snap.context_tokens)
+        } else if let Some(snap) = stored {
+            (crate::compact::UsageSource::Stored, snap.context_tokens)
+        } else if matches!(selection.provider, ProviderId::Claude | ProviderId::Codex) {
+            let home = self
+                .0
+                .session_home
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let provider = selection.provider.clone();
+            let sid = session_id.to_owned();
+            let sess = tokio::task::spawn_blocking(move || {
+                let mut cache = crate::usage::UsageScanCache::default();
+                cache.session_context_usage(home.as_deref(), provider, &sid)
+            })
+            .await
+            .ok()
+            .flatten()?;
+            if let Some(window) = sess.context_window {
+                context_window = window;
+            }
+            (crate::compact::UsageSource::Session, sess.context_tokens)
+        } else {
+            return None;
+        };
+        let eval =
+            crate::compact::evaluate_compaction(&crate::compact::CompactionEvalInput::for_model(
+                selection.provider.clone(),
+                &selection.model,
+                context_window,
+                used_tokens,
+                usage_source,
+            ));
+        eval.should_auto_compact.then(|| AutoCompactPlan {
+            route: eval.route,
+            session_id: session_id.to_owned(),
+            utilization_pct: eval.utilization_pct,
+            used_tokens,
+            context_window,
+        })
     }
 
     /// Cancels a run that a restart queued again when its provider session turns out unusable.

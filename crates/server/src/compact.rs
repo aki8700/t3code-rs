@@ -7,8 +7,8 @@
 use std::{path::Path, time::Duration};
 
 use serde_json::{Value, json};
-use t3_core::{CoreError, CoreResult};
-use t3_maki::{CompactionEconInput, Prices, compaction_econ};
+use t3_core::{CoreError, CoreResult, ProviderId};
+use t3_maki::{CompactionEconInput, CompactionEconResult, Prices, compaction_econ};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::ChildStdin,
@@ -16,37 +16,158 @@ use tokio::{
 
 use crate::limits::{MAX_LINE_BYTES, prepare_probe_cmd, read_capped_line};
 
-pub(crate) const AUTO_COMPACT_RATIO: f64 = 0.75;
+pub(crate) const COMPACTION_MIN_TOKENS: u64 = 8_000;
+pub(crate) const AUTO_COMPACT_UTILIZATION_PCT: f64 = 80.0;
+pub(crate) const COMPACTION_INSTRUCTION_TOKENS: u64 = 600;
+pub(crate) const COMPACTION_DEFAULT_REMAINING_TURNS: f64 = 6.0;
+const FALLBACK_RATES_PER_MILLION: [f64; 4] = [3.0, 15.0, 0.30, 3.75];
 
-#[allow(dead_code)]
-pub(crate) fn should_auto_compact(
-    context_tokens: u64,
-    context_window: u64,
-    remaining_turns_est: f64,
-) -> bool {
-    if context_window == 0 {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageSource {
+    Live,
+    Stored,
+    Session,
+    Run,
+    Estimated,
+    Empty,
+}
+
+impl UsageSource {
+    pub(crate) fn is_fresh_for_auto_compact(self) -> bool {
+        matches!(self, Self::Live | Self::Stored | Self::Session)
     }
-    if (context_tokens as f64) / (context_window as f64) < AUTO_COMPACT_RATIO {
-        return false;
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Stored => "stored",
+            Self::Session => "session",
+            Self::Run => "run",
+            Self::Estimated => "estimated",
+            Self::Empty => "empty",
+        }
     }
-    compaction_econ(CompactionEconInput {
-        prefix: context_tokens / 10,
-        replaced: (context_tokens * 7) / 10,
-        summary: (context_tokens / 20).clamp(1_500, 4_000),
-        tail: context_tokens / 5,
-        instruction: 1_500,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionRoute {
+    CodexInPlace,
+    ClaudeSlashCompact,
+    OpenCodeFork,
+    Unsupported,
+}
+
+pub(crate) fn compaction_route(provider: &ProviderId) -> CompactionRoute {
+    match provider {
+        ProviderId::Codex => CompactionRoute::CodexInPlace,
+        ProviderId::Claude => CompactionRoute::ClaudeSlashCompact,
+        ProviderId::OpenCode => CompactionRoute::OpenCodeFork,
+        ProviderId::GeminiApp | ProviderId::Mock | ProviderId::Unknown(_) => {
+            CompactionRoute::Unsupported
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompactionEvalInput {
+    pub(crate) provider: ProviderId,
+    pub(crate) model_rates_per_million: Option<[f64; 4]>,
+    pub(crate) context_window: u64,
+    pub(crate) used_tokens: u64,
+    pub(crate) usage_source: UsageSource,
+    pub(crate) remaining_turns: f64,
+    pub(crate) instruction_tokens: u64,
+}
+
+impl CompactionEvalInput {
+    pub(crate) fn for_model(
+        provider: ProviderId,
+        model: &str,
+        context_window: u64,
+        used_tokens: u64,
+        usage_source: UsageSource,
+    ) -> Self {
+        let model_rates_per_million =
+            crate::usage::model_rates_per_million(provider.clone(), model);
+        Self {
+            provider,
+            model_rates_per_million,
+            context_window,
+            used_tokens,
+            usage_source,
+            remaining_turns: COMPACTION_DEFAULT_REMAINING_TURNS,
+            instruction_tokens: COMPACTION_INSTRUCTION_TOKENS,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CompactionEval {
+    pub(crate) utilization_pct: f64,
+    pub(crate) econ: Option<CompactionEconResult>,
+    pub(crate) worth_compacting: Option<bool>,
+    pub(crate) recommended: bool,
+    pub(crate) should_auto_compact: bool,
+    pub(crate) route: CompactionRoute,
+}
+
+/// Single pure compaction decision shared by the thread context UI recommendation and the
+/// pre-turn auto-compaction hook. Unknown rates, stale/estimated usage, or unsupported providers
+/// fail safe (`should_auto_compact == false`).
+pub(crate) fn evaluate_compaction(input: &CompactionEvalInput) -> CompactionEval {
+    let route = compaction_route(&input.provider);
+    let utilization_pct = if input.context_window > 0 {
+        ((input.used_tokens as f64 / input.context_window as f64) * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    if input.used_tokens < COMPACTION_MIN_TOKENS {
+        return CompactionEval {
+            utilization_pct,
+            econ: None,
+            worth_compacting: Some(false),
+            recommended: false,
+            should_auto_compact: false,
+            route,
+        };
+    }
+    let [input_rate, output_rate, cache_read_rate, cache_write_rate] = input
+        .model_rates_per_million
+        .unwrap_or(FALLBACK_RATES_PER_MILLION);
+    let prefix = (input.used_tokens * 15) / 100;
+    let tail = (input.used_tokens * 20) / 100;
+    let replaced = input.used_tokens.saturating_sub(prefix + tail);
+    let summary = (replaced / 8).clamp(800, 4_000);
+    let econ = compaction_econ(CompactionEconInput {
+        prefix,
+        replaced,
+        summary,
+        tail,
+        instruction: input.instruction_tokens,
         summarizer_reuses_prefix: true,
         prices: Prices {
-            input: 3.0,
-            output: 15.0,
-            cache_read: 0.3,
-            cache_write: 3.75,
+            input: input_rate / 1_000_000.0,
+            output: output_rate / 1_000_000.0,
+            cache_read: cache_read_rate / 1_000_000.0,
+            cache_write: cache_write_rate / 1_000_000.0,
         },
-        remaining_turns: Some(remaining_turns_est),
-    })
-    .worth_compacting
-        == Some(true)
+        remaining_turns: Some(input.remaining_turns),
+    });
+    let worth_compacting = econ.worth_compacting;
+    let recommended =
+        utilization_pct >= AUTO_COMPACT_UTILIZATION_PCT && worth_compacting == Some(true);
+    let should_auto_compact = recommended
+        && route != CompactionRoute::Unsupported
+        && input.usage_source.is_fresh_for_auto_compact()
+        && input.model_rates_per_million.is_some();
+    CompactionEval {
+        utilization_pct,
+        econ: Some(econ),
+        worth_compacting,
+        recommended,
+        should_auto_compact,
+        route,
+    }
 }
 
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -364,10 +485,454 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
     }
 
     #[test]
-    fn auto_compact_requires_high_ratio_and_positive_economics() {
-        assert!(!should_auto_compact(100_000, 200_000, 12.0));
-        assert!(!should_auto_compact(100_000, 0, 12.0));
-        assert!(should_auto_compact(160_000, 200_000, 12.0));
-        assert!(!should_auto_compact(160_000, 200_000, 1.0));
+    fn unified_compaction_eval_handles_providers_rates_and_freshness() {
+        let base = CompactionEvalInput {
+            provider: ProviderId::Codex,
+            model_rates_per_million: Some([2.5, 15.0, 0.25, 2.5]),
+            context_window: 400_000,
+            used_tokens: 360_000,
+            usage_source: UsageSource::Session,
+            remaining_turns: COMPACTION_DEFAULT_REMAINING_TURNS,
+            instruction_tokens: COMPACTION_INSTRUCTION_TOKENS,
+        };
+        let ok = evaluate_compaction(&base);
+        assert!(ok.recommended);
+        assert!(ok.should_auto_compact);
+        assert_eq!(ok.route, CompactionRoute::CodexInPlace);
+
+        // Below 80% threshold does not trigger.
+        let low = evaluate_compaction(&CompactionEvalInput {
+            used_tokens: 300_000,
+            ..base.clone()
+        });
+        assert!(!low.recommended);
+        assert!(!low.should_auto_compact);
+
+        // Zero context window does not trigger.
+        let zero_win = evaluate_compaction(&CompactionEvalInput {
+            context_window: 0,
+            ..base.clone()
+        });
+        assert!(!zero_win.should_auto_compact);
+
+        // Too few remaining turns makes compaction uneconomic.
+        let short = evaluate_compaction(&CompactionEvalInput {
+            remaining_turns: 0.5,
+            ..base.clone()
+        });
+        assert!(!short.recommended);
+        assert!(!short.should_auto_compact);
+
+        // Unknown pricing fails safe for auto-compaction.
+        let no_rates = evaluate_compaction(&CompactionEvalInput {
+            model_rates_per_million: None,
+            ..base.clone()
+        });
+        assert!(no_rates.recommended);
+        assert!(!no_rates.should_auto_compact);
+
+        // Stale / heuristic usage sources fail safe for auto-compaction.
+        for source in [UsageSource::Run, UsageSource::Estimated, UsageSource::Empty] {
+            let stale = evaluate_compaction(&CompactionEvalInput {
+                usage_source: source,
+                ..base.clone()
+            });
+            assert!(!stale.should_auto_compact, "{source:?}");
+        }
+
+        // Provider routing differences.
+        assert_eq!(
+            evaluate_compaction(&CompactionEvalInput {
+                provider: ProviderId::Claude,
+                ..base.clone()
+            })
+            .route,
+            CompactionRoute::ClaudeSlashCompact
+        );
+        assert_eq!(
+            evaluate_compaction(&CompactionEvalInput {
+                provider: ProviderId::OpenCode,
+                ..base.clone()
+            })
+            .route,
+            CompactionRoute::OpenCodeFork
+        );
+        for unsupported in [ProviderId::GeminiApp, ProviderId::Mock] {
+            let eval = evaluate_compaction(&CompactionEvalInput {
+                provider: unsupported.clone(),
+                ..base.clone()
+            });
+            assert_eq!(eval.route, CompactionRoute::Unsupported);
+            assert!(!eval.should_auto_compact, "{unsupported:?}");
+        }
+    }
+
+    fn write_codex_rollout(home: &Path, session_id: &str, used_tokens: u64, window: u64) {
+        let dir = home.join(".codex/sessions/2026/11/26");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("rollout-2026-11-26T10-00-00-{session_id}.jsonl"));
+        let line1 = json!({"type": "session_meta", "payload": {"id": session_id}}).to_string();
+        let line2 = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "model_context_window": window,
+                    "last_token_usage": {
+                        "input_tokens": used_tokens,
+                        "cached_input_tokens": 0,
+                        "cache_write_input_tokens": 0,
+                        "output_tokens": 0,
+                        "reasoning_output_tokens": 0,
+                        "total_tokens": used_tokens
+                    },
+                    "total_token_usage": {
+                        "input_tokens": used_tokens,
+                        "cached_input_tokens": 0,
+                        "cache_write_input_tokens": 0,
+                        "output_tokens": 0,
+                        "reasoning_output_tokens": 0,
+                        "total_tokens": used_tokens
+                    }
+                }
+            }
+        })
+        .to_string();
+        fs::write(path, format!("{line1}\n{line2}\n")).unwrap();
+    }
+
+    fn write_dual_fake_codex(dir: &Path, compact_body: &str, exec_log: &Path) -> PathBuf {
+        let bin = dir.join("fake-codex-dual");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "if [ \"${{1:-}}\" = \"app-server\" ]; then\n",
+                "{compact_body}\n",
+                "  exit 0\n",
+                "fi\n",
+                "body=\"$(cat)\"\n",
+                "printf '%s | %s\\n' \"$*\" \"$body\" >> \"{exec_log}\"\n",
+                "printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"codex-sess-1\"}}'\n",
+                "printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\n",
+                "printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":100,\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"output_tokens\":20,\"reasoning_output_tokens\":0}}}}'\n",
+            ),
+            compact_body = compact_body,
+            exec_log = exec_log.display()
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    async fn seed_codex_thread(
+        state: &crate::ServerState,
+        workspace: &Path,
+        session_id: &str,
+    ) -> t3_core::Thread {
+        use t3_core::{
+            InteractionMode, ModelSelection, NewTurnItem, Run, RunStatus, RuntimeMode, Store,
+            Thread, ThreadStatus, TurnItemKind,
+        };
+        let project = state
+            .store
+            .create_project("AutoCompact test".into(), workspace.to_path_buf())
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let selection = ModelSelection {
+            provider: ProviderId::Codex,
+            model: "gpt-6.2-sol".into(),
+            ..ModelSelection::default()
+        };
+        let thread = state
+            .store
+            .create_thread(Thread {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "compact-thread".into(),
+                model_selection: selection.clone(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                status: ThreadStatus::Completed,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: Some(session_id.into()),
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let prev_run_id = Uuid::new_v4();
+        state
+            .store
+            .create_run(Run {
+                id: prev_run_id,
+                thread_id: thread.id,
+                ordinal: 1,
+                provider: ProviderId::Codex,
+                model: selection.model,
+                effort: None,
+                status: RunStatus::Completed,
+                prompt: "prior prompt".into(),
+                provider_session_id: Some(session_id.into()),
+                input_tokens: Some(170_000),
+                output_tokens: Some(1_000),
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                reasoning_tokens: None,
+                duration_ms: Some(100),
+                error_message: None,
+                started_at: now,
+                completed_at: Some(now),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .append_turn_item(NewTurnItem {
+                thread_id: thread.id,
+                run_id: prev_run_id,
+                kind: TurnItemKind::AssistantMessage,
+                summary: Some("prior history".into()),
+                payload: json!({"text": "prior history"}),
+                searchable_text: Some("prior history".into()),
+            })
+            .await
+            .unwrap();
+        thread
+    }
+
+    async fn wait_for_completed_runs(
+        state: &crate::ServerState,
+        thread_id: Uuid,
+        expected_total: usize,
+    ) {
+        use t3_core::{RunStatus, Store};
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let runs = state.store.list_runs(thread_id).await.unwrap();
+                if runs.len() >= expected_total
+                    && runs.iter().all(|r| r.status == RunStatus::Completed)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("runs did not complete in time");
+    }
+
+    #[tokio::test]
+    async fn auto_compact_disabled_by_default_and_respects_opt_out() {
+        use t3_core::{ServerConfig, Store, TurnItemKind};
+        let dir = std::env::temp_dir().join(format!("t3-ac-optout-{}", Uuid::new_v4()));
+        let home = dir.join("home");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        write_codex_rollout(&home, "codex-sess-1", 360_000, 400_000);
+        let compact_marker = dir.join("compact-called.txt");
+        let exec_log = dir.join("exec.log");
+        let bin = write_dual_fake_codex(
+            &dir,
+            &format!("  echo called >> \"{}\"", compact_marker.display()),
+            &exec_log,
+        );
+        let mut cfg = ServerConfig {
+            data_dir: dir.join("server"),
+            port: 0,
+            enabled_providers: vec![ProviderId::Codex],
+            ..ServerConfig::default()
+        };
+        assert!(!cfg.auto_compact_enabled);
+        cfg.providers.codex_bin = bin;
+        let state = crate::ServerState::new(cfg, "http://127.0.0.1".into()).unwrap();
+        state.coordinator.set_session_home(Some(home));
+        let thread = seed_codex_thread(&state, &ws, "codex-sess-1").await;
+
+        state
+            .coordinator
+            .send(
+                thread.id,
+                crate::coordinator::Message {
+                    prompt: "normal follow-up".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        wait_for_completed_runs(&state, thread.id, 2).await;
+
+        assert!(
+            !compact_marker.exists(),
+            "auto-compact must not fire when disabled"
+        );
+        let items = state.store.list_turn_items(thread.id, 50, 0).await.unwrap();
+        assert!(!items.iter().any(|it| {
+            it.kind == TurnItemKind::SystemNotice && it.payload["type"] == "auto_compact"
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_compact_failure_preserves_session_and_falls_back_to_normal_turn() {
+        use t3_core::{ServerConfig, Store, TurnItemKind};
+        let dir = std::env::temp_dir().join(format!("t3-ac-fail-{}", Uuid::new_v4()));
+        let home = dir.join("home");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        write_codex_rollout(&home, "codex-sess-1", 360_000, 400_000);
+        let exec_log = dir.join("exec.log");
+        let bin = write_dual_fake_codex(
+            &dir,
+            r#"  read init; echo '{"id":1,"result":{}}'
+  read initialized
+  read resume; echo '{"id":2,"error":{"code":-32600,"message":"compact rpc failed"}}'"#,
+            &exec_log,
+        );
+        let mut cfg = ServerConfig {
+            data_dir: dir.join("server"),
+            port: 0,
+            enabled_providers: vec![ProviderId::Codex],
+            auto_compact_enabled: true,
+            ..ServerConfig::default()
+        };
+        cfg.providers.codex_bin = bin;
+        let state = crate::ServerState::new(cfg, "http://127.0.0.1".into()).unwrap();
+        state.coordinator.set_session_home(Some(home));
+        let thread = seed_codex_thread(&state, &ws, "codex-sess-1").await;
+
+        state
+            .coordinator
+            .send(
+                thread.id,
+                crate::coordinator::Message {
+                    prompt: "continue after compact failure".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        wait_for_completed_runs(&state, thread.id, 2).await;
+
+        let updated = state.store.get_thread(thread.id).await.unwrap();
+        assert_eq!(updated.provider_session_id.as_deref(), Some("codex-sess-1"));
+        let exec_text = fs::read_to_string(&exec_log).unwrap();
+        assert!(exec_text.contains("resume codex-sess-1"), "{exec_text}");
+        let items = state.store.list_turn_items(thread.id, 50, 0).await.unwrap();
+        assert!(items.iter().any(|it| it.payload["text"] == "prior history"));
+        assert!(items.iter().any(|it| {
+            it.kind == TurnItemKind::SystemNotice
+                && it.payload["type"] == "auto_compact"
+                && it.payload["phase"] == "started"
+        }));
+        assert!(items.iter().any(|it| {
+            it.kind == TurnItemKind::SystemNotice
+                && it.payload["type"] == "auto_compact"
+                && it.payload["phase"] == "failed"
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn requests_arriving_during_auto_compact_are_queued_and_run_in_order() {
+        use t3_core::{FollowUpBehavior, ServerConfig, Store, TurnItemKind};
+        let dir = std::env::temp_dir().join(format!("t3-ac-queue-{}", Uuid::new_v4()));
+        let home = dir.join("home");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        write_codex_rollout(&home, "codex-sess-1", 360_000, 400_000);
+        let started_flag = dir.join("compact-started.flag");
+        let exec_log = dir.join("exec.log");
+        let bin = write_dual_fake_codex(
+            &dir,
+            &format!(
+                r#"  read init; echo '{{"id":1,"result":{{}}}}'
+  read initialized
+  read resume; echo '{{"id":2,"result":{{}}}}'
+  read compact; echo '{{"id":3,"result":{{}}}}'
+  touch "{flag}"
+  sleep 0.4
+  echo '{{"method":"item/completed","params":{{"threadId":"codex-sess-1","item":{{"type":"contextCompaction"}}}}}}'
+  echo '{{"method":"turn/completed","params":{{"threadId":"codex-sess-1","turn":{{"status":"completed"}}}}}}'"#,
+                flag = started_flag.display()
+            ),
+            &exec_log,
+        );
+        let mut cfg = ServerConfig {
+            data_dir: dir.join("server"),
+            port: 0,
+            enabled_providers: vec![ProviderId::Codex],
+            follow_up_behavior: FollowUpBehavior::Steer,
+            auto_compact_enabled: true,
+            ..ServerConfig::default()
+        };
+        cfg.providers.codex_bin = bin;
+        let state = crate::ServerState::new(cfg, "http://127.0.0.1".into()).unwrap();
+        state.coordinator.set_session_home(Some(home));
+        let thread = seed_codex_thread(&state, &ws, "codex-sess-1").await;
+
+        let run1 = state
+            .coordinator
+            .send(
+                thread.id,
+                crate::coordinator::Message {
+                    prompt: "first-during-compact".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started_flag.exists() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("compaction did not start");
+
+        let run2 = state
+            .coordinator
+            .send(
+                thread.id,
+                crate::coordinator::Message {
+                    prompt: "second-queued-during-compact".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            run1, run2,
+            "second request must be queued, not steered into compaction"
+        );
+
+        wait_for_completed_runs(&state, thread.id, 3).await;
+
+        let exec_lines: Vec<String> = fs::read_to_string(&exec_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(exec_lines.len(), 2, "{exec_lines:?}");
+        assert!(exec_lines[0].contains("first-during-compact"));
+        assert!(exec_lines[1].contains("second-queued-during-compact"));
+        let items = state.store.list_turn_items(thread.id, 50, 0).await.unwrap();
+        assert!(items.iter().any(|it| {
+            it.kind == TurnItemKind::SystemNotice
+                && it.payload["type"] == "auto_compact"
+                && it.payload["phase"] == "completed"
+        }));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
