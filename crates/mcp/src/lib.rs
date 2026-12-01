@@ -229,7 +229,7 @@ struct PauseAllInput {
 #[async_trait]
 pub trait OrchestratorBackend: Send + Sync {
     async fn tool_profile(&self, _thread_id: Uuid) -> McpToolProfile {
-        McpToolProfile::Full
+        McpToolProfile::Orchestrator
     }
     async fn get_thread(&self, id: Uuid) -> CoreResult<Thread>;
     /// Resolve the workspace for a scoped code tool. Backends with shared threads
@@ -436,16 +436,18 @@ impl<B: OrchestratorBackend> McpServer<B> {
     async fn caller_profile(&self, context: CallContext<'_>) -> McpToolProfile {
         match context.thread_id {
             Some(id) => self.backend.tool_profile(id).await,
-            None => McpToolProfile::Full,
+            None => McpToolProfile::Orchestrator,
         }
     }
 
     async fn call(&self, name: &str, args: Value, context: CallContext<'_>) -> CoreResult<Value> {
         let registration = tool_catalog::lookup(name)
             .ok_or_else(|| CoreError::InvalidArgument(format!("unknown tool: {name}")))?;
-        if !registration.allows(self.caller_profile(context).await) {
-            return Err(CoreError::InvalidArgument(format!(
-                "tool `{name}` is not available in worker profile"
+        let profile = self.caller_profile(context).await;
+        if !registration.allows(profile) {
+            return Err(CoreError::Auth(format!(
+                "tool `{name}` is not available in {} profile",
+                profile.as_str()
             )));
         }
         registration.validate_arguments(&args)?;
