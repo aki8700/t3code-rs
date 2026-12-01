@@ -45,6 +45,7 @@ impl RunCoordinator {
                             .as_ref()
                             .is_none_or(|model| *model == run.model)
                         && !*run.cancel.borrow()
+                        && !run.compacting.load(Ordering::SeqCst)
                 })
                 .map(|run| (run.id, run.driver.clone()));
             (run.is_some(), steer)

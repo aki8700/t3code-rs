@@ -4,7 +4,7 @@ impl RunCoordinator {
     pub(super) async fn execute(&self, turn: RunningTurn) -> Option<RunningTurn> {
         let RunningTurn {
             thread,
-            request,
+            mut request,
             original_prompt,
             attachment_ids,
             mut cancellation,
@@ -22,11 +22,25 @@ impl RunCoordinator {
             swarm,
             workspace_dir,
             verify_command,
+            compacting,
+            pre_turn_compact,
         } = turn;
         let started = Instant::now();
         let thread_id = thread.id;
         let run_id = request.run_id;
         let current_selection = request.model_selection.clone();
+        if let Some(plan) = pre_turn_compact {
+            self.run_pre_turn_auto_compact(
+                &thread,
+                &mut request,
+                plan,
+                &driver,
+                &workspace_dir,
+                &mut cancellation,
+            )
+            .await;
+            compacting.store(false, Ordering::SeqCst);
+        }
         let codex_usage_before = if request.model_selection.provider == ProviderId::Codex {
             if let Some(session_id) = request.resume_session_id.clone() {
                 let home = self
@@ -859,6 +873,221 @@ impl RunCoordinator {
                     message: error.to_string(),
                 });
                 None
+            }
+        }
+    }
+
+    async fn run_pre_turn_auto_compact(
+        &self,
+        thread: &Thread,
+        request: &mut TurnRequest,
+        plan: AutoCompactPlan,
+        driver: &Arc<dyn ProviderDriver>,
+        workspace_dir: &std::path::Path,
+        cancellation: &mut watch::Receiver<bool>,
+    ) {
+        let thread_id = thread.id;
+        let run_id = request.run_id;
+        let start_notice = format!(
+            "コンテキスト使用率が {:.0}% ({}/{}) に達したため自動圧縮を開始します",
+            plan.utilization_pct, plan.used_tokens, plan.context_window
+        );
+        let _ = self
+            .append(NewTurnItem {
+                thread_id,
+                run_id,
+                kind: TurnItemKind::SystemNotice,
+                summary: Some(start_notice.clone()),
+                payload: json!({
+                    "type": "auto_compact",
+                    "phase": "started",
+                    "provider": request.model_selection.provider,
+                    "utilization_pct": plan.utilization_pct,
+                    "used_tokens": plan.used_tokens,
+                    "context_window": plan.context_window,
+                    "message": start_notice,
+                }),
+                searchable_text: None,
+            })
+            .await;
+
+        let outcome = if *cancellation.borrow() {
+            Err(CoreError::Provider("自動圧縮がキャンセルされました".into()))
+        } else {
+            match plan.route {
+                crate::compact::CompactionRoute::CodexInPlace => {
+                    let work = crate::compact::compact_codex_session(
+                        &self.0.cfg.providers.codex_bin,
+                        &plan.session_id,
+                        workspace_dir,
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = async { let _ = cancellation.wait_for(|c| *c).await; } => {
+                            Err(CoreError::Provider("自動圧縮がキャンセルされました".into()))
+                        }
+                        res = work => res,
+                    }
+                }
+                crate::compact::CompactionRoute::ClaudeSlashCompact => {
+                    let compact_run_id = Uuid::new_v4();
+                    let compact_req = TurnRequest {
+                        thread_id,
+                        run_id: compact_run_id,
+                        workspace_dir: workspace_dir.to_path_buf(),
+                        prompt: "/compact".into(),
+                        claude_slash_context: None,
+                        model_selection: request.model_selection.clone(),
+                        runtime_mode: request.runtime_mode,
+                        interaction_mode: request.interaction_mode,
+                        resume_session_id: Some(plan.session_id.clone()),
+                        attachments: Vec::new(),
+                        mcp_injection: None,
+                    };
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let worker = driver.run_turn(compact_req, tx);
+                    tokio::pin!(worker);
+                    let mut new_session_id: Option<String> = None;
+                    let mut completed = false;
+                    let mut failed_msg: Option<String> = None;
+                    let run_res = loop {
+                        tokio::select! {
+                            biased;
+                            _ = async { let _ = cancellation.wait_for(|c| *c).await; } => {
+                                let _ = driver.interrupt(compact_run_id).await;
+                                break Err(CoreError::Provider("自動圧縮がキャンセルされました".into()));
+                            }
+                            Some(ev) = rx.recv() => {
+                                match ev {
+                                    StreamEvent::SessionStarted { provider_session_id } => {
+                                        new_session_id = Some(provider_session_id);
+                                    }
+                                    StreamEvent::Completed { .. } => {
+                                        completed = true;
+                                    }
+                                    StreamEvent::Failed { message, .. } => {
+                                        failed_msg = Some(message);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            res = &mut worker => break res,
+                        }
+                    };
+                    while let Ok(ev) = rx.try_recv() {
+                        match ev {
+                            StreamEvent::SessionStarted {
+                                provider_session_id,
+                            } => {
+                                new_session_id = Some(provider_session_id);
+                            }
+                            StreamEvent::Completed { .. } => {
+                                completed = true;
+                            }
+                            StreamEvent::Failed { message, .. } => {
+                                failed_msg = Some(message);
+                            }
+                            _ => {}
+                        }
+                    }
+                    match run_res {
+                        Ok(()) if completed && failed_msg.is_none() => {
+                            if let Some(updated_sid) = new_session_id {
+                                let _ = self
+                                    .0
+                                    .store
+                                    .update_thread_session_id(thread_id, updated_sid.clone())
+                                    .await;
+                                request.resume_session_id = Some(updated_sid);
+                            }
+                            Ok(())
+                        }
+                        Ok(()) => {
+                            Err(CoreError::Provider(failed_msg.unwrap_or_else(|| {
+                                "Claude /compact が完了しませんでした".into()
+                            })))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                crate::compact::CompactionRoute::OpenCodeFork => {
+                    match self.handoff_summary(thread).await {
+                        Ok(summary) => {
+                            let handoff = ContextHandoff {
+                                id: Uuid::new_v4(),
+                                source_thread_id: thread_id,
+                                target_thread_id: thread_id,
+                                from_model: request.model_selection.clone(),
+                                to_model: request.model_selection.clone(),
+                                summary: summary.clone(),
+                                created_at: Utc::now(),
+                            };
+                            let _ = self.0.store.record_handoff(handoff.clone()).await;
+                            let _ = self
+                                .append(NewTurnItem {
+                                    thread_id,
+                                    run_id,
+                                    kind: TurnItemKind::Handoff,
+                                    summary: Some(compact(&summary, 240)),
+                                    payload: json!(handoff),
+                                    searchable_text: Some(summary.clone()),
+                                })
+                                .await;
+                            request.resume_session_id = None;
+                            request.prompt = format!(
+                                "Context from the previous run:\n{summary}\n\nCurrent request:\n{}",
+                                request.prompt
+                            );
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                crate::compact::CompactionRoute::Unsupported => Ok(()),
+            }
+        };
+
+        match outcome {
+            Ok(()) => {
+                self.clear_live_context(thread_id).await;
+                let done_notice = "自動圧縮が完了しました".to_owned();
+                let _ = self
+                    .append(NewTurnItem {
+                        thread_id,
+                        run_id,
+                        kind: TurnItemKind::SystemNotice,
+                        summary: Some(done_notice.clone()),
+                        payload: json!({
+                            "type": "auto_compact",
+                            "phase": "completed",
+                            "provider": request.model_selection.provider,
+                            "message": done_notice,
+                        }),
+                        searchable_text: None,
+                    })
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, %thread_id, %run_id, "Pre-turn auto-compaction failed; falling back to original session");
+                let fail_notice =
+                    format!("自動圧縮に失敗したため元のセッションで続行します: {error}");
+                let _ = self
+                    .append(NewTurnItem {
+                        thread_id,
+                        run_id,
+                        kind: TurnItemKind::SystemNotice,
+                        summary: Some(fail_notice.clone()),
+                        payload: json!({
+                            "type": "auto_compact",
+                            "phase": "failed",
+                            "level": "warning",
+                            "provider": request.model_selection.provider,
+                            "error": error.to_string(),
+                            "message": fail_notice,
+                        }),
+                        searchable_text: None,
+                    })
+                    .await;
             }
         }
     }

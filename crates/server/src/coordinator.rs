@@ -124,7 +124,16 @@ pub(crate) struct ActiveRun {
     pub(crate) wake_depth: u8,
     pub(crate) runtime_mode: RuntimeMode,
     pub(crate) interaction_mode: InteractionMode,
+    compacting: Arc<AtomicBool>,
     pending: HashMap<Uuid, PendingRequest>,
+}
+
+pub(super) struct AutoCompactPlan {
+    pub(super) route: crate::compact::CompactionRoute,
+    pub(super) session_id: String,
+    pub(super) utilization_pct: f64,
+    pub(super) used_tokens: u64,
+    pub(super) context_window: u64,
 }
 
 #[derive(Default, Deserialize)]
@@ -351,6 +360,8 @@ struct RunningTurn {
     swarm: Option<SwarmTurn>,
     workspace_dir: std::path::PathBuf,
     verify_command: Option<String>,
+    compacting: Arc<AtomicBool>,
+    pre_turn_compact: Option<AutoCompactPlan>,
 }
 
 fn redact_and_tail(text: &str, max_chars: usize) -> String {

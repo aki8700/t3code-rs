@@ -176,6 +176,7 @@ export function createUsageMonitor({
     const origBehavior = orig.follow_up_behavior === 'queue' ? 'queue' : 'steer';
     const origFixes = normNum(orig.verify_max_auto_fixes, 2);
     const origResume = orig.auto_resume_limited_threads !== false;
+    const origAutoCompact = orig.auto_compact_enabled === true;
     const origRetries = Math.min(2, normNum(orig.rate_limit_max_retries, 2));
 
     let behavior = origBehavior;
@@ -189,6 +190,7 @@ export function createUsageMonitor({
     const fixesInp = h('input', { class: 'inp num', type: 'number', min: 0, max: 10, step: 1, inputmode: 'numeric', value: String(origFixes), 'aria-label': '検証失敗時の自動修正上限' });
     const retriesInp = h('input', { class: 'inp num', type: 'number', min: 0, max: 2, step: 1, inputmode: 'numeric', value: String(origRetries), 'aria-label': '容量エラー時の最大リトライ回数' });
     const resumeChk = h('input', { type: 'checkbox', checked: origResume, 'aria-label': 'レート制限時の自動再開' });
+    const autoCompactChk = h('input', { type: 'checkbox', checked: origAutoCompact, 'aria-label': 'ターン前の自動圧縮' });
 
     // Ordered fallback models: provider select + model id input to add, ↑ / ↓ / 削除 per row.
     const fbList = h('div', { class: 'fb-list' });
@@ -230,6 +232,7 @@ export function createUsageMonitor({
           const fixes = normNum(fixesInp.value, origFixes);
           if (fixes !== origFixes) patch.verify_max_auto_fixes = fixes;
           if (resumeChk.checked !== origResume) patch.auto_resume_limited_threads = resumeChk.checked;
+          if (autoCompactChk.checked !== origAutoCompact) patch.auto_compact_enabled = autoCompactChk.checked;
           const retries = Math.min(2, normNum(retriesInp.value, origRetries));
           if (retries !== origRetries) patch.rate_limit_max_retries = retries;
           if (JSON.stringify(fallbacks) !== JSON.stringify(origFallbacks)) patch.fallback_models = fallbacks;
@@ -254,6 +257,7 @@ export function createUsageMonitor({
       field('実行中メッセージの既定動作', behaviorSeg, '実行中に新しいメッセージを送ったときの動作。割り込みは現在のターンを止めて指示を送り、キューはターン終了後に送ります。'),
       field('検証失敗時の自動修正上限', fixesInp, '検証が失敗したときに自動で修正を試みる回数の上限（0〜10）。'),
       field('レート制限時の自動再開', h('label', { class: 'switch' }, resumeChk, h('i'), h('span', { text: 'レート制限で停止したスレッドを自動で再開する' }))),
+      field('ターン前の自動圧縮', h('label', { class: 'switch' }, autoCompactChk, h('i'), h('span', { text: 'コンテキスト使用率が高く採算が合うときにターン開始前で自動圧縮する（既定は無効）' }))),
       field('容量エラー時の最大リトライ回数', retriesInp, '一時的な容量制限だけを同じプロバイダで最大 2 回再試行します。アカウントのクォータ上限は再試行しません。'),
       field('クォータ枯渇時のフォールバックモデル', h('div', { class: 'stack' }, fbList, h('div', { class: 'fb-add' }, fbProv, fbModel, fbAdd)), 'プロバイダのクォータが枯渇したときに上から順に試します。'),
       h('div', { class: 'actions' }, go)));

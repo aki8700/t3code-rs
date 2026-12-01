@@ -126,6 +126,9 @@ fn merge_patch(target: &mut RuntimeSettingsPatch, update: RuntimeSettingsPatch) 
     if update.verify_max_auto_fixes.is_some() {
         target.verify_max_auto_fixes = update.verify_max_auto_fixes;
     }
+    if update.auto_compact_enabled.is_some() {
+        target.auto_compact_enabled = update.auto_compact_enabled;
+    }
 }
 
 fn validate_patch_providers(
@@ -493,6 +496,7 @@ mod tests {
                         agent: None,
                     }]),
                     verify_max_auto_fixes: Some(7),
+                    auto_compact_enabled: Some(true),
                 },
                 &cfg.enabled_providers,
             )
