@@ -124,15 +124,17 @@ async fn legacy_provider_survives_thread_handoff_and_swarm_resaves() {
     store
         .finish_run(
             legacy_run.id,
-            RunStatus::Completed,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            1,
-            None,
+            FinishRunOutcome {
+                status: RunStatus::Completed,
+                provider_session_id: None,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                reasoning_tokens: None,
+                duration_ms: 1,
+                error_message: None,
+            },
         )
         .await
         .unwrap();
@@ -513,15 +515,17 @@ async fn entity_lifecycle_and_cascade() {
     store
         .finish_run(
             run.id,
-            RunStatus::Completed,
-            Some("continued".into()),
-            Some(13),
-            Some(21),
-            Some(4),
-            Some(6),
-            Some(3),
-            40,
-            None,
+            FinishRunOutcome {
+                status: RunStatus::Completed,
+                provider_session_id: Some("continued".into()),
+                input_tokens: Some(13),
+                output_tokens: Some(21),
+                cache_read_tokens: Some(4),
+                cache_creation_tokens: Some(6),
+                reasoning_tokens: Some(3),
+                duration_ms: 40,
+                error_message: None,
+            },
         )
         .await
         .unwrap();
@@ -880,30 +884,34 @@ async fn finished_runs_keep_session_and_error() {
     store
         .finish_run(
             succeeded.id,
-            RunStatus::Completed,
-            None,
-            Some(80),
-            Some(15),
-            Some(8),
-            Some(2),
-            Some(3),
-            100,
-            None,
+            FinishRunOutcome {
+                status: RunStatus::Completed,
+                provider_session_id: None,
+                input_tokens: Some(80),
+                output_tokens: Some(15),
+                cache_read_tokens: Some(8),
+                cache_creation_tokens: Some(2),
+                reasoning_tokens: Some(3),
+                duration_ms: 100,
+                error_message: None,
+            },
         )
         .await
         .unwrap();
     store
         .finish_run(
             failed.id,
-            RunStatus::Failed,
-            None,
-            Some(7),
-            None,
-            Some(1),
-            None,
-            Some(1),
-            300,
-            Some("failure".into()),
+            FinishRunOutcome {
+                status: RunStatus::Failed,
+                provider_session_id: None,
+                input_tokens: Some(7),
+                output_tokens: None,
+                cache_read_tokens: Some(1),
+                cache_creation_tokens: None,
+                reasoning_tokens: Some(1),
+                duration_ms: 300,
+                error_message: Some("failure".into()),
+            },
         )
         .await
         .unwrap();

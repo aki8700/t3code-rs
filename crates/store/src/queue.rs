@@ -1101,15 +1101,17 @@ mod tests {
         store
             .finish_run(
                 run_id,
-                RunStatus::RateLimited,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                1,
-                Some("usage limit".into()),
+                FinishRunOutcome {
+                    status: RunStatus::RateLimited,
+                    provider_session_id: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                    reasoning_tokens: None,
+                    duration_ms: 1,
+                    error_message: Some("usage limit".into()),
+                },
             )
             .await
             .unwrap();
