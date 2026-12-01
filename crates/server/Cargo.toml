@@ -18,7 +18,7 @@ jsonwebtoken.workspace = true
 libc = "0.2"
 reqwest.workspace = true
 rusqlite.workspace = true
-rust-embed = { version = "8.7", features = ["debug-embed"] }
+rust-embed = { workspace = true, features = ["debug-embed"] }
 serde.workspace = true
 serde_json.workspace = true
 subtle = "2.6"
@@ -29,8 +29,8 @@ t3-mcp.workspace = true
 t3-providers.workspace = true
 t3-store.workspace = true
 tokio.workspace = true
-tokio-stream = { version = "0.1", features = ["sync"] }
-tower-http = { version = "0.6", features = ["set-header"] }
+tokio-stream = { workspace = true, features = ["sync"] }
+tower-http = { workspace = true, features = ["set-header"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
