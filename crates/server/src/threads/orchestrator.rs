@@ -26,28 +26,47 @@ impl RunCoordinator {
 #[async_trait]
 impl OrchestratorBackend for RunCoordinator {
     async fn tool_profile(&self, thread_id: Uuid) -> McpToolProfile {
-        if let Ok(Some(board)) = self.get_board(thread_id).await
-            && board
+        if let Ok(Some(board)) = self.get_board(thread_id).await {
+            if board
                 .members
                 .iter()
                 .any(|member| member.thread_id == thread_id && member.role == "worker")
-        {
+            {
+                return McpToolProfile::Worker;
+            }
+            if board.coordinator_thread_id == thread_id
+                || board
+                    .members
+                    .iter()
+                    .any(|member| member.thread_id == thread_id && member.role == "coordinator")
+            {
+                return McpToolProfile::Orchestrator;
+            }
+        }
+        let Ok(thread) = self.0.store.get_thread(thread_id).await else {
+            return McpToolProfile::Base;
+        };
+        if thread.relationship.as_deref() == Some("swarm-worker") {
             return McpToolProfile::Worker;
+        }
+        let (stored_profile, _) = self.thread_mcp_settings(thread_id).await;
+        if stored_profile == McpToolProfile::Orchestrator {
+            return McpToolProfile::Orchestrator;
         }
         if self
             .0
             .store
-            .get_thread(thread_id)
+            .list_child_threads(thread_id)
             .await
-            .ok()
-            .and_then(|thread| thread.relationship)
-            .as_deref()
-            == Some("swarm-worker")
+            .is_ok_and(|children| {
+                children
+                    .iter()
+                    .any(|child| child.relationship.as_deref() == Some("delegated"))
+            })
         {
-            McpToolProfile::Worker
-        } else {
-            McpToolProfile::Full
+            return McpToolProfile::Orchestrator;
         }
+        stored_profile
     }
 
     async fn pause_all(&self, paused: bool) -> CoreResult<bool> {
