@@ -153,8 +153,9 @@ pub(crate) fn evaluate_compaction(input: &CompactionEvalInput) -> CompactionEval
         },
         remaining_turns: Some(input.remaining_turns),
     });
+    let worth_compacting = econ.worth_compacting;
     let recommended =
-        utilization_pct >= AUTO_COMPACT_UTILIZATION_PCT && econ.worth_compacting == Some(true);
+        utilization_pct >= AUTO_COMPACT_UTILIZATION_PCT && worth_compacting == Some(true);
     let should_auto_compact = recommended
         && route != CompactionRoute::Unsupported
         && input.usage_source.is_fresh_for_auto_compact()
@@ -162,7 +163,7 @@ pub(crate) fn evaluate_compaction(input: &CompactionEvalInput) -> CompactionEval
     CompactionEval {
         utilization_pct,
         econ: Some(econ),
-        worth_compacting: econ.worth_compacting,
+        worth_compacting,
         recommended,
         should_auto_compact,
         route,
