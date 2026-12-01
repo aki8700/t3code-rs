@@ -1,4 +1,4 @@
-use crate::CliResult;
+use crate::error::{CliError, CliResult};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use std::{
@@ -201,9 +201,9 @@ async fn ensure_success(response: reqwest::Response) -> CliResult<reqwest::Respo
         .and_then(|value| value.get("error").and_then(Value::as_str).map(String::from))
         .unwrap_or_else(|| body.trim().to_owned());
     if detail.is_empty() {
-        Err(format!("HTTP {status}").into())
+        Err(CliError::HttpEmpty { status })
     } else {
-        Err(format!("HTTP {status}: {detail}").into())
+        Err(CliError::HttpStatus { status, detail })
     }
 }
 
@@ -452,8 +452,10 @@ async fn forward(req: reqwest::RequestBuilder, request: String) -> Option<Vec<u8
             .into_iter()
             .filter_map(|message| message.get("id").map(|id| transport_error(id, &error)))
             .collect();
-        return (!responses.is_empty())
-            .then(|| serde_json::to_vec(&responses).expect("JSON serializes"));
+        if responses.is_empty() {
+            return None;
+        }
+        return serde_json::to_vec(&responses).ok();
     }
     let id = match message.get("id") {
         Some(id) => id,
@@ -484,9 +486,9 @@ fn endpoint(base: &str, path: &str) -> CliResult<Url> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(
+        return Err(CliError::Config(
             "server URL must be an HTTP(S) URL without credentials, query, or fragment".into(),
-        );
+        ));
     }
     let prefix = url.path().trim_end_matches('/');
     let path = path.trim_start_matches('/');

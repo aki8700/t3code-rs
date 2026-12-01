@@ -86,7 +86,8 @@ impl ServerState {
                 .computer_use_enabled
                 .then(|| config.resolved_cua_bin())
                 .flatten(),
-            tool_profile: t3_core::McpToolProfile::Full,
+            computer_use_enabled: false,
+            tool_profile: t3_core::McpToolProfile::Base,
         };
         let limits_cache = Arc::new(limits::UsageLimitsCache::default());
         let coordinator = RunCoordinator::with_tokens_and_limits(

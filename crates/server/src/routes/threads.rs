@@ -132,6 +132,8 @@ async fn thread_detail(
     }
     let context = build_thread_context(&state, &thread, &runs, &breakdown).await;
     let live = state.coordinator.live_stream(id).await;
+    let effective_profile = state.coordinator.tool_profile(id).await;
+    let (_, computer_use_enabled) = state.coordinator.thread_mcp_settings(id).await;
     let queue_items: Vec<Value> = queue
         .into_iter()
         .map(|run| {
@@ -150,6 +152,8 @@ async fn thread_detail(
         "checkpoints": checkpoints,
         "queue": queue_items,
         "live": live,
+        "mcp_tool_profile": effective_profile,
+        "computer_use_enabled": computer_use_enabled,
     })))
 }
 
@@ -267,5 +271,9 @@ async fn delegate(
         );
     }
     let (thread, ticket) = state.coordinator.launch_child(spec).await?;
+    state
+        .coordinator
+        .set_thread_mcp_settings(id, Some(t3_core::McpToolProfile::Orchestrator), None)
+        .await?;
     Ok(Json(json!({"thread": thread, "run_id": ticket.id})))
 }

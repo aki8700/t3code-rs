@@ -78,7 +78,8 @@ exit 7
         internal_token: "fixture-token".into(),
         thread_id: req.thread_id,
         cua_binary_path: None,
-        tool_profile: t3_core::McpToolProfile::Full,
+        computer_use_enabled: false,
+        tool_profile: t3_core::McpToolProfile::Orchestrator,
     });
     let (tx, mut rx) = mpsc::unbounded_channel();
     driver.run_turn(req, tx).await.unwrap();

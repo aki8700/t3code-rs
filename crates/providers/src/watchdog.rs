@@ -18,10 +18,10 @@ const DEFAULT_SOFT_TOOL_BUDGET: usize = 200;
 const DEFAULT_HARD_TOOL_BUDGET: usize = 400;
 const DEFAULT_SOFT_TOKEN_BUDGET: u64 = 20_000_000;
 const DEFAULT_HARD_TOKEN_BUDGET: u64 = 40_000_000;
-const WORKER_SOFT_TOOL_BUDGET: usize = 125;
-const WORKER_HARD_TOOL_BUDGET: usize = 250;
-const WORKER_SOFT_TOKEN_BUDGET: u64 = 12_500_000;
-const WORKER_HARD_TOKEN_BUDGET: u64 = 25_000_000;
+const WORKER_SOFT_TOOL_BUDGET: usize = 15;
+const WORKER_HARD_TOOL_BUDGET: usize = 30;
+const WORKER_SOFT_TOKEN_BUDGET: u64 = 500_000;
+const WORKER_HARD_TOKEN_BUDGET: u64 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BudgetAction {
@@ -30,6 +30,14 @@ pub(crate) enum BudgetAction {
     Stop(String),
 }
 
+/// Per-turn tool and uncached-token budget guard.
+///
+/// Token limits are evaluated post-hoc after provider `usage` events arrive; they are not
+/// a spend cap. A single large response can overshoot before stopping, and providers that
+/// do not emit `usage` events rely on the tool-call limits plus loop/failure watchdogs.
+/// Soft limits emit one warning and let the turn continue; hard limits stop the turn
+/// without discarding worktree changes so the worker can resume with a narrower brief or
+/// raised `T3_WORKER_HARD_*` environment overrides.
 #[derive(Debug, Clone)]
 pub(crate) struct TurnBudgetWatchdog {
     tool_calls: usize,
@@ -49,27 +57,48 @@ impl Default for TurnBudgetWatchdog {
 
 impl TurnBudgetWatchdog {
     pub(crate) fn from_env() -> Self {
-        Self::for_profile(McpToolProfile::Full)
+        Self::for_profile(McpToolProfile::Orchestrator)
     }
 
     pub(crate) fn for_profile(profile: McpToolProfile) -> Self {
+        Self::for_profile_with_lookup(profile, |key| std::env::var(key).ok())
+    }
+
+    fn for_profile_with_lookup(
+        profile: McpToolProfile,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let (soft_tool_calls, hard_tool_calls, soft_tokens, hard_tokens) = match profile {
-            McpToolProfile::Full => {
-                let soft_tools = env_usize("T3_SOFT_TOOL_BUDGET", DEFAULT_SOFT_TOOL_BUDGET);
+            McpToolProfile::Base | McpToolProfile::Orchestrator => {
+                let soft_tools =
+                    parse_usize(lookup("T3_SOFT_TOOL_BUDGET"), DEFAULT_SOFT_TOOL_BUDGET);
                 let hard_tools =
-                    env_usize("T3_HARD_TOOL_BUDGET", DEFAULT_HARD_TOOL_BUDGET).max(soft_tools);
-                let soft_tok = env_u64("T3_SOFT_TOKEN_BUDGET", DEFAULT_SOFT_TOKEN_BUDGET);
-                let hard_tok =
-                    env_u64("T3_HARD_TOKEN_BUDGET", DEFAULT_HARD_TOKEN_BUDGET).max(soft_tok);
+                    parse_usize(lookup("T3_HARD_TOOL_BUDGET"), DEFAULT_HARD_TOOL_BUDGET)
+                        .max(soft_tools);
+                let soft_tok = parse_u64(lookup("T3_SOFT_TOKEN_BUDGET"), DEFAULT_SOFT_TOKEN_BUDGET);
+                let hard_tok = parse_u64(lookup("T3_HARD_TOKEN_BUDGET"), DEFAULT_HARD_TOKEN_BUDGET)
+                    .max(soft_tok);
                 (soft_tools, hard_tools, soft_tok, hard_tok)
             }
             McpToolProfile::Worker => {
-                let soft_tools = env_usize("T3_WORKER_SOFT_TOOL_BUDGET", WORKER_SOFT_TOOL_BUDGET);
-                let hard_tools = env_usize("T3_WORKER_HARD_TOOL_BUDGET", WORKER_HARD_TOOL_BUDGET)
-                    .max(soft_tools);
-                let soft_tok = env_u64("T3_WORKER_SOFT_TOKEN_BUDGET", WORKER_SOFT_TOKEN_BUDGET);
-                let hard_tok =
-                    env_u64("T3_WORKER_HARD_TOKEN_BUDGET", WORKER_HARD_TOKEN_BUDGET).max(soft_tok);
+                let soft_tools = parse_usize(
+                    lookup("T3_WORKER_SOFT_TOOL_BUDGET"),
+                    WORKER_SOFT_TOOL_BUDGET,
+                );
+                let hard_tools = parse_usize(
+                    lookup("T3_WORKER_HARD_TOOL_BUDGET"),
+                    WORKER_HARD_TOOL_BUDGET,
+                )
+                .max(soft_tools);
+                let soft_tok = parse_u64(
+                    lookup("T3_WORKER_SOFT_TOKEN_BUDGET"),
+                    WORKER_SOFT_TOKEN_BUDGET,
+                );
+                let hard_tok = parse_u64(
+                    lookup("T3_WORKER_HARD_TOKEN_BUDGET"),
+                    WORKER_HARD_TOKEN_BUDGET,
+                )
+                .max(soft_tok);
                 (soft_tools, hard_tools, soft_tok, hard_tok)
             }
         };
@@ -106,7 +135,7 @@ impl TurnBudgetWatchdog {
         self.tool_calls = self.tool_calls.saturating_add(1);
         if self.tool_calls >= self.hard_tool_calls {
             return BudgetAction::Stop(format!(
-                "turn budget exceeded: {} tool calls reached hard limit of {}",
+                "turn budget exceeded: {} tool calls reached hard limit of {} (worktree changes preserved; resume with a narrower brief or raise T3_WORKER_HARD_TOOL_BUDGET)",
                 self.tool_calls, self.hard_tool_calls
             ));
         }
@@ -120,6 +149,9 @@ impl TurnBudgetWatchdog {
         BudgetAction::None
     }
 
+    /// Evaluates uncached work tokens post-hoc after a provider `usage` event arrives.
+    /// This is not a billing/spend cap: a single response can overshoot before stopping,
+    /// and providers that omit `usage` events never trip this check.
     pub(crate) fn on_usage(
         &mut self,
         input_tokens: u64,
@@ -138,14 +170,14 @@ impl TurnBudgetWatchdog {
         self.total_tokens = self.total_tokens.max(snapshot_total);
         if self.total_tokens >= self.hard_tokens {
             return BudgetAction::Stop(format!(
-                "turn budget exceeded: {} tokens reached hard limit of {}",
+                "turn budget exceeded: {} uncached tokens reached hard limit of {} (post-hoc limit, not a spend cap; worktree changes preserved; resume with a narrower brief or raise T3_WORKER_HARD_TOKEN_BUDGET)",
                 self.total_tokens, self.hard_tokens
             ));
         }
         if self.total_tokens >= self.soft_tokens && !self.warned {
             self.warned = true;
             return BudgetAction::Warn(format!(
-                "[automatic notice] Turn budget warning: {} of {} soft token budget used (hard stop at {}). Report intermediate progress and wrap up or switch strategy before the hard stop.",
+                "[automatic notice] Turn budget warning: {} of {} soft token budget used (hard stop at {}; post-hoc limit, not a spend cap). Report intermediate progress and wrap up or switch strategy before the hard stop.",
                 self.total_tokens, self.soft_tokens, self.hard_tokens
             ));
         }
@@ -153,18 +185,14 @@ impl TurnBudgetWatchdog {
     }
 }
 
-fn env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
+fn parse_usize(raw: Option<String>, default: usize) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|&value| value > 0)
         .unwrap_or(default)
 }
 
-fn env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
+fn parse_u64(raw: Option<String>, default: u64) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&value| value > 0)
         .unwrap_or(default)
 }
@@ -910,10 +938,19 @@ mod tests {
 
     #[test]
     fn worker_profile_enforces_tighter_tool_and_token_budgets_than_full() {
-        let mut worker = TurnBudgetWatchdog::for_profile(McpToolProfile::Worker);
-        let mut full = TurnBudgetWatchdog::for_profile(McpToolProfile::Full);
+        assert_eq!(WORKER_SOFT_TOOL_BUDGET, 15);
+        assert_eq!(WORKER_HARD_TOOL_BUDGET, 30);
+        assert_eq!(WORKER_SOFT_TOKEN_BUDGET, 500_000);
+        assert_eq!(WORKER_HARD_TOKEN_BUDGET, 1_000_000);
+
+        let mut worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        let mut full =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Orchestrator, |_| None);
         assert_eq!(worker.soft_tool_calls, WORKER_SOFT_TOOL_BUDGET);
         assert_eq!(worker.hard_tool_calls, WORKER_HARD_TOOL_BUDGET);
+        assert_eq!(worker.soft_tokens, WORKER_SOFT_TOKEN_BUDGET);
+        assert_eq!(worker.hard_tokens, WORKER_HARD_TOKEN_BUDGET);
         assert_eq!(full.soft_tool_calls, DEFAULT_SOFT_TOOL_BUDGET);
         assert_eq!(full.hard_tool_calls, DEFAULT_HARD_TOOL_BUDGET);
 
@@ -924,8 +961,10 @@ mod tests {
         assert!(matches!(worker.on_tool_call(), BudgetAction::Warn(_)));
         assert_eq!(full.on_tool_call(), BudgetAction::None);
 
-        let mut worker_tok = TurnBudgetWatchdog::for_profile(McpToolProfile::Worker);
-        let mut full_tok = TurnBudgetWatchdog::for_profile(McpToolProfile::Full);
+        let mut worker_tok =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        let mut full_tok =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Orchestrator, |_| None);
         assert!(matches!(
             worker_tok.on_usage(WORKER_SOFT_TOKEN_BUDGET, 0, 0),
             BudgetAction::Warn(_)
@@ -938,5 +977,76 @@ mod tests {
             worker_tok.on_usage(WORKER_HARD_TOKEN_BUDGET, 0, 0),
             BudgetAction::Stop(_)
         ));
+    }
+
+    #[test]
+    fn worker_budget_env_overrides_can_restore_limits_and_resume_after_stop() {
+        let mut default_worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        for _ in 1..15 {
+            assert_eq!(default_worker.on_tool_call(), BudgetAction::None);
+        }
+        assert!(matches!(
+            default_worker.on_tool_call(),
+            BudgetAction::Warn(_)
+        ));
+        // Soft warning allows the turn to continue until the hard limit.
+        for _ in 16..30 {
+            assert_eq!(default_worker.on_tool_call(), BudgetAction::None);
+        }
+        let stop = default_worker.on_tool_call();
+        assert!(matches!(
+            stop,
+            BudgetAction::Stop(ref msg) if msg.contains("worktree changes preserved")
+        ));
+
+        // Raising limits via env overrides allows a resumed turn to run with restored budgets.
+        let mut resumed =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |key| match key {
+                "T3_WORKER_SOFT_TOOL_BUDGET" => Some("125".into()),
+                "T3_WORKER_HARD_TOOL_BUDGET" => Some("250".into()),
+                "T3_WORKER_SOFT_TOKEN_BUDGET" => Some("12500000".into()),
+                "T3_WORKER_HARD_TOKEN_BUDGET" => Some("25000000".into()),
+                _ => None,
+            });
+        assert_eq!(resumed.soft_tool_calls, 125);
+        assert_eq!(resumed.hard_tool_calls, 250);
+        assert_eq!(resumed.soft_tokens, 12_500_000);
+        assert_eq!(resumed.hard_tokens, 25_000_000);
+        for _ in 0..30 {
+            assert_eq!(resumed.on_tool_call(), BudgetAction::None);
+        }
+        assert_eq!(resumed.on_usage(1_500_000, 0, 0), BudgetAction::None);
+    }
+
+    #[test]
+    fn missing_usage_events_fall_back_to_worker_tool_limits() {
+        let mut worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        // No on_usage() calls at all: tool budget still warns at 15 and stops at 30.
+        for _ in 1..WORKER_SOFT_TOOL_BUDGET {
+            assert_eq!(worker.on_tool_call(), BudgetAction::None);
+        }
+        assert!(matches!(worker.on_tool_call(), BudgetAction::Warn(_)));
+        for _ in (WORKER_SOFT_TOOL_BUDGET + 1)..WORKER_HARD_TOOL_BUDGET {
+            assert_eq!(worker.on_tool_call(), BudgetAction::None);
+        }
+        assert!(matches!(worker.on_tool_call(), BudgetAction::Stop(_)));
+        assert_eq!(worker.total_tokens, 0);
+    }
+
+    #[test]
+    fn single_usage_overshoot_triggers_post_hoc_stop_immediately() {
+        let mut worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        let action = worker.on_usage(1_500_000, 50_000, 0);
+        match action {
+            BudgetAction::Stop(msg) => {
+                assert!(msg.contains("1550000"), "{msg}");
+                assert!(msg.contains("not a spend cap"), "{msg}");
+                assert!(msg.contains("worktree changes preserved"), "{msg}");
+            }
+            other => panic!("expected post-hoc hard stop, got {other:?}"),
+        }
     }
 }

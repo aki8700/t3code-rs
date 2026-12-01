@@ -174,6 +174,8 @@ CREATE TABLE IF NOT EXISTS swarm_members (
     state TEXT NOT NULL,
     role TEXT NOT NULL,
     last_read_seq INTEGER NOT NULL DEFAULT 0,
+    last_sent_roster_session_id TEXT,
+    last_sent_roster_hash TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (board_id, name)
 );
@@ -213,5 +215,12 @@ CREATE TABLE IF NOT EXISTS thread_context (
     output_tokens INTEGER NOT NULL,
     cache_read_tokens INTEGER NOT NULL,
     cache_write_tokens INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS thread_mcp_settings (
+    thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    mcp_tool_profile TEXT NOT NULL DEFAULT '"base"',
+    computer_use_enabled INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
