@@ -129,6 +129,9 @@ fn merge_patch(target: &mut RuntimeSettingsPatch, update: RuntimeSettingsPatch) 
     if update.auto_compact_enabled.is_some() {
         target.auto_compact_enabled = update.auto_compact_enabled;
     }
+    if update.antigravity_mcp_enabled.is_some() {
+        target.antigravity_mcp_enabled = update.antigravity_mcp_enabled;
+    }
 }
 
 fn validate_patch_providers(
@@ -379,6 +382,43 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_mcp_opt_in_persists_across_restart_and_can_be_disabled() {
+        let dir = TempDir::new("antigravity-mcp");
+        let cfg = test_config(dir.path().to_path_buf());
+        let initial = SettingsStore::load_or_init(&cfg);
+        assert!(!initial.get().antigravity_mcp_enabled);
+        initial
+            .patch(
+                RuntimeSettingsPatch {
+                    antigravity_mcp_enabled: Some(true),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert!(
+            SettingsStore::load_or_init(&cfg)
+                .get()
+                .antigravity_mcp_enabled
+        );
+
+        initial
+            .patch(
+                RuntimeSettingsPatch {
+                    antigravity_mcp_enabled: Some(false),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert!(
+            !SettingsStore::load_or_init(&cfg)
+                .get()
+                .antigravity_mcp_enabled
+        );
+    }
+
+    #[test]
     fn explicit_default_values_and_empty_lists_survive_config_changes() {
         let dir = TempDir::new("explicit-defaults");
         let cfg = test_config(dir.path().to_path_buf());
@@ -514,6 +554,7 @@ mod tests {
                     }]),
                     verify_max_auto_fixes: Some(7),
                     auto_compact_enabled: Some(true),
+                    ..Default::default()
                 },
                 &cfg.enabled_providers,
             )

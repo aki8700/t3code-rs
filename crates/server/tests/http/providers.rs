@@ -42,7 +42,9 @@ if [ "${1:-}" = --version ]; then
 fi
 printf '%s\n' "$*" >> agy-argv.txt
 case " $* " in *" --output-format stream-json "*) ;; *) exit 21 ;; esac
-case " $* " in *" --model gemini-4-hydrogen "*) ;; *) exit 22 ;; esac
+case " $* " in *" --model gemini-4-hydrogen-medium "*) ;; *) exit 22 ;; esac
+case " $* " in *" --mode default "*) ;; *) exit 25 ;; esac
+if [ "${T3_MCP_TOKEN+x}" = x ]; then exit 26; fi
 case " $* " in *" --print "*) ;; *) exit 23 ;; esac
 printf '%s\n' '{"event":"init","conversation_id":"fixture-agy"}'
 printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"agy fake answer"}}'
@@ -74,8 +76,25 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
             .as_array()
             .unwrap()
             .iter()
-            .any(|model| model["id"] == "gemini-4-hydrogen")
+            .any(|model| model["id"] == "gemini-4-hydrogen-medium")
     );
+    let model_ids = agy["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        model_ids,
+        [
+            "gemini-4-hydrogen-medium",
+            "gemini-4-carbon-medium",
+            "gemini-4-neon-high"
+        ]
+    );
+    assert!(agy["models"].as_array().unwrap().iter().all(|model| {
+        model["context_window"] == 512_000 && model["effort_levels"].as_array().unwrap().is_empty()
+    }));
     let project = json_req(
         &app,
         Method::POST,
@@ -90,7 +109,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
         Some(json!({
             "project_id":project["id"],
             "title":"Antigravity API fixture",
-            "model_selection":{"provider":"antigravity","model":"gemini-4-hydrogen"}
+            "model_selection":{"provider":"antigravity","model":"gemini-4-hydrogen-medium"}
         })),
     )
     .await;
@@ -121,7 +140,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
             "name":"agy-worker",
             "brief":"answer through the official CLI fixture",
             "provider":"antigravity",
-            "model":"gemini-4-hydrogen",
+            "model":"gemini-4-hydrogen-medium",
             "isolation":"shared"
         })),
     )

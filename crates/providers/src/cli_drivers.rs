@@ -383,13 +383,26 @@ fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
 fn antigravity_args(cmd: &mut Command, req: &TurnRequest) -> Input {
     cmd.args(["--output-format", "stream-json"]);
     model_effort_args(cmd, req);
+    if let Some(spec) = &req.mcp_injection {
+        cmd.env("T3_SERVER_URL", &spec.server_url);
+        cmd.env("T3_THREAD_ID", spec.thread_id.to_string());
+        if !spec.internal_token.is_empty() {
+            cmd.env("T3_MCP_TOKEN", &spec.internal_token);
+        } else {
+            cmd.env_remove("T3_MCP_TOKEN");
+        }
+    } else {
+        cmd.env_remove("T3_SERVER_URL");
+        cmd.env_remove("T3_THREAD_ID");
+        cmd.env_remove("T3_MCP_TOKEN");
+    }
     match (req.interaction_mode, req.runtime_mode) {
         (InteractionMode::Plan, _) => cmd.args(["--mode", "plan"]),
         (_, RuntimeMode::AutoAcceptEdits) => cmd.args(["--mode", "accept-edits"]),
         (_, RuntimeMode::FullAccess) => {
             cmd.args(["--mode", "auto", "--dangerously-skip-permissions"])
         }
-        (_, RuntimeMode::ApprovalRequired) => cmd,
+        (_, RuntimeMode::ApprovalRequired) => cmd.args(["--mode", "default"]),
     };
     if let Some(session) = &req.resume_session_id {
         cmd.args(["--conversation", session]);
@@ -483,6 +496,8 @@ mod tests {
                 "test-model",
                 "--effort",
                 "high",
+                "--mode",
+                "default",
                 "--conversation",
                 "existing session",
                 "--print",
@@ -504,6 +519,37 @@ mod tests {
             !args
                 .iter()
                 .any(|arg| arg == "--input-format" || arg == "-p")
+        );
+    }
+
+    #[test]
+    fn antigravity_mcp_environment_is_per_run_and_approval_mode_is_explicit() {
+        let req = request(ProviderId::Antigravity);
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let env = cmd.as_std().get_envs().collect::<Vec<_>>();
+        assert!(env.iter().any(|(key, value)| *key == "T3_SERVER_URL"
+            && *value == Some(std::ffi::OsStr::new("http://127.0.0.1:3780"))));
+        assert!(
+            env.iter()
+                .any(|(key, value)| *key == "T3_THREAD_ID" && value.is_some())
+        );
+        assert!(env.iter().any(|(key, value)| *key == "T3_MCP_TOKEN"
+            && *value == Some(std::ffi::OsStr::new("fixture-token"))));
+        assert!(
+            args(&cmd)
+                .windows(2)
+                .any(|pair| pair == ["--mode", "default"])
+        );
+
+        let mut disabled = request(ProviderId::Antigravity);
+        disabled.mcp_injection = None;
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &disabled);
+        assert!(
+            cmd.as_std().get_envs().all(|(key, value)| {
+                !key.to_string_lossy().starts_with("T3_") || value.is_none()
+            })
         );
     }
 

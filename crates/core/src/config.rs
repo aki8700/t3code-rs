@@ -117,6 +117,8 @@ pub struct RuntimeSettings {
     pub fallback_models: Vec<ModelSelection>,
     pub verify_max_auto_fixes: u32,
     pub auto_compact_enabled: bool,
+    /// Opt-in per-run T3 MCP injection for the Antigravity CLI.
+    pub antigravity_mcp_enabled: bool,
 }
 
 impl Default for RuntimeSettings {
@@ -129,6 +131,7 @@ impl Default for RuntimeSettings {
             fallback_models: Vec::new(),
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
             auto_compact_enabled: false,
+            antigravity_mcp_enabled: false,
         }
     }
 }
@@ -150,6 +153,7 @@ pub struct RuntimeSettingsPatch {
     pub verify_max_auto_fixes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_enabled: Option<bool>,
+    pub antigravity_mcp_enabled: Option<bool>,
 }
 
 impl RuntimeSettings {
@@ -208,6 +212,9 @@ impl RuntimeSettings {
         if let Some(auto_compact_enabled) = patch.auto_compact_enabled {
             candidate.auto_compact_enabled = auto_compact_enabled;
         }
+        if let Some(antigravity_mcp_enabled) = patch.antigravity_mcp_enabled {
+            candidate.antigravity_mcp_enabled = antigravity_mcp_enabled;
+        }
         candidate.validate()?;
         *self = candidate;
         Ok(())
@@ -239,6 +246,9 @@ pub struct ServerConfig {
     /// Opt-in SwiftCUA macOS Computer Use MCP injection (`cua mcp`) for supported providers.
     #[serde(default)]
     pub computer_use_enabled: bool,
+    /// Opt-in T3 MCP injection for Antigravity CLI runs.
+    #[serde(default)]
+    pub antigravity_mcp_enabled: bool,
     /// An absolute path to a local task-board helper that emits a JSON snapshot.
     #[serde(default)]
     pub task_board_helper: Option<PathBuf>,
@@ -271,6 +281,7 @@ impl Default for ServerConfig {
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
             auto_compact_enabled: false,
             computer_use_enabled: false,
+            antigravity_mcp_enabled: false,
             task_board_helper: None,
         }
     }
@@ -302,6 +313,7 @@ impl ServerConfig {
             fallback_models: self.fallback_models.clone(),
             verify_max_auto_fixes: self.verify_max_auto_fixes,
             auto_compact_enabled: self.auto_compact_enabled,
+            antigravity_mcp_enabled: self.antigravity_mcp_enabled,
         }
     }
 
@@ -313,6 +325,7 @@ impl ServerConfig {
         self.fallback_models = s.fallback_models.clone();
         self.verify_max_auto_fixes = s.verify_max_auto_fixes;
         self.auto_compact_enabled = s.auto_compact_enabled;
+        self.antigravity_mcp_enabled = s.antigravity_mcp_enabled;
     }
 
     pub fn resolved_cua_bin(&self) -> Option<PathBuf> {
@@ -458,7 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn antigravity_selections_decode_and_removed_runtime_fields_are_ignored() {
+    fn antigravity_selections_decode_and_runtime_mcp_opt_in_defaults_off() {
         let selection: ModelSelection =
             serde_json::from_str(r#"{"provider":"antigravity","model":"legacy-model"}"#).unwrap();
         assert_eq!(selection.provider, ProviderId::Antigravity);
@@ -468,7 +481,12 @@ mod tests {
             r#"{"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,
         )
         .unwrap();
-        assert_eq!(patch, RuntimeSettingsPatch::default());
+        assert_eq!(patch.antigravity_mcp_enabled, Some(true));
+        assert_eq!(patch.rate_limit_max_retries, None);
+        let mut settings = RuntimeSettings::default();
+        assert!(!settings.antigravity_mcp_enabled);
+        settings.apply_patch(patch).unwrap();
+        assert!(settings.antigravity_mcp_enabled);
     }
 
     #[test]
@@ -633,6 +651,7 @@ mod tests {
             }]),
             verify_max_auto_fixes: Some(10),
             auto_compact_enabled: Some(true),
+            ..Default::default()
         })
         .unwrap();
 

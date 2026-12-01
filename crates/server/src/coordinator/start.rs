@@ -106,7 +106,9 @@ impl RunCoordinator {
         } else {
             self.attachments(thread.id, &attachment_ids).await?
         };
-        let enable_mcp = driver.supports_mcp();
+        let enable_mcp = driver.supports_mcp()
+            || (selection.provider == ProviderId::Antigravity
+                && self.0.settings.get().antigravity_mcp_enabled);
         let (mcp_token, mcp_injection) = if enable_mcp {
             let token = self.0.tokens.register(ActiveMcpToken {
                 thread_id: thread.id,

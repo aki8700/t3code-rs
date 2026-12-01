@@ -189,6 +189,7 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
             auto_compact_enabled: false,
             rate_limit_max_retries: 2,
             fallback_models: [],
+            antigravity_mcp_enabled: false,
           },
           enabled_providers: ['codex'],
         };
@@ -210,9 +211,10 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
   assert.equal(autoCompactChk.checked, false);
   retriesInput.value = '1';
   autoCompactChk.checked = true;
+  find(form, 'Antigravity CLI で T3 MCP を有効にする').checked = true;
   await form.onsubmit({ preventDefault() {}, submitter: submitBtn });
   assert.equal(calls.length, 2);
   assert.equal(calls[1].opts.method, 'PATCH');
-  assert.deepEqual(calls[1].opts.json, { rate_limit_max_retries: 1, auto_compact_enabled: true });
+  assert.deepEqual(calls[1].opts.json, { rate_limit_max_retries: 1, auto_compact_enabled: true, antigravity_mcp_enabled: true });
   assert.equal(state.behavior, 'steer');
 });

@@ -177,6 +177,7 @@ export function createUsageMonitor({
     const origFixes = normNum(orig.verify_max_auto_fixes, 2);
     const origResume = orig.auto_resume_limited_threads !== false;
     const origAutoCompact = orig.auto_compact_enabled === true;
+    const origAntigravityMcp = orig.antigravity_mcp_enabled === true;
     const origRetries = Math.min(2, normNum(orig.rate_limit_max_retries, 2));
 
     let behavior = origBehavior;
@@ -191,6 +192,7 @@ export function createUsageMonitor({
     const retriesInp = h('input', { class: 'inp num', type: 'number', min: 0, max: 2, step: 1, inputmode: 'numeric', value: String(origRetries), 'aria-label': '容量エラー時の最大リトライ回数' });
     const resumeChk = h('input', { type: 'checkbox', checked: origResume, 'aria-label': 'レート制限時の自動再開' });
     const autoCompactChk = h('input', { type: 'checkbox', checked: origAutoCompact, 'aria-label': 'ターン前の自動圧縮' });
+    const agyMcpChk = h('input', { type: 'checkbox', checked: origAntigravityMcp, 'aria-label': 'Antigravity CLI で T3 MCP を有効にする' });
 
     // Ordered fallback models: provider select + model id input to add, ↑ / ↓ / 削除 per row.
     const fbList = h('div', { class: 'fb-list' });
@@ -240,6 +242,7 @@ export function createUsageMonitor({
         {
           id: 'settings-providers', label: 'プロバイダ',
           content: [
+            field('Antigravity CLI の T3 MCP', h('label', { class: 'switch' }, agyMcpChk, h('i')), '有効にすると実行中の Antigravity CLI に限り、MCP 接続情報を環境変数で渡します。'),
             field('クォータ枯渇時のフォールバックモデル', h('div', { class: 'stack' }, fbList, h('div', { class: 'fb-add' }, fbProv, fbModel, fbAdd)), 'プロバイダのクォータが枯渇したときに上から順に試します。'),
           ],
         },
@@ -288,6 +291,7 @@ export function createUsageMonitor({
           if (fixes !== origFixes) patch.verify_max_auto_fixes = fixes;
           if (resumeChk.checked !== origResume) patch.auto_resume_limited_threads = resumeChk.checked;
           if (autoCompactChk.checked !== origAutoCompact) patch.auto_compact_enabled = autoCompactChk.checked;
+          if (agyMcpChk.checked !== origAntigravityMcp) patch.antigravity_mcp_enabled = agyMcpChk.checked;
           const retries = Math.min(2, normNum(retriesInp.value, origRetries));
           if (retries !== origRetries) patch.rate_limit_max_retries = retries;
           if (JSON.stringify(fallbacks) !== JSON.stringify(origFallbacks)) patch.fallback_models = fallbacks;
