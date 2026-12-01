@@ -164,7 +164,11 @@ pub(crate) fn can_omit_mcp_fallback(
             RuntimeMode::FullAccess | RuntimeMode::AutoAcceptEdits
         ),
         ProviderId::Codex | ProviderId::OpenCode => runtime_mode == RuntimeMode::FullAccess,
-        ProviderId::GeminiApp | ProviderId::Mock | ProviderId::Unknown(_) => false,
+        // agy loads t3rs from its own registry, so T3 cannot assume the tools exist.
+        ProviderId::Antigravity
+        | ProviderId::GeminiApp
+        | ProviderId::Mock
+        | ProviderId::Unknown(_) => false,
     }
 }
 
@@ -1765,7 +1769,8 @@ fn default_worker_effort(provider: &ProviderId, worker_name: &str, brief: &str) 
                 "standard"
             }
         }
-        ProviderId::Mock | ProviderId::Unknown(_) => return None,
+        // agy model IDs already name the effort level.
+        ProviderId::Antigravity | ProviderId::Mock | ProviderId::Unknown(_) => return None,
     };
     Some(level.to_owned())
 }

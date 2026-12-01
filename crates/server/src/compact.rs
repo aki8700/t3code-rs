@@ -62,9 +62,10 @@ pub(crate) fn compaction_route(provider: &ProviderId) -> CompactionRoute {
         ProviderId::Codex => CompactionRoute::CodexInPlace,
         ProviderId::Claude => CompactionRoute::ClaudeSlashCompact,
         ProviderId::OpenCode => CompactionRoute::OpenCodeFork,
-        ProviderId::GeminiApp | ProviderId::Mock | ProviderId::Unknown(_) => {
-            CompactionRoute::Unsupported
-        }
+        ProviderId::Antigravity
+        | ProviderId::GeminiApp
+        | ProviderId::Mock
+        | ProviderId::Unknown(_) => CompactionRoute::Unsupported,
     }
 }
 
