@@ -45,7 +45,7 @@ pub(super) async fn run_turn_with_idle_timeout(
         cmd,
         input,
         secret,
-        t3_core::McpToolProfile::Full,
+        t3_core::McpToolProfile::Orchestrator,
         tx,
         idle_timeout,
     )

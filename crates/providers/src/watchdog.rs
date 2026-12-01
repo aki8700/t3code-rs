@@ -49,12 +49,12 @@ impl Default for TurnBudgetWatchdog {
 
 impl TurnBudgetWatchdog {
     pub(crate) fn from_env() -> Self {
-        Self::for_profile(McpToolProfile::Full)
+        Self::for_profile(McpToolProfile::Orchestrator)
     }
 
     pub(crate) fn for_profile(profile: McpToolProfile) -> Self {
         let (soft_tool_calls, hard_tool_calls, soft_tokens, hard_tokens) = match profile {
-            McpToolProfile::Full => {
+            McpToolProfile::Base | McpToolProfile::Orchestrator => {
                 let soft_tools = env_usize("T3_SOFT_TOOL_BUDGET", DEFAULT_SOFT_TOOL_BUDGET);
                 let hard_tools =
                     env_usize("T3_HARD_TOOL_BUDGET", DEFAULT_HARD_TOOL_BUDGET).max(soft_tools);
@@ -911,7 +911,7 @@ mod tests {
     #[test]
     fn worker_profile_enforces_tighter_tool_and_token_budgets_than_full() {
         let mut worker = TurnBudgetWatchdog::for_profile(McpToolProfile::Worker);
-        let mut full = TurnBudgetWatchdog::for_profile(McpToolProfile::Full);
+        let mut full = TurnBudgetWatchdog::for_profile(McpToolProfile::Orchestrator);
         assert_eq!(worker.soft_tool_calls, WORKER_SOFT_TOOL_BUDGET);
         assert_eq!(worker.hard_tool_calls, WORKER_HARD_TOOL_BUDGET);
         assert_eq!(full.soft_tool_calls, DEFAULT_SOFT_TOOL_BUDGET);
@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(full.on_tool_call(), BudgetAction::None);
 
         let mut worker_tok = TurnBudgetWatchdog::for_profile(McpToolProfile::Worker);
-        let mut full_tok = TurnBudgetWatchdog::for_profile(McpToolProfile::Full);
+        let mut full_tok = TurnBudgetWatchdog::for_profile(McpToolProfile::Orchestrator);
         assert!(matches!(
             worker_tok.on_usage(WORKER_SOFT_TOKEN_BUDGET, 0, 0),
             BudgetAction::Warn(_)
