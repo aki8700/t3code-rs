@@ -195,48 +195,12 @@ impl RunCoordinator {
         meta: QueuedMeta,
         busy: bool,
     ) -> CoreResult<Uuid> {
-        let id = Uuid::new_v4();
-        let item = prompt_item(thread.id, id, &message);
-        let selection = message
-            .model_selection
-            .unwrap_or_else(|| thread.model_selection.clone());
+        let params = build_queued_run_params(thread, message, meta);
+        let id = params.run.id;
         let (run, item) = self
             .0
             .store
-            .enqueue_run(
-                Run {
-                    id,
-                    thread_id: thread.id,
-                    ordinal: 0,
-                    provider: selection.provider.clone(),
-                    model: selection.model.clone(),
-                    effort: selection.effort.clone(),
-                    status: RunStatus::Queued,
-                    prompt: message.prompt,
-                    provider_session_id: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_tokens: None,
-                    cache_creation_tokens: None,
-                    reasoning_tokens: None,
-                    duration_ms: None,
-                    error_message: None,
-                    started_at: Utc::now(),
-                    completed_at: None,
-                },
-                item,
-                QueuedRunInput {
-                    model_selection: selection,
-                    attachment_ids: message.attachment_ids,
-                    notify_parent: meta.notify_parent,
-                    wake_depth: meta.wake_depth,
-                    mode_ceiling: meta.mode_ceiling,
-                    verify_fix_depth: meta.verify_fix_depth,
-                    last_verify_signature: meta.last_verify_signature,
-                    verify_dead_ends: meta.verify_dead_ends,
-                    fallback_attempts: meta.fallback_attempts,
-                },
-            )
+            .enqueue_run(params.run, params.item, params.input)
             .await?;
         self.cancel_quota_timer(thread.id);
         if busy {
@@ -413,5 +377,51 @@ impl RunCoordinator {
         self.0.providers.get(model.provider.clone()).ok_or_else(|| {
             CoreError::InvalidArgument(format!("provider {} is disabled", model.provider.as_str()))
         })
+    }
+}
+
+pub(super) fn build_queued_run_params(
+    thread: &Thread,
+    message: Message,
+    meta: QueuedMeta,
+) -> t3_store::FollowupRunParams {
+    let id = Uuid::new_v4();
+    let item = prompt_item(thread.id, id, &message);
+    let selection = message
+        .model_selection
+        .unwrap_or_else(|| thread.model_selection.clone());
+    t3_store::FollowupRunParams {
+        run: Run {
+            id,
+            thread_id: thread.id,
+            ordinal: 0,
+            provider: selection.provider.clone(),
+            model: selection.model.clone(),
+            effort: selection.effort.clone(),
+            status: RunStatus::Queued,
+            prompt: message.prompt,
+            provider_session_id: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            error_message: None,
+            started_at: Utc::now(),
+            completed_at: None,
+        },
+        item,
+        input: QueuedRunInput {
+            model_selection: selection,
+            attachment_ids: message.attachment_ids,
+            notify_parent: meta.notify_parent,
+            wake_depth: meta.wake_depth,
+            mode_ceiling: meta.mode_ceiling,
+            verify_fix_depth: meta.verify_fix_depth,
+            last_verify_signature: meta.last_verify_signature,
+            verify_dead_ends: meta.verify_dead_ends,
+            fallback_attempts: meta.fallback_attempts,
+        },
     }
 }

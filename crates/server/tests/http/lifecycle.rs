@@ -3,7 +3,8 @@ use axum::http::Method;
 use serde_json::json;
 use std::time::Duration;
 use t3_core::{
-    AuthConfig, ProviderId, RunStatus, ServerConfig, ThreadStatus, TurnItemKind, WsServerMessage,
+    AuthConfig, ProviderId, RunStatus, ServerConfig, Store, ThreadStatus, TurnItemKind,
+    WsServerMessage,
 };
 use t3_server::{ServerState, router};
 use uuid::Uuid;
@@ -1073,4 +1074,140 @@ printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":
     );
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn busy_sqlite_on_finish_keeps_notified_memory_and_db_consistent() {
+    let tmp = TempDir::new();
+    let state = tmp.state(AuthConfig::LocalOnly);
+    let config = state.config.clone();
+    let store = state.store.clone();
+    let coordinator = state.coordinator.clone();
+    let mut events = coordinator.subscribe();
+    let app = router(state);
+
+    let thread_id = create_parent(&app, &tmp.0).await;
+    let first = json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/messages"),
+        Some(json!({"prompt": "[slow] hold during finish"})),
+    )
+    .await;
+    let run_id: Uuid = serde_json::from_value(first["run_id"].clone()).unwrap();
+    let queued = json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/messages"),
+        Some(json!({"prompt": "queued follow-up", "behavior": "queue"})),
+    )
+    .await;
+    let queued_followup_id: Uuid = serde_json::from_value(queued["run_id"].clone()).unwrap();
+
+    // Wait until the slow run is mid-turn so its initial Running state is persisted.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                WsServerMessage::Delta { thread_id: id, .. } if id == thread_id
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("slow run did not emit delta");
+
+    // Hold a separate SQLite write transaction so finish_run_and_thread hits SQLITE_BUSY.
+    let blocker = rusqlite::Connection::open(config.db_path()).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let mut saw_persist_error = false;
+    let mut saw_terminal_run_event = false;
+    let mut saw_terminal_thread_event = false;
+    tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            match events.recv().await.unwrap() {
+                WsServerMessage::Error { message }
+                    if message.contains("Could not persist completion")
+                        && message.contains(&run_id.to_string()) =>
+                {
+                    saw_persist_error = true;
+                    break;
+                }
+                WsServerMessage::RunStatusChanged {
+                    thread_id: id,
+                    run_id: event_run_id,
+                    status,
+                    ..
+                } if id == thread_id
+                    && event_run_id == run_id
+                    && matches!(
+                        status,
+                        RunStatus::Completed
+                            | RunStatus::Failed
+                            | RunStatus::Cancelled
+                            | RunStatus::RateLimited
+                    ) =>
+                {
+                    saw_terminal_run_event = true;
+                    break;
+                }
+                WsServerMessage::ThreadStatusChanged {
+                    thread_id: id,
+                    status,
+                } if id == thread_id
+                    && matches!(
+                        status,
+                        ThreadStatus::Completed
+                            | ThreadStatus::Failed
+                            | ThreadStatus::Interrupted
+                            | ThreadStatus::RateLimited
+                    ) =>
+                {
+                    saw_terminal_thread_event = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for persist failure error event");
+
+    blocker.execute_batch("ROLLBACK;").unwrap();
+    drop(blocker);
+
+    assert!(
+        saw_persist_error,
+        "expected WsServerMessage::Error on persist failure"
+    );
+    assert!(
+        !saw_terminal_run_event,
+        "terminal RunStatusChanged must not be emitted when finish_run_and_thread fails"
+    );
+    assert!(
+        !saw_terminal_thread_event,
+        "terminal ThreadStatusChanged must not be emitted when finish_run_and_thread fails"
+    );
+
+    let snapshot = coordinator.monitor_snapshot(0).await.unwrap();
+    assert!(
+        snapshot
+            .active_runs
+            .iter()
+            .any(|run| run.thread_id == thread_id && run.run_id == run_id),
+        "in-memory active run must remain registered while DB stays Running: {:?}",
+        snapshot.active_runs
+    );
+
+    let db_thread = store.get_thread(thread_id).await.unwrap();
+    assert_eq!(db_thread.status, ThreadStatus::Running);
+    let db_runs = store.list_runs(thread_id).await.unwrap();
+    assert_eq!(db_runs.len(), 2);
+    assert_eq!(db_runs[0].id, run_id);
+    assert_eq!(db_runs[0].status, RunStatus::Running);
+    assert!(db_runs[0].completed_at.is_none());
+    assert_eq!(db_runs[1].id, queued_followup_id);
+    assert_eq!(db_runs[1].status, RunStatus::Queued);
 }
