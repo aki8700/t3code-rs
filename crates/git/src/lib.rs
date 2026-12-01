@@ -1,7 +1,6 @@
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "pre-existing unwrap/expect; cleanup tracked outside T3-63"
+    reason = "pre-existing unwrap; cleanup tracked outside T3-63"
 )]
 
 pub mod coalesce;

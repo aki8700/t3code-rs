@@ -1,4 +1,7 @@
-use super::{process_error, process_start_time};
+use super::{
+    lifecycle::GroupCleanup,
+    stream::{process_error, process_start_time},
+};
 use std::io;
 use std::{
     io::{Read, Write},
@@ -118,7 +121,7 @@ pub(super) async fn spawn(mut cmd: Command) -> CoreResult<io::Result<Child>> {
             let _entered = runtime.enter();
             // A dropped turn cannot adopt the exec'd CLI, so its group is killed here.
             if let Err(Ok(child)) = child_tx.send(cmd.spawn()) {
-                super::GroupCleanup(child.id()).kill();
+                GroupCleanup(child.id()).kill();
             }
         })
         .map_err(process_error)?;
