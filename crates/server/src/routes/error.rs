@@ -21,8 +21,9 @@ impl IntoResponse for ApiError {
             CoreError::NotFound(_) => StatusCode::NOT_FOUND,
             CoreError::InvalidArgument(_) | CoreError::Git(_) => StatusCode::BAD_REQUEST,
             CoreError::Auth(_) => StatusCode::UNAUTHORIZED,
-            CoreError::Conflict(_) | CoreError::Provider(_) => StatusCode::CONFLICT,
-            CoreError::ProviderUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CoreError::Conflict(_) | CoreError::Provider(_) | CoreError::ProviderUnavailable(_) => {
+                StatusCode::CONFLICT
+            }
             CoreError::Storage(_) | CoreError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let message = if matches!(self.0, CoreError::Storage(_) | CoreError::Internal(_)) {
@@ -84,7 +85,7 @@ mod tests {
             ),
             (
                 CoreError::ProviderUnavailable("shutting down".into()),
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::CONFLICT,
                 "provider unavailable: shutting down",
             ),
             (

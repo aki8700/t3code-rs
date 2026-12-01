@@ -26,3 +26,31 @@ pub(crate) enum CliError {
 }
 
 pub(crate) type CliResult<T> = Result<T, CliError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_error_preserves_legacy_display_format() {
+        assert_eq!(
+            CliError::HttpStatus {
+                status: StatusCode::BAD_REQUEST,
+                detail: "git error: dirty".into(),
+            }
+            .to_string(),
+            "HTTP 400 Bad Request: git error: dirty"
+        );
+        assert_eq!(
+            CliError::HttpEmpty {
+                status: StatusCode::CONFLICT,
+            }
+            .to_string(),
+            "HTTP 409 Conflict"
+        );
+        assert_eq!(
+            CliError::Config("invalid config".into()).to_string(),
+            "invalid config"
+        );
+    }
+}
