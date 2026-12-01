@@ -3,7 +3,8 @@ use axum::http::Method;
 use serde_json::json;
 use std::time::Duration;
 use t3_core::{
-    AuthConfig, ProviderId, RunStatus, ServerConfig, ThreadStatus, TurnItemKind, WsServerMessage,
+    AuthConfig, ProviderId, RunStatus, ServerConfig, Store, ThreadStatus, TurnItemKind,
+    WsServerMessage,
 };
 use t3_server::{ServerState, router};
 use uuid::Uuid;
@@ -644,19 +645,13 @@ async fn pause_all_holds_delegated_runs_but_keeps_user_messages_dispatchable() {
 
 #[tokio::test]
 async fn pause_all_waiting_delegation_does_not_return_an_idle_empty_result() {
-    let tmp = TempDir::new();
-    let state = tmp.state(AuthConfig::LocalOnly);
-    let app = router(state);
-    let parent_id = create_parent(&app, &tmp.0).await;
+    let mut test_app = TestApp::new();
+    let parent_id = test_app.create_parent().await;
 
-    json_req(
-        &app,
-        Method::PUT,
-        "/api/pause-all",
-        Some(json!({"paused":true})),
-    )
-    .await;
-    let wait_app = app.clone();
+    test_app
+        .json(Method::PUT, "/api/pause-all", Some(json!({"paused":true})))
+        .await;
+    let wait_app = test_app.app.clone();
     let mut waiting = tokio::spawn(async move {
         mcp_tool(
             &wait_app,
@@ -673,13 +668,37 @@ async fn pause_all_waiting_delegation_does_not_return_an_idle_empty_result() {
         )
         .await
     });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
-            .await
-            .is_err(),
-        "a Wait delegation held by Pause all must remain pending"
-    );
-    mcp_tool(&app, "pause_all", json!({"paused":false})).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let threads = test_app.json(Method::GET, "/api/threads", None).await;
+            if let Some(child_id) = threads.as_array().unwrap().iter().find_map(|thread| {
+                (thread["parent_thread_id"] == json!(parent_id)
+                    && thread["title"] == "Paused wait child")
+                    .then(|| thread["id"].as_str().unwrap().to_owned())
+            }) {
+                let detail = test_app
+                    .json(Method::GET, &format!("/api/threads/{child_id}"), None)
+                    .await;
+                if detail["runs"]
+                    .as_array()
+                    .is_some_and(|runs| !runs.is_empty() && runs[0]["status"] == "queued")
+                {
+                    break;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(25), test_app.events.recv()).await;
+        }
+    })
+    .await
+    .expect("paused wait child should be queued");
+    assert_future_pending(
+        &mut waiting,
+        "a Wait delegation held by Pause all must remain pending",
+    )
+    .await;
+    test_app
+        .mcp_tool("pause_all", json!({"paused":false}))
+        .await;
     let resumed = tokio::time::timeout(Duration::from_secs(10), waiting)
         .await
         .unwrap()
@@ -688,41 +707,37 @@ async fn pause_all_waiting_delegation_does_not_return_an_idle_empty_result() {
     assert_eq!(resumed["summary"], "wait for the pause to lift");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn pause_all_keeps_waiting_delegation_open_across_fallback_followup() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = TempDir::new();
-    let fake_claude = tmp.0.join("fake-claude-fallback");
-    std::fs::write(
-        &fake_claude,
+    let wait_release = shell_wait_for_file("release-fallback");
+    let script = format!(
         r#"#!/bin/sh
 IFS= read -r line
-sleep 1
-printf '%s\n' '{"type":"error","error":{"type":"usage_limit","message":"You have hit your weekly usage limit","reset_at":"2030-01-01T00:00:00Z"}}'
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut cfg = ServerConfig {
-        data_dir: tmp.0.join("server"),
-        enabled_providers: vec![ProviderId::Claude, ProviderId::Mock],
-        fallback_models: vec![t3_core::ModelSelection {
+touch fallback-started
+{wait_release}
+printf '%s\n' '{{"type":"error","error":{{"type":"usage_limit","message":"You have hit your weekly usage limit","reset_at":"2030-01-01T00:00:00Z"}}}}'
+"#
+    );
+    let mut test_app = TestApp::with_config(|cfg, workspace| {
+        let fake_claude = workspace.join("fake-claude-fallback");
+        std::fs::write(&fake_claude, &script).unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cfg.enabled_providers = vec![ProviderId::Claude, ProviderId::Mock];
+        cfg.fallback_models = vec![t3_core::ModelSelection {
             provider: ProviderId::Mock,
             model: "mock".into(),
             effort: None,
             agent: None,
-        }],
-        verify_max_auto_fixes: 1,
-        auth: AuthConfig::LocalOnly,
-        ..Default::default()
-    };
-    cfg.providers.claude_bin = fake_claude;
-    let state = ServerState::new(cfg, "http://127.0.0.1:3774".into()).unwrap();
-    let app = router(state);
-    let parent_id = create_parent(&app, &tmp.0).await;
+        }];
+        cfg.verify_max_auto_fixes = 1;
+        cfg.providers.claude_bin = fake_claude;
+    });
+    let parent_id = test_app.create_parent().await;
 
-    let wait_app = app.clone();
+    let wait_app = test_app.app.clone();
     let mut waiting = tokio::spawn(async move {
         mcp_tool(
             &wait_app,
@@ -740,53 +755,47 @@ printf '%s\n' '{"type":"error","error":{"type":"usage_limit","message":"You have
         .await
     });
 
-    let child_id = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let threads = json_req(&app, Method::GET, "/api/threads", None).await;
-            if let Some(thread) = threads.as_array().unwrap().iter().find(|thread| {
-                thread["parent_thread_id"] == json!(parent_id)
-                    && thread["title"] == "Verify follow-up wait child"
-            }) {
-                let id: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
-                if thread["status"] == "running" {
-                    break id;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("delegated child should start");
-    json_req(
-        &app,
-        Method::PUT,
-        "/api/pause-all",
-        Some(json!({"paused":true})),
+    wait_for_file(
+        &test_app.dir.0.join("fallback-started"),
+        Duration::from_secs(5),
     )
     .await;
+    let threads = test_app.json(Method::GET, "/api/threads", None).await;
+    let child_id: Uuid = threads
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| {
+            thread["parent_thread_id"] == json!(parent_id)
+                && thread["title"] == "Verify follow-up wait child"
+        })
+        .map(|thread| serde_json::from_value(thread["id"].clone()).unwrap())
+        .expect("delegated child should exist");
+    test_app
+        .json(Method::PUT, "/api/pause-all", Some(json!({"paused":true})))
+        .await;
+    std::fs::write(test_app.dir.0.join("release-fallback"), "ready").unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let detail =
-                json_req(&app, Method::GET, &format!("/api/threads/{child_id}"), None).await;
+            let detail = test_app
+                .json(Method::GET, &format!("/api/threads/{child_id}"), None)
+                .await;
             if detail["runs"].as_array().unwrap().len() == 2
                 && detail["runs"][1]["status"] == "queued"
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(25), test_app.events.recv()).await;
         }
     })
     .await
     .expect("the verify follow-up should remain queued while paused");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
-            .await
-            .is_err(),
-        "Wait must cover the queued verify follow-up"
-    );
+    assert_future_pending(&mut waiting, "Wait must cover the queued verify follow-up").await;
 
-    mcp_tool(&app, "pause_all", json!({"paused":false})).await;
+    test_app
+        .mcp_tool("pause_all", json!({"paused":false}))
+        .await;
     let result = tokio::time::timeout(Duration::from_secs(10), waiting)
         .await
         .unwrap()
@@ -1073,4 +1082,140 @@ printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":
     );
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn busy_sqlite_on_finish_keeps_notified_memory_and_db_consistent() {
+    let tmp = TempDir::new();
+    let state = tmp.state(AuthConfig::LocalOnly);
+    let config = state.config.clone();
+    let store = state.store.clone();
+    let coordinator = state.coordinator.clone();
+    let mut events = coordinator.subscribe();
+    let app = router(state);
+
+    let thread_id = create_parent(&app, &tmp.0).await;
+    let first = json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/messages"),
+        Some(json!({"prompt": "[slow] hold during finish"})),
+    )
+    .await;
+    let run_id: Uuid = serde_json::from_value(first["run_id"].clone()).unwrap();
+    let queued = json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/messages"),
+        Some(json!({"prompt": "queued follow-up", "behavior": "queue"})),
+    )
+    .await;
+    let queued_followup_id: Uuid = serde_json::from_value(queued["run_id"].clone()).unwrap();
+
+    // Wait until the slow run is mid-turn so its initial Running state is persisted.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                WsServerMessage::Delta { thread_id: id, .. } if id == thread_id
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("slow run did not emit delta");
+
+    // Hold a separate SQLite write transaction so finish_run_and_thread hits SQLITE_BUSY.
+    let blocker = rusqlite::Connection::open(config.db_path()).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let mut saw_persist_error = false;
+    let mut saw_terminal_run_event = false;
+    let mut saw_terminal_thread_event = false;
+    tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            match events.recv().await.unwrap() {
+                WsServerMessage::Error { message }
+                    if message.contains("Could not persist completion")
+                        && message.contains(&run_id.to_string()) =>
+                {
+                    saw_persist_error = true;
+                    break;
+                }
+                WsServerMessage::RunStatusChanged {
+                    thread_id: id,
+                    run_id: event_run_id,
+                    status,
+                    ..
+                } if id == thread_id
+                    && event_run_id == run_id
+                    && matches!(
+                        status,
+                        RunStatus::Completed
+                            | RunStatus::Failed
+                            | RunStatus::Cancelled
+                            | RunStatus::RateLimited
+                    ) =>
+                {
+                    saw_terminal_run_event = true;
+                    break;
+                }
+                WsServerMessage::ThreadStatusChanged {
+                    thread_id: id,
+                    status,
+                } if id == thread_id
+                    && matches!(
+                        status,
+                        ThreadStatus::Completed
+                            | ThreadStatus::Failed
+                            | ThreadStatus::Interrupted
+                            | ThreadStatus::RateLimited
+                    ) =>
+                {
+                    saw_terminal_thread_event = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for persist failure error event");
+
+    blocker.execute_batch("ROLLBACK;").unwrap();
+    drop(blocker);
+
+    assert!(
+        saw_persist_error,
+        "expected WsServerMessage::Error on persist failure"
+    );
+    assert!(
+        !saw_terminal_run_event,
+        "terminal RunStatusChanged must not be emitted when finish_run_and_thread fails"
+    );
+    assert!(
+        !saw_terminal_thread_event,
+        "terminal ThreadStatusChanged must not be emitted when finish_run_and_thread fails"
+    );
+
+    let snapshot = coordinator.monitor_snapshot(0).await.unwrap();
+    assert!(
+        snapshot
+            .active_runs
+            .iter()
+            .any(|run| run.thread_id == thread_id && run.run_id == run_id),
+        "in-memory active run must remain registered while DB stays Running: {:?}",
+        snapshot.active_runs
+    );
+
+    let db_thread = store.get_thread(thread_id).await.unwrap();
+    assert_eq!(db_thread.status, ThreadStatus::Running);
+    let db_runs = store.list_runs(thread_id).await.unwrap();
+    assert_eq!(db_runs.len(), 2);
+    assert_eq!(db_runs[0].id, run_id);
+    assert_eq!(db_runs[0].status, RunStatus::Running);
+    assert!(db_runs[0].completed_at.is_none());
+    assert_eq!(db_runs[1].id, queued_followup_id);
+    assert_eq!(db_runs[1].status, RunStatus::Queued);
 }

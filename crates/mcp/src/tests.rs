@@ -370,7 +370,7 @@ fn tool_argument_fields_match_the_declared_schemas() {
     ];
     expected.extend(code_tools::argument_fields());
 
-    let listed = tool_catalog::list(McpToolProfile::Full);
+    let listed = tool_catalog::list(McpToolProfile::Orchestrator);
     assert_eq!(listed.len(), expected.len());
     for (name, fields) in expected {
         assert_schema_keys(listed_schema(&listed, name), fields, name);
@@ -410,8 +410,20 @@ fn every_tool_schema_closes_object_properties() {
         }
     }
 
-    for tool in tool_catalog::list(McpToolProfile::Full) {
-        check(&tool["inputSchema"], tool["name"].as_str().unwrap());
+    for profile in [
+        McpToolProfile::Base,
+        McpToolProfile::Worker,
+        McpToolProfile::Orchestrator,
+    ] {
+        let listed = tool_catalog::list(profile);
+        let names: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, profile.allowed_tools(), "{profile:?}");
+        for tool in listed {
+            assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            check(schema, tool["name"].as_str().unwrap());
+        }
     }
 }
 
@@ -687,16 +699,19 @@ async fn task_diff_and_task_merge_enforce_permissions_and_dispatch() {
 }
 
 struct WorkerProfileBackend {
+    base_id: Uuid,
     worker_id: Uuid,
 }
 
 #[async_trait]
 impl OrchestratorBackend for WorkerProfileBackend {
     async fn tool_profile(&self, thread_id: Uuid) -> McpToolProfile {
-        if thread_id == self.worker_id {
+        if thread_id == self.base_id {
+            McpToolProfile::Base
+        } else if thread_id == self.worker_id {
             McpToolProfile::Worker
         } else {
-            McpToolProfile::Full
+            McpToolProfile::Orchestrator
         }
     }
     async fn get_thread(&self, _id: Uuid) -> CoreResult<Thread> {
@@ -751,9 +766,11 @@ impl OrchestratorBackend for WorkerProfileBackend {
 
 #[tokio::test]
 async fn worker_tool_profile_narrows_tools_list_and_blocks_disallowed_calls() {
+    let base_id = Uuid::new_v4();
     let worker_id = Uuid::new_v4();
-    let full_id = Uuid::new_v4();
-    let server = McpServer::new(WorkerProfileBackend { worker_id });
+    let orchestrator_id = Uuid::new_v4();
+    let server = McpServer::new(WorkerProfileBackend { base_id, worker_id });
+    let expected_base_tools = ["code_index", "code_slice", "code_grep", "code_diff"];
     let expected_worker_tools = [
         "swarm_status",
         "swarm_post_message",
@@ -762,16 +779,48 @@ async fn worker_tool_profile_narrows_tools_list_and_blocks_disallowed_calls() {
         "code_slice",
         "code_grep",
         "code_diff",
-        "compaction_econ",
     ];
     let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
 
-    let full_res = server
-        .handle(list_req.clone(), Some(full_id))
+    let orch_res = server
+        .handle(list_req.clone(), Some(orchestrator_id))
         .await
         .unwrap();
-    let full_len = full_res["result"]["tools"].as_array().unwrap().len();
-    assert!(full_len > expected_worker_tools.len());
+    let orch_len = orch_res["result"]["tools"].as_array().unwrap().len();
+    assert_eq!(orch_len, 22);
+
+    let base_res = server
+        .handle(list_req.clone(), Some(base_id))
+        .await
+        .unwrap();
+    let base_tools = base_res["result"]["tools"].as_array().unwrap();
+    assert_eq!(base_tools.len(), expected_base_tools.len());
+    let base_names: Vec<&str> = base_tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(base_names, expected_base_tools);
+
+    for forbidden in [
+        "swarm_status",
+        "swarm_add_worker",
+        "delegate_task",
+        "thread_list",
+        "thread_read",
+        "pause_all",
+        "compaction_econ",
+    ] {
+        let res = server
+            .handle(rpc_call(forbidden, json!({})), Some(base_id))
+            .await
+            .unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        let msg = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("not available in base profile"),
+            "unexpected error for {forbidden}: {msg}"
+        );
+    }
 
     let worker_res = server.handle(list_req, Some(worker_id)).await.unwrap();
     let worker_tools = worker_res["result"]["tools"].as_array().unwrap();
@@ -780,11 +829,15 @@ async fn worker_tool_profile_narrows_tools_list_and_blocks_disallowed_calls() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for allowed in expected_worker_tools {
-        assert!(names.contains(&allowed), "missing allowed tool {allowed}");
-    }
+    assert_eq!(names, expected_worker_tools);
+    assert!(!names.contains(&"compaction_econ"));
 
-    for forbidden in ["swarm_add_worker", "pause_all", "delegate_task"] {
+    for forbidden in [
+        "compaction_econ",
+        "swarm_add_worker",
+        "pause_all",
+        "delegate_task",
+    ] {
         let res = server
             .handle(rpc_call(forbidden, json!({})), Some(worker_id))
             .await

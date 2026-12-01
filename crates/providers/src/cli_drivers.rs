@@ -237,19 +237,9 @@ fn claude_args(cmd: &mut Command, req: &TurnRequest) -> Input {
     Input::StreamJson(content)
 }
 
-const WORKER_PREAPPROVED_TOOLS: [&str; 8] = [
-    "swarm_status",
-    "swarm_post_message",
-    "swarm_read_board",
-    "code_index",
-    "code_slice",
-    "code_grep",
-    "code_diff",
-    "compaction_econ",
-];
-
 fn should_inject_swiftcua(req: &TurnRequest, spec: &McpInjectionSpec) -> bool {
-    spec.cua_binary_path.is_some()
+    spec.computer_use_enabled
+        && spec.cua_binary_path.is_some()
         && req.interaction_mode != InteractionMode::Plan
         && spec.tool_profile != McpToolProfile::Worker
 }
@@ -258,38 +248,9 @@ fn should_inject_swiftcua(req: &TurnRequest, spec: &McpInjectionSpec) -> bool {
 /// delegated children at the caller's modes, so these cannot raise a child above its parent.
 /// `task_merge` writes into the parent workspace, so it is pre-approved only with edits.
 fn preapproved_t3rs_tools(mode: RuntimeMode, profile: McpToolProfile) -> Vec<String> {
-    if profile == McpToolProfile::Worker {
-        return WORKER_PREAPPROVED_TOOLS
-            .into_iter()
-            .map(|tool| format!("mcp__t3rs__{tool}"))
-            .collect();
-    }
-    const TOOLS: [&str; 20] = [
-        "orchestrator_capabilities",
-        "swarm_status",
-        "swarm_add_worker",
-        "swarm_post_message",
-        "swarm_read_board",
-        "swarm_kill_worker",
-        "delegate_task",
-        "task_status",
-        "task_cancel",
-        "task_diff",
-        "thread_list",
-        "thread_read",
-        "thread_send",
-        "thread_fork",
-        "orch_stats",
-        "code_index",
-        "code_slice",
-        "code_grep",
-        "code_diff",
-        "compaction_econ",
-    ];
-    let merge = (mode == RuntimeMode::AutoAcceptEdits).then_some("task_merge");
-    TOOLS
+    profile
+        .preapproved_tools(mode)
         .into_iter()
-        .chain(merge)
         .map(|tool| format!("mcp__t3rs__{tool}"))
         .collect()
 }
@@ -475,7 +436,8 @@ mod tests {
             internal_token: "fixture-token".into(),
             thread_id: Uuid::nil(),
             cua_binary_path: None,
-            tool_profile: McpToolProfile::Full,
+            computer_use_enabled: false,
+            tool_profile: McpToolProfile::Orchestrator,
         });
         req
     }
@@ -524,7 +486,7 @@ mod tests {
             .map(str::to_owned)
             .chain(preapproved_t3rs_tools(
                 RuntimeMode::AutoAcceptEdits,
-                McpToolProfile::Full,
+                McpToolProfile::Orchestrator,
             ))
             .chain(["--mcp-config".to_owned()])
             .collect::<Vec<_>>()
@@ -890,9 +852,22 @@ mod tests {
     #[test]
     fn swiftcua_mcp_is_injected_when_cua_binary_path_is_set() {
         let mut req = request(ProviderId::Claude);
-        req.mcp_injection.as_mut().unwrap().cua_binary_path = Some(PathBuf::from(
+        let spec = req.mcp_injection.as_mut().unwrap();
+        spec.cua_binary_path = Some(PathBuf::from(
             "/Applications/SwiftCUA.app/Contents/MacOS/cua",
         ));
+        // Without explicit per-thread opt-in, SwiftCUA must stay omitted even when binary is set.
+        let mut default_cmd = Command::new("claude");
+        claude_args(&mut default_cmd, &req);
+        let default_args = args(&default_cmd);
+        let idx = default_args
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .unwrap();
+        let default_mcp: serde_json::Value = serde_json::from_str(&default_args[idx + 1]).unwrap();
+        assert!(default_mcp["mcpServers"].get("swiftcua").is_none());
+
+        req.mcp_injection.as_mut().unwrap().computer_use_enabled = true;
 
         let mut claude_cmd = Command::new("claude");
         claude_args(&mut claude_cmd, &req);
@@ -944,7 +919,7 @@ mod tests {
     #[test]
     fn swiftcua_mcp_is_omitted_in_plan_mode_and_worker_profile() {
         for (interaction_mode, profile) in [
-            (InteractionMode::Plan, McpToolProfile::Full),
+            (InteractionMode::Plan, McpToolProfile::Orchestrator),
             (InteractionMode::Default, McpToolProfile::Worker),
         ] {
             let mut req = request(ProviderId::Claude);
@@ -953,6 +928,7 @@ mod tests {
             spec.cua_binary_path = Some(PathBuf::from(
                 "/Applications/SwiftCUA.app/Contents/MacOS/cua",
             ));
+            spec.computer_use_enabled = true;
             spec.tool_profile = profile;
 
             let mut claude_cmd = Command::new("claude");
@@ -983,10 +959,14 @@ mod tests {
             let oc_json: serde_json::Value = serde_json::from_str(&oc_env).unwrap();
             assert!(oc_json["mcp"].get("swiftcua").is_none());
         }
+        let base_tools = preapproved_t3rs_tools(RuntimeMode::AutoAcceptEdits, McpToolProfile::Base);
+        assert_eq!(base_tools.len(), McpToolProfile::BASE_TOOLS.len());
+        assert!(base_tools.iter().all(|t| !t.contains("delegate_task")));
         let worker_tools =
             preapproved_t3rs_tools(RuntimeMode::AutoAcceptEdits, McpToolProfile::Worker);
-        assert_eq!(worker_tools.len(), WORKER_PREAPPROVED_TOOLS.len());
+        assert_eq!(worker_tools.len(), McpToolProfile::WORKER_TOOLS.len());
         assert!(worker_tools.iter().all(|t| !t.contains("swarm_add_worker")));
+        assert!(worker_tools.iter().all(|t| !t.contains("compaction_econ")));
     }
 
     #[test]

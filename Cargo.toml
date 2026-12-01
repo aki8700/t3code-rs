@@ -40,7 +40,7 @@ serde_json = "1.0"
 tao = { version = "0.38.0", default-features = false, features = ["rwh_06"] }
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["full"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1" }
 toml = "0.8"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
@@ -59,6 +59,10 @@ t3-providers = { path = "crates/providers" }
 t3-maki = { path = "crates/maki" }
 t3-mcp = { path = "crates/mcp" }
 t3-server = { path = "crates/server" }
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
 
 [profile.release]
 lto = "thin"

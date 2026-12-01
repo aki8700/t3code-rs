@@ -14,7 +14,16 @@ use uuid::Uuid;
 // a git repository) followed by a plain post.
 #[cfg(unix)]
 pub async fn swarm_text_action_fixture(tmp: &TempDir, failing_turns: u32) -> (Router, Uuid) {
-    swarm_fixture(
+    let (app, id, _) = swarm_text_action_fixture_with_events(tmp, failing_turns).await;
+    (app, id)
+}
+
+#[cfg(unix)]
+pub async fn swarm_text_action_fixture_with_events(
+    tmp: &TempDir,
+    failing_turns: u32,
+) -> (Router, Uuid, broadcast::Receiver<WsServerMessage>) {
+    swarm_fixture_with_events(
         tmp,
         &format!(
             r#"#!/bin/sh
@@ -73,27 +82,6 @@ pub async fn start_swarm(app: &Router, id: Uuid) {
         })),
     )
     .await;
-}
-
-#[cfg(unix)]
-pub async fn settled_calls(tmp: &TempDir) -> usize {
-    let mut last = 0;
-    let mut stable = 0;
-    for _ in 0..60 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let calls =
-            std::fs::read_to_string(tmp.0.join("calls")).map_or(0, |calls| calls.lines().count());
-        stable = if calls == last && calls > 1 {
-            stable + 1
-        } else {
-            0
-        };
-        last = calls;
-        if stable == 4 {
-            break;
-        }
-    }
-    last
 }
 
 #[cfg(unix)]
