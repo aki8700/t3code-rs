@@ -38,6 +38,7 @@ pub struct QueuedRun {
     pub restart_session: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct FinishRunParams {
     pub run_id: Uuid,
     pub thread_id: Uuid,
@@ -53,6 +54,7 @@ pub struct FinishRunParams {
     pub error_message: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct FollowupRunParams {
     pub run: Run,
     pub item: NewTurnItem,

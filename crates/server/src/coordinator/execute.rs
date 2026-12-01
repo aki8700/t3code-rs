@@ -491,37 +491,73 @@ impl RunCoordinator {
         outcome.reasoning_tokens = tokens.reasoning;
         let thread_status = settle::thread_status_for_run(status);
         let store = &self.0.store;
+        let finish_params = t3_store::FinishRunParams {
+            run_id,
+            thread_id,
+            status,
+            thread_status,
+            provider_session_id: outcome.session.clone(),
+            input_tokens: outcome.input,
+            output_tokens: outcome.output,
+            cache_read_tokens: outcome.cache_read,
+            cache_creation_tokens: outcome.cache_creation,
+            reasoning_tokens: outcome.reasoning_tokens,
+            duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            error_message: error.clone(),
+        };
         let followup_params = scheduled_auto_followup.map(|(followup_msg, followup_meta)| {
             queue::build_queued_run_params(&thread, followup_msg, followup_meta)
         });
-        let persisted = match store
-            .finish_run_and_thread(
-                t3_store::FinishRunParams {
-                    run_id,
-                    thread_id,
-                    status,
-                    thread_status,
-                    provider_session_id: outcome.session.clone(),
-                    input_tokens: outcome.input,
-                    output_tokens: outcome.output,
-                    cache_read_tokens: outcome.cache_read,
-                    cache_creation_tokens: outcome.cache_creation,
-                    reasoning_tokens: outcome.reasoning_tokens,
-                    duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                    error_message: error.clone(),
-                },
-                followup_params,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                tracing::error!(%error, %run_id, "Could not persist run completion");
-                t3_store::FinishedRunOutcome {
-                    followup: None,
-                    has_queued_runs: false,
+        const FINISH_PERSIST_ATTEMPTS: usize = 2;
+        const FINISH_PERSIST_RETRY_DELAY: std::time::Duration =
+            std::time::Duration::from_millis(50);
+        let mut persisted = None;
+        let mut persist_error = None;
+        for attempt in 1..=FINISH_PERSIST_ATTEMPTS {
+            match store
+                .finish_run_and_thread(finish_params.clone(), followup_params.clone())
+                .await
+            {
+                Ok(outcome) => {
+                    persisted = Some(outcome);
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        %thread_id,
+                        %run_id,
+                        attempt,
+                        max_attempts = FINISH_PERSIST_ATTEMPTS,
+                        "Could not persist run completion"
+                    );
+                    persist_error = Some(err);
+                    if attempt < FINISH_PERSIST_ATTEMPTS {
+                        tokio::time::sleep(FINISH_PERSIST_RETRY_DELAY).await;
+                    }
                 }
             }
+        }
+        let Some(persisted) = persisted else {
+            let err = persist_error
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown storage error".into());
+            tracing::error!(
+                error = %err,
+                %thread_id,
+                %run_id,
+                attempts = FINISH_PERSIST_ATTEMPTS,
+                "Exhausted retries persisting run completion; keeping run active to match database state"
+            );
+            drop(board_guard);
+            self.emit(WsServerMessage::Error {
+                message: format!(
+                    "Could not persist completion for run {run_id} after {FINISH_PERSIST_ATTEMPTS} attempts: {err}"
+                ),
+            });
+            drop(done);
+            drop(chained_dones);
+            return None;
         };
         self.settle_live_state(thread_id, run_id, outcome.session)
             .await;
