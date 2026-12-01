@@ -33,6 +33,7 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
             ("gemini-4-hydrogen-medium", Tier1Fast),
             ("gemini-4-carbon-medium", Tier2Review),
             ("gemini-4-neon-high", Tier3Arch),
+            ("gemini-pro-orchestrator-neon", Tier3Arch),
         ],
         Mock => &[("mock-fast", Tier0FreeLocal)],
         _ => &[],
@@ -41,6 +42,9 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
         .iter()
         .map(|&(id, tier)| {
             let mut spec = model(provider.clone(), id, tier);
+            if provider == Antigravity && id == "gemini-pro-orchestrator-neon" {
+                spec.label = "Orchestrator (Neon)".into();
+            }
             spec.is_free = tier == Tier0FreeLocal;
             spec.is_local = spec.is_free && !id.starts_with("opencode/");
             spec

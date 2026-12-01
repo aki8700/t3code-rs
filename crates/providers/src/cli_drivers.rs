@@ -382,7 +382,11 @@ fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
 
 fn antigravity_args(cmd: &mut Command, req: &TurnRequest) -> Input {
     cmd.args(["--output-format", "stream-json"]);
-    model_effort_args(cmd, req);
+    if req.model_selection.model == "gemini-pro-orchestrator-neon" {
+        cmd.args(["--model", &req.model_selection.model]);
+    } else {
+        model_effort_args(cmd, req);
+    }
     if let Some(spec) = &req.mcp_injection {
         cmd.env("T3_SERVER_URL", &spec.server_url);
         cmd.env("T3_THREAD_ID", spec.thread_id.to_string());
@@ -551,6 +555,21 @@ mod tests {
                 !key.to_string_lossy().starts_with("T3_") || value.is_none()
             })
         );
+    }
+
+    #[test]
+    fn antigravity_orchestrator_uses_its_saved_role_efforts_without_cli_effort_override() {
+        let mut req = request(ProviderId::Antigravity);
+        req.model_selection.model = "gemini-pro-orchestrator-neon".into();
+        req.model_selection.effort = Some("high".into());
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let args = args(&cmd);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--model", "gemini-pro-orchestrator-neon"])
+        );
+        assert!(!args.iter().any(|arg| arg == "--effort"));
     }
 
     #[tokio::test]

@@ -42,7 +42,11 @@ if [ "${1:-}" = --version ]; then
 fi
 printf '%s\n' "$*" >> agy-argv.txt
 case " $* " in *" --output-format stream-json "*) ;; *) exit 21 ;; esac
-case " $* " in *" --model gemini-4-hydrogen-medium "*) ;; *) exit 22 ;; esac
+case " $* " in
+  *" --model gemini-4-hydrogen-medium "*) ;;
+  *" --model gemini-pro-orchestrator-neon "*) case " $* " in *" --effort "*) exit 27 ;; esac ;;
+  *) exit 22 ;;
+esac
 case " $* " in *" --mode default "*) ;; *) exit 25 ;; esac
 if [ "${T3_MCP_TOKEN+x}" = x ]; then exit 26; fi
 case " $* " in *" --print "*) ;; *) exit 23 ;; esac
@@ -89,9 +93,15 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
         [
             "gemini-4-hydrogen-medium",
             "gemini-4-carbon-medium",
-            "gemini-4-neon-high"
+            "gemini-4-neon-high",
+            "gemini-pro-orchestrator-neon"
         ]
     );
+    assert!(agy["models"].as_array().unwrap().iter().any(|model| {
+        model["id"] == "gemini-pro-orchestrator-neon"
+            && model["label"] == "Orchestrator (Neon)"
+            && model["effort_levels"].as_array().unwrap().is_empty()
+    }));
     assert!(agy["models"].as_array().unwrap().iter().all(|model| {
         model["context_window"] == 512_000 && model["effort_levels"].as_array().unwrap().is_empty()
     }));
@@ -109,7 +119,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
         Some(json!({
             "project_id":project["id"],
             "title":"Antigravity API fixture",
-            "model_selection":{"provider":"antigravity","model":"gemini-4-hydrogen-medium"}
+            "model_selection":{"provider":"antigravity","model":"gemini-pro-orchestrator-neon"}
         })),
     )
     .await;
@@ -140,7 +150,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
             "name":"agy-worker",
             "brief":"answer through the official CLI fixture",
             "provider":"antigravity",
-            "model":"gemini-4-hydrogen-medium",
+            "model":"gemini-pro-orchestrator-neon",
             "isolation":"shared"
         })),
     )
