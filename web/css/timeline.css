@@ -1,7 +1,10 @@
 /* ───────────────────────── timeline ───────────────────────── */
 .tl-wrap { position: relative; flex: 1; min-height: 0; }
 .tl-scroll { height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable both-edges; }
-.timeline { width: 100%; max-width: calc(var(--chat-content-max-width) + 32px); margin: 0 auto; padding: 24px 16px 20px; font-size: 14px; overflow-wrap: anywhere; }
+@media (max-width: 639px) {
+  .tl-scroll { scrollbar-gutter: auto; }
+}
+.timeline { width: 100%; max-width: var(--chat-content-max-width); margin: 0 auto; padding-block: 24px 20px; font-size: 14px; overflow-wrap: anywhere; }
 #live:empty { display: none; }
 .loading, .blank { padding: 48px 0; text-align: center; color: var(--text-muted); font-size: 13px; }
 .flash { animation: flash 1.6s ease-out; border-radius: 8px; }
@@ -28,11 +31,11 @@
 @keyframes flash { 0%, 40% { box-shadow: 0 0 0 2px var(--accent); } 100% { box-shadow: 0 0 0 2px transparent; } }
 
 .msg { position: relative; }
-.msg.user { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; margin: 22px 0 12px; }
+.msg.user { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin: 18px 0 10px; }
 .msg.user:first-child { margin-top: 0; }
-.bubble { max-width: min(85%, 38rem); padding: 10px 15px; border-radius: 18px; border-bottom-right-radius: 6px; background: var(--message-surface); border: 1px solid var(--border); white-space: pre-wrap; line-height: 1.65; }
-.msg.user.pending .bubble { border-style: dashed; color: var(--text-muted); }
-.msg.assistant { margin: 12px 0 4px; }
+.bubble { max-width: 80%; padding: 12px; border-radius: 16px; background: var(--message-surface); white-space: pre-wrap; line-height: 1.625; }
+.msg.user.pending .bubble { outline: 1px dashed var(--border); outline-offset: -1px; color: var(--text-muted); }
+.msg.assistant { margin: 8px 0 4px; }
 .bubble.clamp { position: relative; max-height: 320px; overflow: hidden; }
 .bubble.clamp::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 84px; background: linear-gradient(transparent, var(--message-surface) 92%); pointer-events: none; }
 .bubble-toggle { min-height: 26px; padding: 0 10px; border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--text-muted); }

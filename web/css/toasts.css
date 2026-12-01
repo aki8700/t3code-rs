@@ -1,7 +1,8 @@
 /* ───────────────────────── toasts ───────────────────────── */
-.toasts { position: fixed; inset: calc(var(--workspace-topbar-height) + env(safe-area-inset-top) + 10px) 14px auto auto; margin: 0; padding: 0; border: 0; background: transparent; color: var(--text); overflow: visible; flex-direction: column; align-items: flex-end; gap: 8px; z-index: 80; pointer-events: none; }
+.toasts { position: fixed; inset: calc(var(--workspace-topbar-height) + env(safe-area-inset-top) + 10px) 16px auto auto; margin: 0; padding: 0; border: 0; background: transparent; color: var(--text); overflow: visible; flex-direction: column; align-items: flex-end; gap: 8px; z-index: 80; pointer-events: none; }
 .toasts:not([popover]), .toasts:popover-open { display: flex; }
-.toast { max-width: min(380px, calc(100vw - 28px)); padding: 9px 14px; border-radius: 10px; border: 1px solid var(--input); background: var(--surface-overlay); box-shadow: var(--shadow); font-size: 12.5px; overflow-wrap: anywhere; animation: pop .14s ease-out; }
+.toast { max-width: min(360px, calc(100vw - 32px)); padding: 10px 14px; border-radius: 9px; border: 1px solid color-mix(in srgb, var(--text) 10%, transparent); background: color-mix(in srgb, var(--surface-overlay) 94%, transparent); -webkit-backdrop-filter: blur(18px) saturate(1.3); backdrop-filter: blur(18px) saturate(1.3); box-shadow: 0 14px 34px -14px rgb(0 0 0 / 55%); font-size: 12.5px; overflow-wrap: anywhere; animation: pop .14s ease-out; }
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) { .toast { background: var(--surface-overlay); } }
 .toast.ok { border-color: color-mix(in srgb, var(--success) 45%, transparent); }
 .toast.warn { border-color: color-mix(in srgb, var(--warning) 55%, transparent); color: var(--warning); background: var(--warning-surface); }
 .toast.info { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }

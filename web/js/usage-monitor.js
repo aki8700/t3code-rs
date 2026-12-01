@@ -218,10 +218,65 @@ export function createUsageMonitor({
       },
     });
 
-    openModal('ランタイム設定', (body, close) => {
+    openModal('ランタイム設定', (body, close, dlg) => {
       const go = h('button', { class: 'btn primary', type: 'submit', text: '保存' });
-      body.append(h('form', {
-        class: 'form',
+      const sections = [
+        {
+          id: 'settings-general', label: '一般',
+          content: [
+            field('既定モデル', h('div', { class: 'mp-embed' }, picker.el)),
+            field('実行中メッセージの既定動作', behaviorSeg, '実行中に新しいメッセージを送ったときの動作。割り込みは現在のターンを止めて指示を送り、キューはターン終了後に送ります。'),
+          ],
+        },
+        {
+          id: 'settings-automation', label: '自動化',
+          content: [
+            field('検証失敗時の自動修正上限', fixesInp, '検証が失敗したときに自動で修正を試みる回数の上限（0〜10）。'),
+            field('レート制限時の自動再開', h('label', { class: 'switch' }, resumeChk, h('i')), 'レート制限で停止したスレッドを自動で再開します。'),
+            field('ターン前の自動圧縮', h('label', { class: 'switch' }, autoCompactChk, h('i')), 'コンテキスト使用率が高く採算が合うときにターン開始前で自動圧縮します。既定は無効です。'),
+            field('容量エラー時の最大リトライ回数', retriesInp, '一時的な容量制限だけを同じプロバイダで最大 2 回再試行します。アカウントのクォータ上限は再試行しません。'),
+          ],
+        },
+        {
+          id: 'settings-providers', label: 'プロバイダ',
+          content: [
+            field('クォータ枯渇時のフォールバックモデル', h('div', { class: 'stack' }, fbList, h('div', { class: 'fb-add' }, fbProv, fbModel, fbAdd)), 'プロバイダのクォータが枯渇したときに上から順に試します。'),
+          ],
+        },
+      ].map(({ id, label, content }) => ({
+        id,
+        label,
+        button: h('button', {
+          type: 'button', class: 'settings-nav-item', 'aria-current': id === 'settings-general' ? 'page' : null,
+          onclick: (event) => {
+            sections.forEach(({ id: sectionId, button }) => button.setAttribute('aria-current', sectionId === id ? 'page' : 'false'));
+            document.getElementById(id)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+            event.currentTarget.blur();
+          },
+        }, iconEl(id === 'settings-general' ? 'tool' : id === 'settings-automation' ? 'refresh' : 'bot'), h('span', { text: label })),
+        el: h('section', { id, class: 'settings-group', tabindex: '-1', 'aria-labelledby': `${id}-title` },
+          h('h2', { id: `${id}-title`, text: label }), ...content),
+      }));
+      const search = h('input', { class: 'inp settings-search', type: 'search', placeholder: '設定を検索', 'aria-label': '設定を検索' });
+      const navItems = h('nav', { class: 'settings-nav-list', 'aria-label': '設定セクション' }, sections.map(({ button }) => button));
+      const noResults = h('p', { class: 'settings-no-results', text: '設定が見つかりません', role: 'status', hidden: true });
+      const contentNoResults = h('p', { class: 'settings-no-results', text: '設定が見つかりません', role: 'status', hidden: true });
+      search.addEventListener('input', () => {
+        const query = search.value.trim().toLocaleLowerCase();
+        let visible = false;
+        for (const section of sections) {
+          const matches = !query || `${section.label} ${section.el.textContent}`.toLocaleLowerCase().includes(query);
+          section.el.hidden = !matches;
+          section.button.hidden = !matches;
+          visible ||= matches;
+        }
+        noResults.hidden = visible;
+        contentNoResults.hidden = visible;
+      });
+      const sidebar = h('aside', { class: 'settings-sidebar' }, search,
+        h('div', { class: 'settings-nav-group' }, h('h3', { text: 'Runtime' }), navItems, noResults));
+      const form = h('form', {
+        class: 'form settings-form',
         onsubmit: async (e) => {
           e.preventDefault(); if (e.submitter !== go) return;
           go.disabled = true;
@@ -252,17 +307,22 @@ export function createUsageMonitor({
             renderComposer();
           } catch (err) { go.disabled = false; toast(`保存に失敗: ${err.message}`, 'err'); }
         },
-      },
-      field('既定モデル', h('div', { class: 'mp-embed' }, picker.el)),
-      field('実行中メッセージの既定動作', behaviorSeg, '実行中に新しいメッセージを送ったときの動作。割り込みは現在のターンを止めて指示を送り、キューはターン終了後に送ります。'),
-      field('検証失敗時の自動修正上限', fixesInp, '検証が失敗したときに自動で修正を試みる回数の上限（0〜10）。'),
-      field('レート制限時の自動再開', h('label', { class: 'switch' }, resumeChk, h('i'), h('span', { text: 'レート制限で停止したスレッドを自動で再開する' }))),
-      field('ターン前の自動圧縮', h('label', { class: 'switch' }, autoCompactChk, h('i'), h('span', { text: 'コンテキスト使用率が高く採算が合うときにターン開始前で自動圧縮する（既定は無効）' }))),
-      field('容量エラー時の最大リトライ回数', retriesInp, '一時的な容量制限だけを同じプロバイダで最大 2 回再試行します。アカウントのクォータ上限は再試行しません。'),
-      field('クォータ枯渇時のフォールバックモデル', h('div', { class: 'stack' }, fbList, h('div', { class: 'fb-add' }, fbProv, fbModel, fbAdd)), 'プロバイダのクォータが枯渇したときに上から順に試します。'),
-      h('div', { class: 'actions' }, go)));
-      setTimeout(() => picker.search.focus(), 0);
-    }, { cls: 'form-modal' });
+      });
+      form.append(
+        h('main', { class: 'settings-main' },
+          h('div', { class: 'settings-page-scroll' }, contentNoResults,
+            h('div', { class: 'settings-form-content' }, ...sections.map(({ el }) => el)))),
+        h('div', { class: 'settings-save' }, go),
+      );
+      body.replaceChildren(form);
+      const dialog = dlg || body.closest?.('dialog');
+      if (dialog) dialog.insertBefore(sidebar, body);
+    }, {
+      cls: 'settings-modal',
+      head: (close) => h('div', { class: 'settings-titlebar' },
+        h('div', { class: 'settings-breadcrumb' }, h('span', { text: '設定' }), h('span', { class: 'sep', text: '/' }), h('span', { text: 'Runtime' })),
+        ibtn('close', '閉じる', close)),
+    });
   }
 
   // ───────────────────────── usage: data (T3 Code UsagePage) ─────────────────────────

@@ -6,7 +6,7 @@
 <title>t3code-rs</title>
 <meta name="description" content="t3code-rs: ゼロテレメトリのマルチプロバイダ AI コーディングエージェント UI">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0a0a0a">
+<meta name="theme-color" content="#000000">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -33,11 +33,16 @@
   <!-- ===== サイドバー ===== -->
   <aside id="sidebar" class="sidebar" aria-label="スレッド一覧">
     <div class="sb-head drag-region">
+      <button type="button" class="ibtn" id="btn-sb-collapse" data-icon="panel" data-kbd="B" data-title="サイドバーを閉じる" aria-label="サイドバーを閉じる"></button>
       <button type="button" class="brand" id="btn-home" title="ホーム">
         <span class="brand-t3">T3</span><span class="brand-name">Code</span><span class="brand-rs">rs</span>
       </button>
       <span class="grow"></span>
-      <button type="button" class="ibtn" id="btn-sb-collapse" data-icon="panel" data-kbd="B" data-title="サイドバーを閉じる" aria-label="サイドバーを閉じる"></button>
+    </div>
+    <div class="sb-tools">
+      <button type="button" class="sb-search" id="btn-sb-search" data-icon="search" data-kbd="K" data-title="全文検索" aria-label="検索"><span>検索</span><kbd data-kbd-label="K"></kbd></button>
+      <span class="grow"></span>
+      <button type="button" class="ibtn" id="btn-add-project" data-icon="folderPlus" data-title="プロジェクトを追加" aria-label="プロジェクトを追加"></button>
       <button type="button" class="ibtn" id="btn-new-thread" data-icon="compose" data-kbd="N" data-title="新規スレッド" aria-label="新規スレッド"></button>
     </div>
     <div class="sb-scroll">
@@ -45,23 +50,21 @@
         <h3 class="sb-h"><span class="pulse" aria-hidden="true"></span><span>稼働中</span><span class="count" id="shelf-count">0</span><span class="grow"></span><button type="button" class="ibtn xs" id="btn-monitor" data-icon="gauge" title="稼働モニター" aria-label="稼働モニター"></button></h3>
         <ul class="tlist" id="shelf-list"></ul>
       </section>
-      <section class="sb-section">
+      <section class="sb-section" aria-label="プロジェクト">
         <h3 class="sb-h">
-          <span>プロジェクト</span><span class="grow"></span>
+          <span class="grow"></span>
           <button type="button" class="ibtn xs" id="btn-kids" data-icon="split" title="子スレッド（委譲・分岐）をすべて展開／折りたたみ" aria-label="子スレッドを表示" aria-pressed="false"></button>
           <button type="button" class="ibtn xs" id="btn-archived" data-icon="archive" title="アーカイブ済みを表示" aria-label="アーカイブ済みを表示" aria-pressed="false"></button>
         </h3>
         <div id="project-groups"></div>
-        <button type="button" class="add-project" id="btn-add-project" data-icon="folderPlus">+ プロジェクト追加</button>
       </section>
     </div>
     <div class="sb-foot">
-      <a class="foot-row task-board-nav" href="/board" data-icon="ticket"><span>タスクボード</span></a>
-      <button type="button" class="foot-row" id="btn-sb-search" data-icon="search"><span>検索</span><kbd data-kbd-label="K"></kbd></button>
-      <button type="button" class="foot-row" id="btn-theme" data-icon="palette" aria-haspopup="true"><span>テーマ</span><small id="theme-name"></small></button>
-      <button type="button" class="foot-row usage-row" id="btn-usage" data-icon="chart" aria-haspopup="dialog"><span>使用量</span><small class="usage-pill" id="usage-pill">…</small></button>
-      <button type="button" class="foot-row" id="btn-routine" data-icon="refresh" aria-haspopup="dialog"><span>ルーティン</span><small class="usage-pill" id="routine-pill" hidden></small></button>
-      <button type="button" class="foot-row" id="btn-settings" data-icon="tool" aria-haspopup="dialog"><span>設定</span></button>
+      <a class="foot-row task-board-nav" href="/board" data-icon="ticket" aria-label="タスクボード" title="タスクボード"><span>タスクボード</span></a>
+      <button type="button" class="foot-row" id="btn-theme" data-icon="palette" aria-label="テーマ" aria-haspopup="true" title="テーマ"><span>テーマ</span><small id="theme-name"></small></button>
+      <button type="button" class="foot-row usage-row" id="btn-usage" data-icon="chart" aria-label="使用量" aria-haspopup="dialog" title="使用量"><span>使用量</span><small class="usage-pill" id="usage-pill">…</small></button>
+      <button type="button" class="foot-row" id="btn-routine" data-icon="refresh" aria-label="ルーティン" aria-haspopup="dialog" title="ルーティン"><span>ルーティン</span><small class="usage-pill" id="routine-pill" hidden></small></button>
+      <button type="button" class="foot-row" id="btn-settings" data-icon="tool" aria-label="設定" aria-haspopup="dialog" title="設定"><span>設定</span></button>
       <div class="conn" id="conn" title="WebSocket 接続状態"><span class="dot"></span><span id="conn-text">接続中…</span></div>
     </div>
   </aside>
@@ -73,16 +76,18 @@
       <button type="button" class="ibtn sb-open" id="btn-sb-open" data-icon="panel" data-kbd="B" data-title="サイドバーを開く" aria-label="サイドバーを開く"></button>
       <div class="tb-title" id="tb-title"></div>
       <div class="tb-actions">
-        <a id="btn-task-board" class="tbtn task-board-nav" href="/board" data-icon="ticket" title="タスクボード" aria-label="タスクボード"><span class="lbl">タスクボード</span></a>
-        <button type="button" class="tbtn" id="btn-pause-all" aria-pressed="false" title="実行中のターンを終えてから、自動実行を保留します">一時停止</button>
-        <button type="button" class="tbtn" id="btn-children" aria-haspopup="dialog" aria-expanded="false" title="子スレッドの一覧" hidden><span class="lbl">子スレッド</span><b class="n">0</b><span class="caretdown" aria-hidden="true">▾</span></button>
-        <button type="button" class="tbtn thread-only" id="btn-fork" data-icon="fork" title="別のプロバイダ／モデルへ文脈ごと分岐 (Fork / Handoff)"><span class="lbl">分岐</span></button>
-        <button type="button" class="tbtn thread-only" id="btn-delegate" data-icon="split" title="子スレッドとして並列に委譲 (Delegate)"><span class="lbl">委譲</span></button>
         <button type="button" class="tbtn thread-only" id="btn-diff" data-icon="diff" data-kbd="D" data-title="Git 差分" aria-pressed="false"><span class="lbl">Diff</span><span class="diff-badge" id="diff-badge" hidden></span></button>
         <button type="button" class="tbtn swarm-btn" id="btn-swarm" data-icon="swarm" aria-pressed="false" aria-controls="swarm-panel" aria-keyshortcuts="Alt+S" hidden><span class="lbl">Swarm</span><b class="swarm-count">0</b><span class="pulse" aria-hidden="true" hidden></span></button>
-        <button type="button" class="tbtn ctx-btn thread-only" id="btn-context" data-kbd="I" data-title="コンテキスト・スレッド詳細" aria-pressed="false" aria-controls="context-panel"><span class="ctx-ring-slot" id="tb-ctx-ring" aria-hidden="true"></span><span class="lbl" id="tb-ctx-label">コンテキスト</span></button>
-        <button type="button" class="ibtn wide-only" id="btn-search" data-icon="search" data-kbd="K" data-title="全文検索" aria-label="検索"></button>
-        <button type="button" class="ibtn wide-only" id="btn-top-usage" data-icon="chart" data-kbd="U" data-title="使用量" aria-label="使用量"></button>
+        <button type="button" class="tbtn ctx-btn" id="btn-context" data-kbd="I" data-title="コンテキスト・スレッド詳細" aria-label="コンテキスト・スレッド詳細" aria-pressed="false" aria-controls="context-panel"><span class="ctx-ring-slot" id="tb-ctx-ring" aria-hidden="true"></span><span class="lbl" id="tb-ctx-label">コンテキスト</span></button>
+        <details class="tb-more" id="header-more">
+          <summary class="ibtn" data-icon="ellipsis" aria-label="その他の操作" title="その他の操作"></summary>
+          <div class="tb-more-menu" aria-label="その他の操作">
+            <button type="button" class="tbtn" id="btn-pause-all" aria-pressed="false" title="実行中のターンを終えてから、自動実行を保留します">一時停止</button>
+            <button type="button" class="tbtn" id="btn-children" aria-haspopup="dialog" aria-expanded="false" title="子スレッドの一覧" hidden><span class="lbl">子スレッド</span><b class="n">0</b><span class="caretdown" aria-hidden="true">▾</span></button>
+            <button type="button" class="tbtn thread-only" id="btn-fork" data-icon="fork" title="別のプロバイダ／モデルへ文脈ごと分岐 (Fork / Handoff)"><span class="lbl">分岐</span></button>
+            <button type="button" class="tbtn thread-only" id="btn-delegate" data-icon="split" title="子スレッドとして並列に委譲 (Delegate)"><span class="lbl">委譲</span></button>
+          </div>
+        </details>
       </div>
     </header>
 

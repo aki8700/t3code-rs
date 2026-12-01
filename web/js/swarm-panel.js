@@ -146,7 +146,7 @@ export function createSwarmPanel({ state, api, ui, isMac, openThread, setRail, s
         h('div', { class: 'actions' }, cancel,
           h('button', { type: 'button', class: 'btn danger-ghost', id: 'btn-swarm-kill-ok', text: '停止する', onclick: () => { close(); killWorker(board.board_id, name); } }))));
       setTimeout(() => cancel.focus(), 0);
-    }, { cls: 'form-modal' });
+    }, { cls: 'form-modal confirm-modal' });
   }
   async function killWorker(boardId, name) {
     if (curBoard()?.board_id !== boardId) return;

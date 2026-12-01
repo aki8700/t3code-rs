@@ -597,17 +597,18 @@ function renderHeader() {
   if (box.querySelector('input.title-edit') && box.dataset.id === t?.id) return; // don't clobber an inline rename
   box.dataset.id = t?.id || '';
   const project = projectById(t ? t.project_id : S.projectId);
-  const badge = project ? h('span', { class: 'proj-pill', title: project.workspace_root }, monogram(project, 'sm'), h('span', { text: project.title })) : null;
+  const projectCrumb = h('span', { class: 'crumb crumb-project', title: project?.workspace_root || 'プロジェクトなし' },
+    iconEl('folder'), h('span', { text: project?.title || 'プロジェクトなし' }), h('span', { class: 'sep', text: '/' }));
   if (!t) {
-    box.replaceChildren(...[h('span', { class: 'tb-draft', text: S.threadId ? '' : '新規スレッド' }), S.threadId ? null : badge].filter(Boolean));
+    box.replaceChildren(projectCrumb, h('span', { class: 'tb-draft', text: '新規スレッド' }));
     return;
   }
   const parent = t.parent_thread_id ? threadById(t.parent_thread_id) : null;
   box.replaceChildren(...[
-    t.parent_thread_id ? h('button', { class: 'crumb', type: 'button', title: '親スレッドを開く', onclick: () => openThread(t.parent_thread_id) },
+    projectCrumb,
+    t.parent_thread_id ? h('button', { class: 'crumb crumb-parent', type: 'button', title: '親スレッドを開く', onclick: () => openThread(t.parent_thread_id) },
       h('span', { text: clip(parent ? cleanTitle(parent.title) : t.parent_thread_id.slice(0, 8), 20) }), h('span', { class: 'sep', text: '/' })) : null,
     h('button', { type: 'button', id: 'thread-title', class: 'title-btn', title: 'クリックして名前を変更', text: cleanTitle(t.title), onclick: renameInline }),
-    badge,
     t.branch ? h('span', { class: 'branch-pill', title: t.worktree_path ? `worktree: ${t.worktree_path}` : 'ブランチ' }, iconEl('fork'), h('span', { text: t.branch }), t.worktree_path ? h('em', { text: 'worktree' }) : null) : null,
     ['idle', 'completed'].includes(t.status) ? null : h('span', { class: `status-pill s-${t.status}`, text: statusLabel(t.status) }),
   ].filter(Boolean));
@@ -712,29 +713,45 @@ function renderHero() {
   const hero = $('#hero'); const extra = $('#hero-extra');
   if (S.threadId) { hero.replaceChildren(); extra.replaceChildren(); return; }
   const project = projectById(S.projectId);
+  const projects = Object.values(orderedProjects()).flat();
+  const projectPicker = h('button', {
+    type: 'button', class: 'hero-project-select', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+    'aria-label': project ? `プロジェクト: ${project.title}` : 'プロジェクトを選択',
+    onclick: (event) => {
+      const anchor = event.currentTarget;
+      const picker = h('div', { class: 'menu hero-project-menu', role: 'menu', 'aria-label': 'プロジェクトを選択' },
+        projects.map((p) => h('button', {
+          type: 'button', role: 'menuitemradio', class: `menu-item${p.id === S.projectId ? ' on' : ''}`,
+          'aria-checked': String(p.id === S.projectId),
+          onclick: () => {
+            closePopover();
+            if (p.id === S.projectId) return;
+            S.projectId = p.id; ls.set('t3.project', p.id); loadWorkspaceMeta(p.id);
+            S.compose.sel = defaultSelection(p.id);
+            renderSidebar(); renderHeader(); renderHero(); renderComposer(); ta().focus();
+          },
+        }, monogram(p, 'sm'), h('span', { text: p.title }), p.id === S.projectId ? iconEl('check', 'tick') : null)),
+        h('button', { type: 'button', role: 'menuitem', class: 'menu-item', onclick: () => { closePopover(); projectDialog(); } }, iconEl('plus'), h('span', { text: 'プロジェクトを追加' })));
+      openPopover(anchor, picker, { cls: 'menu-pop hero-project-pop', align: 'center' });
+    },
+  }, project ? monogram(project, 'sm') : iconEl('folder'),
+  h('span', { class: 'hero-project-name', text: project?.title || (projects.length ? 'プロジェクトを選択' : 'プロジェクトを追加') }),
+  iconEl('chevron', 'hero-project-chevron'));
   hero.replaceChildren(...[
-    h('h1', { text: '何を作りますか？' }),
-    h('p', { class: 'hero-sub' }, project ? [h('b', { text: project.title }), h('span', { class: 'path', text: project.workspace_root })] : 'まずプロジェクト（作業ディレクトリ）を追加してください'),
-    h('div', { class: 'proj-chips', role: 'radiogroup', 'aria-label': 'プロジェクト' },
-      Object.values(orderedProjects()).flat().map((p) => h('button', {
-        type: 'button', role: 'radio', class: `proj-chip${p.id === S.projectId ? ' on' : ''}`, 'aria-checked': String(p.id === S.projectId), title: p.workspace_root, dataset: { project: p.id },
-        onclick: () => {
-          S.projectId = p.id; ls.set('t3.project', p.id);
-          loadWorkspaceMeta(p.id);
-          S.compose.sel = defaultSelection(p.id);
-          renderSidebar(); renderHeader(); renderHero(); renderComposer(); ta().focus();
-        },
-      }, monogram(p, 'sm'), h('span', { text: p.title }))),
-      h('button', { type: 'button', class: 'proj-chip add', onclick: projectDialog }, iconEl('plus'), h('span', { text: '追加' }))),
+    h('h1', { text: '何に取り組みますか？' }),
+    h('p', { class: 'hero-project-row' }, projectPicker),
   ]);
   const base = h('input', { class: 'inp sm', placeholder: 'ベース ref（空欄で現在のブランチ）', value: S.compose.baseRef, hidden: S.compose.isolation !== 'worktree', spellcheck: false, autocapitalize: 'off', 'aria-label': 'ベース ref', oninput: (e) => { S.compose.baseRef = e.target.value; } });
   extra.replaceChildren(
-    h('div', { class: 'iso-row' }, h('span', { class: 'muted', text: '作業ツリー' }),
-      segmented([['shared', '共有', '現在の作業ディレクトリをそのまま使う'], ['worktree', 'git worktree', '別ブランチの作業ツリーを作る']], S.compose.isolation,
-        (v) => { S.compose.isolation = v; base.hidden = v !== 'worktree'; }, { label: '作業ツリー', cls: 'mini' }), base),
-    h('button', { type: 'button', class: 'swarm-cta', id: 'btn-swarm-cta', title: '入力欄の先頭に /swarm を挿入', onclick: insertSwarmCommand },
-      iconEl('swarm'), h('code', { text: '/swarm' }), h('span', { text: 'で複数エージェントの協調を始める' })),
-    h('div', { id: 'hero-recent' }));
+    h('details', { class: 'hero-options' },
+      h('summary', {}, 'オプション', iconEl('chevron', 'hero-options-chevron')),
+      h('div', { class: 'hero-options-body' },
+        h('div', { class: 'iso-row' }, h('span', { class: 'muted', text: '作業ツリー' }),
+          segmented([['shared', '共有', '現在の作業ディレクトリをそのまま使う'], ['worktree', 'git worktree', '別ブランチの作業ツリーを作る']], S.compose.isolation,
+            (v) => { S.compose.isolation = v; base.hidden = v !== 'worktree'; }, { label: '作業ツリー', cls: 'mini' }), base),
+        h('button', { type: 'button', class: 'swarm-cta', id: 'btn-swarm-cta', title: '入力欄の先頭に /swarm を挿入', onclick: insertSwarmCommand },
+          iconEl('swarm'), h('code', { text: '/swarm' }), h('span', { text: 'で複数エージェントの協調を始める' })),
+        h('div', { id: 'hero-recent' }))));
   renderHeroRecent();
 }
 function renderHeroRecent() {
@@ -1577,12 +1594,10 @@ function wire() {
     } finally { btn.disabled = false; }
   };
   $('#btn-add-project').onclick = projectDialog;
-  $('#btn-search').onclick = searchDialog;
   $('#btn-sb-search').onclick = searchDialog;
   $('#btn-usage').onclick = () => usageDialog();
   $('#btn-routine').onclick = () => routines.routineDialog();
   $('#btn-settings').onclick = () => settingsDialog();
-  $('#btn-top-usage').onclick = () => usageDialog();
   $('#btn-monitor').onclick = () => monitorDialog();
   $('#stat-pill').onclick = (e) => usageDialog(e.target.closest('[data-utab]')?.dataset.utab || 'model');
   renderUsagePill();
@@ -1635,7 +1650,21 @@ function wire() {
   wireRailResizer();
   $('#btn-fork').onclick = forkDialog;
   $('#btn-delegate').onclick = delegateDialog;
-  $('#btn-children').onclick = (e) => childrenMenu(e.currentTarget);
+  const headerMore = $('#header-more');
+  const headerMoreButton = headerMore.querySelector('summary');
+  $('#btn-children').onclick = () => childrenMenu(headerMoreButton);
+  headerMore.addEventListener('click', (e) => {
+    if (e.target.closest('button')) e.currentTarget.open = false;
+  });
+  headerMore.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !headerMore.open) return;
+    headerMore.open = false;
+    headerMoreButton.focus();
+    e.preventDefault(); e.stopPropagation();
+  });
+  document.addEventListener('click', (e) => {
+    if (!headerMore.contains(e.target)) headerMore.open = false;
+  });
   $('#btn-stop').onclick = interrupt;
   $('#btn-jump').onclick = () => scrollBottom(true);
   $('#btn-model').onclick = (e) => openModelPopover(e.currentTarget);

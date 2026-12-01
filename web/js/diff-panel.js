@@ -190,7 +190,7 @@ export function createDiffPanel({
       return;
     }
     const top = body.scrollTop;
-    body.replaceChildren(...[banner, riskBanner, ...files.map(diffFile)].filter(Boolean));
+    body.replaceChildren(...[banner, riskBanner, h('div', { class: 'dp-files' }, files.map(diffFile))].filter(Boolean));
     if (!pd) body.append(diffCommitForm(t));
     body.scrollTop = top;
   }
