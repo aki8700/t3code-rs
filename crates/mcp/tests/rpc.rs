@@ -93,9 +93,13 @@ impl OrchestratorBackend for Backend {
         Ok(vec![])
     }
 
-    async fn thread_read(&self, thread_id: Uuid, limit: usize) -> CoreResult<ThreadRead> {
+    async fn thread_read(
+        &self,
+        thread_id: Uuid,
+        options: ThreadReadOptions,
+    ) -> CoreResult<ThreadRead> {
         assert_eq!(thread_id, self.id);
-        assert_eq!(limit, 3);
+        assert_eq!(options.limit, 3);
         Err(CoreError::NotFound("thread".into()))
     }
 

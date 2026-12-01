@@ -255,8 +255,13 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             ToolId::ThreadRead,
             false,
             "thread_read",
-            "Read thread metadata and recent turn items.",
-            json!({"thread_id": uuid, "limit": limit}),
+            "Read thread metadata and recent turn items (default 20, max 100; serialized response capped at 8192 bytes). Use before_ordinal to page older items, or pass item_id to fetch one item's full untruncated payload.",
+            json!({
+                "thread_id": uuid,
+                "limit": {"type": "integer", "minimum": 0, "default": 20},
+                "before_ordinal": {"type": "integer", "minimum": 1},
+                "item_id": uuid
+            }),
             &[],
         ),
         make(

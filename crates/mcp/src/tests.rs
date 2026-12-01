@@ -120,7 +120,11 @@ impl OrchestratorBackend for StubBackend {
         Ok(vec![])
     }
 
-    async fn thread_read(&self, _thread_id: Uuid, _limit: usize) -> CoreResult<ThreadRead> {
+    async fn thread_read(
+        &self,
+        _thread_id: Uuid,
+        _options: ThreadReadOptions,
+    ) -> CoreResult<ThreadRead> {
         Err(CoreError::NotFound("thread".into()))
     }
 
@@ -179,7 +183,11 @@ impl OrchestratorBackend for DefaultUnsupportedBackend {
     ) -> CoreResult<Vec<Thread>> {
         Ok(vec![])
     }
-    async fn thread_read(&self, _thread_id: Uuid, _limit: usize) -> CoreResult<ThreadRead> {
+    async fn thread_read(
+        &self,
+        _thread_id: Uuid,
+        _options: ThreadReadOptions,
+    ) -> CoreResult<ThreadRead> {
         Err(CoreError::NotFound("thread".into()))
     }
     async fn thread_send(
@@ -343,7 +351,15 @@ fn tool_argument_fields_match_the_declared_schemas() {
                 limit
             }),
         ),
-        ("thread_read", fields!(ReadArgs { thread_id, limit })),
+        (
+            "thread_read",
+            fields!(ReadArgs {
+                thread_id,
+                limit,
+                before_ordinal,
+                item_id
+            }),
+        ),
         (
             "thread_send",
             fields!(SendArgs {
@@ -730,7 +746,11 @@ impl OrchestratorBackend for WorkerProfileBackend {
     ) -> CoreResult<Vec<Thread>> {
         Ok(Vec::new())
     }
-    async fn thread_read(&self, _thread_id: Uuid, _limit: usize) -> CoreResult<ThreadRead> {
+    async fn thread_read(
+        &self,
+        _thread_id: Uuid,
+        _options: ThreadReadOptions,
+    ) -> CoreResult<ThreadRead> {
         Err(CoreError::NotFound("thread".into()))
     }
     async fn thread_send(

@@ -672,3 +672,167 @@ async fn tier5_thread_export_markdown_headers_and_credential_redaction() {
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn thread_read_caps_serialized_json_at_8192_bytes_and_refetches_full_item() {
+    let tmp = TempDir::new();
+    let state = tmp.state(AuthConfig::LocalOnly);
+    let store = state.store.clone();
+    let app = router(state);
+
+    let thread_id = create_parent(&app, &tmp.0).await;
+    let run_id = Uuid::new_v4();
+    let now = chrono::Utc::now();
+    store
+        .create_run(Run {
+            id: run_id,
+            thread_id,
+            ordinal: 1,
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            effort: None,
+            status: RunStatus::Completed,
+            prompt: "large thread fixture".into(),
+            provider_session_id: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            error_message: None,
+            started_at: now,
+            completed_at: Some(now),
+        })
+        .await
+        .unwrap();
+
+    let mut inserted_ids = Vec::new();
+    for i in 0..50 {
+        let (kind, payload) = match i % 3 {
+            0 => (
+                TurnItemKind::CommandExecution,
+                json!({
+                    "command": format!("cargo test case-{i}"),
+                    "exit_code": 101,
+                    "output": format!(
+                        "HEAD-{i}\n{}error[E0308]: mismatch-{i}\n{}TAIL-{i}",
+                        "ビルドログ出力です。".repeat(80),
+                        "テスト実行中です。".repeat(80),
+                    ),
+                }),
+            ),
+            1 => (
+                TurnItemKind::ToolResult,
+                json!({
+                    "status": "ok",
+                    "output": format!("TOOL-HEAD-{i} {} TOOL-TAIL-{i}", "日本語ペイロード。".repeat(160)),
+                }),
+            ),
+            _ => (
+                TurnItemKind::AssistantMessage,
+                json!({
+                    "text": format!("MSG-HEAD-{i} {} MSG-TAIL-{i}", "マルチバイト応答本文。".repeat(150)),
+                }),
+            ),
+        };
+        let item = store
+            .append_turn_item(NewTurnItem {
+                thread_id,
+                run_id,
+                kind,
+                summary: Some(format!("item {i}")),
+                payload,
+                searchable_text: None,
+            })
+            .await
+            .unwrap();
+        inserted_ids.push(item.id);
+    }
+
+    // Raw MCP response text for thread_read must be valid JSON <= 8,192 bytes.
+    let rpc = json_req(
+        &app,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_read",
+                "arguments": {"thread_id": thread_id, "limit": 50}
+            }
+        })),
+    )
+    .await;
+    assert_ne!(rpc["result"]["isError"], true, "{rpc}");
+    let raw_text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        raw_text.len() <= 8_192,
+        "serialized thread_read exceeded 8192 bytes: {} bytes",
+        raw_text.len()
+    );
+    let parsed: Value = serde_json::from_str(raw_text).unwrap();
+    assert_eq!(parsed["truncated"], true);
+    assert_eq!(parsed["total_items"], 50);
+    assert!(parsed["original_bytes"].as_u64().unwrap() > 8_192);
+    let returned_items = parsed["items"].as_array().unwrap();
+    assert!(!returned_items.is_empty());
+    for item in returned_items {
+        assert!(
+            item["payload"].is_object(),
+            "payload must remain valid JSON object: {item}"
+        );
+    }
+    let next_cursor = parsed["next_before_ordinal"]
+        .as_i64()
+        .expect("expected next_before_ordinal cursor");
+
+    // Paging backward with before_ordinal also respects the 8,192-byte cap.
+    let page2_rpc = json_req(
+        &app,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "thread_read",
+                "arguments": {
+                    "thread_id": thread_id,
+                    "limit": 20,
+                    "before_ordinal": next_cursor
+                }
+            }
+        })),
+    )
+    .await;
+    assert_ne!(page2_rpc["result"]["isError"], true, "{page2_rpc}");
+    let page2_text = page2_rpc["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(page2_text.len() <= 8_192);
+    let page2: Value = serde_json::from_str(page2_text).unwrap();
+    assert!(
+        page2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["ordinal"].as_i64().unwrap() < next_cursor)
+    );
+
+    // Refetching an omitted/truncated item by item_id returns its full untruncated payload.
+    let full_item = mcp_tool(
+        &app,
+        "thread_read",
+        json!({"thread_id": thread_id, "item_id": inserted_ids[0]}),
+    )
+    .await;
+    assert_eq!(full_item["truncated"], false);
+    assert_eq!(full_item["items"].as_array().unwrap().len(), 1);
+    let output = full_item["items"][0]["payload"]["output"].as_str().unwrap();
+    assert!(output.contains("HEAD-0"));
+    assert!(output.contains("error[E0308]: mismatch-0"));
+    assert!(output.contains("TAIL-0"));
+    assert!(output.len() > 4_000);
+}
