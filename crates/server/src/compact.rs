@@ -488,9 +488,9 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
     fn unified_compaction_eval_handles_providers_rates_and_freshness() {
         let base = CompactionEvalInput {
             provider: ProviderId::Codex,
-            model_rates_per_million: Some([2.5, 10.0, 0.25, 2.5]),
-            context_window: 200_000,
-            used_tokens: 170_000,
+            model_rates_per_million: Some([2.5, 15.0, 0.25, 2.5]),
+            context_window: 400_000,
+            used_tokens: 360_000,
             usage_source: UsageSource::Session,
             remaining_turns: COMPACTION_DEFAULT_REMAINING_TURNS,
             instruction_tokens: COMPACTION_INSTRUCTION_TOKENS,
@@ -502,7 +502,7 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
 
         // Below 80% threshold does not trigger.
         let low = evaluate_compaction(&CompactionEvalInput {
-            used_tokens: 150_000,
+            used_tokens: 300_000,
             ..base.clone()
         });
         assert!(!low.recommended);
@@ -734,7 +734,7 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
         let home = dir.join("home");
         let ws = dir.join("ws");
         fs::create_dir_all(&ws).unwrap();
-        write_codex_rollout(&home, "codex-sess-1", 170_000, 200_000);
+        write_codex_rollout(&home, "codex-sess-1", 360_000, 400_000);
         let compact_marker = dir.join("compact-called.txt");
         let exec_log = dir.join("exec.log");
         let bin = write_dual_fake_codex(
@@ -786,7 +786,7 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
         let home = dir.join("home");
         let ws = dir.join("ws");
         fs::create_dir_all(&ws).unwrap();
-        write_codex_rollout(&home, "codex-sess-1", 170_000, 200_000);
+        write_codex_rollout(&home, "codex-sess-1", 360_000, 400_000);
         let exec_log = dir.join("exec.log");
         let bin = write_dual_fake_codex(
             &dir,
@@ -847,7 +847,7 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
         let home = dir.join("home");
         let ws = dir.join("ws");
         fs::create_dir_all(&ws).unwrap();
-        write_codex_rollout(&home, "codex-sess-1", 170_000, 200_000);
+        write_codex_rollout(&home, "codex-sess-1", 360_000, 400_000);
         let started_flag = dir.join("compact-started.flag");
         let exec_log = dir.join("exec.log");
         let bin = write_dual_fake_codex(
