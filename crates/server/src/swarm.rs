@@ -2663,8 +2663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resumed_roster_suppression_requires_matching_persisted_session_and_hash_across_restart()
-    {
+    async fn resumed_roster_suppression_persists_session_and_hash_across_restart() {
         let dir = SwarmTestDir::new();
         let config = test_server_config(&dir.0);
         let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
