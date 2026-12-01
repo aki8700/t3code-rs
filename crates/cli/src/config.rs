@@ -2,11 +2,7 @@ use crate::{
     args::{AuthMode, ServeArgs},
     error::{CliError, CliResult},
 };
-use std::{
-    fs,
-    io::{ErrorKind, Write},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use t3_core::{AuthConfig, ModelSelection, ProviderId, ServerConfig};
 
 impl ServeArgs {
@@ -31,7 +27,7 @@ impl ServeArgs {
             AuthConfig::CloudflareAccess { .. } => AuthMode::CloudflareAccess,
         });
         cfg.auth = match (mode, cfg.auth) {
-            (AuthMode::LocalOnly, _) => AuthConfig::LocalOnly,
+            (AuthMode::LocalOnly, _) => AuthMode::LocalOnly,
             (AuthMode::Bearer, existing) => {
                 let token = self
                     .bearer_token
@@ -145,66 +141,4 @@ pub(super) fn legacy_source(from: Option<PathBuf>, destination: &Path) -> CliRes
         }
     }
     Ok(source)
-}
-
-#[allow(dead_code)]
-pub(super) fn write_config_safely(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing to write config through symlink: {}",
-                        path.display()
-                    ),
-                ));
-            }
-            if !meta.file_type().is_file() {
-                return Err(std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("config path is not a regular file: {}", path.display()),
-                ));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(parent)?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
 }
