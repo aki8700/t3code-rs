@@ -1005,4 +1005,34 @@ mod tests {
         claude_args(&mut k2, &claude_req);
         assert_eq!(args(&k1), args(&k2));
     }
+
+    #[test]
+    fn worker_explicit_effort_is_forwarded_to_all_cli_drivers() {
+        for effort in ["low", "xhigh"] {
+            let mut claude_req = request(ProviderId::Claude);
+            claude_req.mcp_injection.as_mut().unwrap().tool_profile = McpToolProfile::Worker;
+            claude_req.model_selection.effort = Some(effort.into());
+            let mut claude_cmd = Command::new("claude");
+            claude_args(&mut claude_cmd, &claude_req);
+            let claude_v = args(&claude_cmd);
+            let idx = claude_v.iter().position(|a| a == "--effort").unwrap();
+            assert_eq!(claude_v[idx + 1], effort);
+
+            let mut codex_req = request(ProviderId::Codex);
+            codex_req.mcp_injection.as_mut().unwrap().tool_profile = McpToolProfile::Worker;
+            codex_req.model_selection.effort = Some(effort.into());
+            let mut codex_cmd = Command::new("codex");
+            codex_args(&mut codex_cmd, &codex_req);
+            assert!(args(&codex_cmd).contains(&format!("model_reasoning_effort=\"{effort}\"")));
+
+            let mut opencode_req = request(ProviderId::OpenCode);
+            opencode_req.mcp_injection.as_mut().unwrap().tool_profile = McpToolProfile::Worker;
+            opencode_req.model_selection.effort = Some(effort.into());
+            let mut opencode_cmd = Command::new("opencode");
+            opencode_args(&mut opencode_cmd, &opencode_req);
+            let oc_v = args(&opencode_cmd);
+            let oc_idx = oc_v.iter().position(|a| a == "--variant").unwrap();
+            assert_eq!(oc_v[oc_idx + 1], effort);
+        }
+    }
 }
