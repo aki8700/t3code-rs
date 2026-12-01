@@ -2,6 +2,7 @@ mod execute;
 mod locks;
 mod queue;
 mod quota_resume;
+mod settle;
 mod start;
 mod state;
 mod stream;
@@ -379,6 +380,7 @@ fn redact_secrets(text: &str) -> String {
     cleaned.join("\n")
 }
 
+#[cfg(test)]
 fn redact_and_tail(text: &str, max_chars: usize) -> String {
     let joined = redact_secrets(text);
     let count = joined.chars().count();
