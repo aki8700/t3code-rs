@@ -1,7 +1,7 @@
 use super::http::{create_parent, json_req};
 use axum::{Router, http::Method};
-use serde_json::json;
-use std::{path::Path, time::Duration};
+use serde_json::{Value, json};
+use std::{future::Future, path::Path, time::Duration};
 use t3_core::{ThreadStatus, WsServerMessage};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -23,16 +23,19 @@ pub async fn wait_for_thread_timeout(
     let mut seen_statuses = Vec::new();
     let result = tokio::time::timeout(timeout, async {
         loop {
-            let event = events.recv().await.unwrap();
-            if let WsServerMessage::ThreadStatusChanged {
-                thread_id: id,
-                status: seen,
-            } = event
-                && id == thread_id
-            {
-                seen_statuses.push(seen);
-                if seen == status {
-                    break;
+            match events.recv().await {
+                Ok(WsServerMessage::ThreadStatusChanged {
+                    thread_id: id,
+                    status: seen,
+                }) if id == thread_id => {
+                    seen_statuses.push(seen);
+                    if seen == status {
+                        break;
+                    }
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("event stream closed waiting for {status:?} on {thread_id}");
                 }
             }
         }
@@ -42,6 +45,104 @@ pub async fn wait_for_thread_timeout(
         result.is_ok(),
         "timed out after {timeout:?} waiting for {status:?} on {thread_id}; seen statuses: {seen_statuses:?}"
     );
+}
+
+pub async fn wait_for_ws_event<F>(
+    events: &mut broadcast::Receiver<WsServerMessage>,
+    timeout: Duration,
+    mut predicate: F,
+) -> WsServerMessage
+where
+    F: FnMut(&WsServerMessage) -> bool,
+{
+    tokio::time::timeout(timeout, async {
+        loop {
+            match events.recv().await {
+                Ok(event) if predicate(&event) => return event,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("event stream closed before matching WebSocket event arrived");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out after {timeout:?} waiting for WebSocket event"))
+}
+
+pub async fn wait_for_runs_settled(
+    app: &Router,
+    events: &mut broadcast::Receiver<WsServerMessage>,
+    thread_id: Uuid,
+    count: usize,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let detail =
+                json_req(app, Method::GET, &format!("/api/threads/{thread_id}"), None).await;
+            let runs = detail["runs"].as_array().unwrap();
+            if runs.len() >= count
+                && runs
+                    .iter()
+                    .all(|run| !matches!(run["status"].as_str(), Some("running" | "queued")))
+            {
+                return detail;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                loop {
+                    match events.recv().await {
+                        Ok(
+                            WsServerMessage::RunStatusChanged { thread_id: id, .. }
+                            | WsServerMessage::ThreadStatusChanged { thread_id: id, .. },
+                        ) if id == thread_id => break,
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+            .await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("thread {thread_id} did not settle {count} run(s)"))
+}
+
+#[cfg(unix)]
+pub async fn wait_for_file(path: &Path, timeout: Duration) {
+    tokio::time::timeout(timeout, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out after {timeout:?} waiting for file {}",
+            path.display()
+        )
+    });
+}
+
+#[cfg(unix)]
+pub fn shell_wait_for_file(path: &str) -> String {
+    format!(
+        "_w=0; while [ ! -f {path} ]; do _w=$((_w + 1)); [ \"$_w\" -ge 1000 ] && exit 1; sleep 0.01; done"
+    )
+}
+
+pub async fn assert_future_pending<F>(future: &mut F, message: &str)
+where
+    F: Future + Unpin,
+{
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::select! {
+        biased;
+        _ = &mut *future => panic!("{message}"),
+        _ = std::future::ready(()) => {}
+    }
 }
 
 /// Starts a slow run on a new thread and returns once the provider is replying.
