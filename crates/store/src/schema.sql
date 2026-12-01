@@ -174,6 +174,8 @@ CREATE TABLE IF NOT EXISTS swarm_members (
     state TEXT NOT NULL,
     role TEXT NOT NULL,
     last_read_seq INTEGER NOT NULL DEFAULT 0,
+    last_sent_roster_session_id TEXT,
+    last_sent_roster_hash TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (board_id, name)
 );

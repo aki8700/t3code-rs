@@ -132,6 +132,47 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn get_swarm_member_roster_state(
+        &self,
+        thread_id: Uuid,
+    ) -> CoreResult<Option<(String, String)>> {
+        self.with_reader(move |connection| {
+            let row: Option<(Option<String>, Option<String>)> = connection
+                .query_row(
+                    "SELECT last_sent_roster_session_id, last_sent_roster_hash
+                     FROM swarm_members WHERE thread_id = ?1",
+                    [thread_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(storage_error)?;
+            Ok(row.and_then(|(session, hash)| session.zip(hash)))
+        })
+        .await
+    }
+
+    pub async fn set_swarm_member_roster_state(
+        &self,
+        thread_id: Uuid,
+        session_id: &str,
+        roster_hash: &str,
+    ) -> CoreResult<()> {
+        let session_id = session_id.to_owned();
+        let roster_hash = roster_hash.to_owned();
+        self.with_writer(move |connection| {
+            connection
+                .execute(
+                    "UPDATE swarm_members
+                     SET last_sent_roster_session_id = ?2, last_sent_roster_hash = ?3
+                     WHERE thread_id = ?1",
+                    params![thread_id.to_string(), session_id, roster_hash],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn append_swarm_message(
         &self,
         board_id: Uuid,
@@ -696,6 +737,39 @@ mod tests {
                 .worker_posted_for_run(board.board_id, "worker-1", run_a)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn swarm_member_roster_state_roundtrips_and_updates() {
+        let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+        let project = store
+            .create_project("p".into(), PathBuf::from("/tmp/p"))
+            .await
+            .unwrap();
+        let coord = test_thread(project.id, "coordinator");
+        store.create_thread(coord.clone()).await.unwrap();
+        let _board = store.ensure_swarm_board(coord.clone()).await.unwrap();
+
+        assert_eq!(
+            store.get_swarm_member_roster_state(coord.id).await.unwrap(),
+            None
+        );
+        store
+            .set_swarm_member_roster_state(coord.id, "session-1", "hash-a")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_swarm_member_roster_state(coord.id).await.unwrap(),
+            Some(("session-1".to_owned(), "hash-a".to_owned()))
+        );
+        store
+            .set_swarm_member_roster_state(coord.id, "session-2", "hash-b")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_swarm_member_roster_state(coord.id).await.unwrap(),
+            Some(("session-2".to_owned(), "hash-b".to_owned()))
         );
     }
 }

@@ -131,6 +131,120 @@ pub(crate) enum Action {
     Kill { name: String },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SwarmPromptOptions {
+    pub(crate) omit_mcp_fallback: bool,
+    pub(crate) omit_resumed_roster: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SwarmPromptSections {
+    pub(crate) static_prefix: Option<String>,
+    pub(crate) identity_header: Option<String>,
+    pub(crate) dynamic_suffix: Option<String>,
+    pub(crate) sent_roster_hash: Option<String>,
+}
+
+/// Single rollback-friendly guard for omitting text `T3_SWARM_ACTION` fallback instructions.
+/// Fallback instructions are omitted only when Swarm MCP is injected, auto-approved for the
+/// provider/mode without prompting, and the preceding run did not fail with an MCP error.
+pub(crate) fn can_omit_mcp_fallback(
+    provider: &ProviderId,
+    runtime_mode: RuntimeMode,
+    interaction_mode: InteractionMode,
+    mcp_injected: bool,
+    previous_mcp_error: bool,
+) -> bool {
+    if !mcp_injected || previous_mcp_error || interaction_mode == InteractionMode::Plan {
+        return false;
+    }
+    match provider {
+        ProviderId::Claude => matches!(
+            runtime_mode,
+            RuntimeMode::FullAccess | RuntimeMode::AutoAcceptEdits
+        ),
+        ProviderId::Codex | ProviderId::OpenCode => runtime_mode == RuntimeMode::FullAccess,
+        ProviderId::GeminiApp | ProviderId::Mock | ProviderId::Unknown(_) => false,
+    }
+}
+
+pub(crate) fn previous_run_had_mcp_error(previous_run: Option<&Run>) -> bool {
+    let Some(run) = previous_run else {
+        return false;
+    };
+    if run.status != RunStatus::Failed {
+        return false;
+    }
+    run.error_message.as_deref().is_some_and(|message| {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("mcp") || lower.contains("t3rs") || lower.contains("connection")
+    })
+}
+
+pub(crate) fn swarm_roster_hash(roster: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in roster.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub(crate) fn resumed_roster_text(board: &SwarmBoardSnapshot, thread_id: Uuid) -> String {
+    let mut out = String::new();
+    append_resumed_members(&mut out, board, thread_id);
+    out
+}
+
+/// Assembles a turn prompt in cache-friendly prefix order:
+/// `Project instructions` (static) -> `Swarm static role instructions` -> `Handoff` (semi-dynamic)
+/// -> `member identity + Current request / brief` (dynamic) -> `Members` (dynamic tail).
+pub(crate) fn assemble_turn_prompt(
+    project_instructions: Option<&str>,
+    swarm_sections: Option<&SwarmPromptSections>,
+    handoff: Option<&str>,
+    request_prompt: &str,
+    claude_slash: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(instructions) = project_instructions.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("Project instructions:\n{instructions}"));
+    }
+    if let Some(prefix) = swarm_sections
+        .and_then(|s| s.static_prefix.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(prefix.trim_end_matches('\n').to_owned());
+    }
+    if let Some(handoff) = handoff.filter(|s| !s.is_empty()) {
+        parts.push(handoff.to_owned());
+    }
+    let identity = swarm_sections.and_then(|s| s.identity_header.as_deref());
+    let dynamic_body = if claude_slash {
+        identity.map(str::to_owned)
+    } else if handoff.is_some() {
+        Some(match identity {
+            Some(id) => format!("{id}\nCurrent request:\n{request_prompt}"),
+            None => format!("Current request:\n{request_prompt}"),
+        })
+    } else {
+        Some(match identity {
+            Some(id) => format!("{id}\n{request_prompt}"),
+            None => request_prompt.to_owned(),
+        })
+    };
+    if let Some(body) = dynamic_body.filter(|s| !s.is_empty()) {
+        parts.push(body);
+    }
+    if let Some(suffix) = swarm_sections
+        .and_then(|s| s.dynamic_suffix.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(suffix.trim_end_matches('\n').to_owned());
+    }
+    parts.join("\n\n")
+}
+
 pub(crate) struct SwarmTurn {
     pub(crate) board_id: Uuid,
     gemini_worker: bool,
@@ -139,6 +253,7 @@ pub(crate) struct SwarmTurn {
 }
 
 impl SwarmTurn {
+    #[cfg(test)]
     pub(crate) fn prepare(
         board: &SwarmBoardSnapshot,
         thread_id: Uuid,
@@ -146,6 +261,38 @@ impl SwarmTurn {
         resumed: bool,
         prompt: &mut String,
     ) -> CoreResult<Self> {
+        Self::prepare_with_options(
+            board,
+            thread_id,
+            provider,
+            resumed,
+            SwarmPromptOptions::default(),
+            prompt,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_with_options(
+        board: &SwarmBoardSnapshot,
+        thread_id: Uuid,
+        provider: ProviderId,
+        resumed: bool,
+        options: SwarmPromptOptions,
+        prompt: &mut String,
+    ) -> CoreResult<Self> {
+        let (turn, sections) =
+            Self::prepare_sections(board, thread_id, provider, resumed, options)?;
+        *prompt = assemble_turn_prompt(None, Some(&sections), None, prompt, false);
+        Ok(turn)
+    }
+
+    pub(crate) fn prepare_sections(
+        board: &SwarmBoardSnapshot,
+        thread_id: Uuid,
+        provider: ProviderId,
+        resumed: bool,
+        options: SwarmPromptOptions,
+    ) -> CoreResult<(Self, SwarmPromptSections)> {
         let member = live_member(board, thread_id)?;
         let marker = (!matches!(provider, ProviderId::Mock | ProviderId::GeminiApp))
             .then(|| format!("T3_SWARM_ACTION {}", board.board_id));
@@ -156,15 +303,29 @@ impl SwarmTurn {
             marker,
         };
         if provider == ProviderId::GeminiApp {
-            return Ok(turn);
+            return Ok((turn, SwarmPromptSections::default()));
         }
         if resumed {
-            let mut instructions = format!("Swarm board {} ({}).\n", board.board_id, member.name);
-            if turn.marker.is_some() {
-                append_resumed_members(&mut instructions, board, thread_id);
-            }
-            *prompt = format!("{prompt}\n\n{instructions}");
-            return Ok(turn);
+            let mut suffix = format!("Swarm board {} ({}).\n", board.board_id, member.name);
+            let sent_roster_hash = if turn.marker.is_some() {
+                let roster = resumed_roster_text(board, thread_id);
+                let hash = swarm_roster_hash(&roster);
+                if !options.omit_resumed_roster {
+                    suffix.push_str(&roster);
+                }
+                Some(hash)
+            } else {
+                None
+            };
+            return Ok((
+                turn,
+                SwarmPromptSections {
+                    static_prefix: None,
+                    identity_header: None,
+                    dynamic_suffix: Some(suffix),
+                    sent_roster_hash,
+                },
+            ));
         }
         let coordinator = member.role == "coordinator";
         let report = format!(
@@ -174,26 +335,35 @@ impl SwarmTurn {
             "Coordinate work using swarm_status, swarm_add_worker, swarm_post_message, swarm_read_board and swarm_kill_worker. Run independent slices in parallel with separate worker contexts. Each brief states the objective, the output expected, boundaries (files or scope the worker owns), an effort budget and a stop condition. When a worker ends without reporting or repeats a result, change the brief or model, or stop it, instead of resending the same request. Keep passed work frozen, and escalate no-undo merges (migrations/secrets/deploy) to the human. Mentions wake the named member. After assigning work, end your turn and wait for results addressed to @coordinator. Each brief and post has a limit of {MAX_MESSAGE_BYTES} bytes (about 1300 Japanese characters); put a longer brief in a file and send its path."
         );
         let instructions = if coordinator { lead } else { report };
-        let mut instructions = format!(
-            "Swarm board {}. You are {}.\n{instructions}\n",
-            board.board_id, member.name
-        );
+        let mut static_prefix = format!("Swarm board {}.\n{instructions}\n", board.board_id);
+        let mut dynamic_suffix = None;
         if let Some(marker) = &turn.marker {
-            let examples = if coordinator {
-                r#"{"tool":"swarm_add_worker","name":"reviewer","brief":"Review the changes"}
+            if !options.omit_mcp_fallback {
+                let examples = if coordinator {
+                    r#"{"tool":"swarm_add_worker","name":"reviewer","brief":"Review the changes"}
 {"tool":"swarm_post_message","text":"@reviewer Focus on error handling"}
 {"tool":"swarm_kill_worker","name":"reviewer"}"#
-            } else {
-                r#"{"tool":"swarm_post_message","text":"@coordinator [done] result: ... verified: ... blockers: none files: ..."}"#
-            };
-            instructions.push_str("When swarm MCP is unavailable or requires approval, return plain action lines at the end of your response. The daemon runs those actions after the turn. Use only the lines needed, with your own arguments, and only one method per action.\n");
-            for example in examples.lines() {
-                writeln!(instructions, "{marker} {example}").expect("write to String");
+                } else {
+                    r#"{"tool":"swarm_post_message","text":"@coordinator [done] result: ... verified: ... blockers: none files: ..."}"#
+                };
+                static_prefix.push_str("When swarm MCP is unavailable or requires approval, return plain action lines at the end of your response. The daemon runs those actions after the turn. Use only the lines needed, with your own arguments, and only one method per action.\n");
+                for example in examples.lines() {
+                    writeln!(static_prefix, "{marker} {example}").expect("write to String");
+                }
             }
-            append_live_members(&mut instructions, board);
+            let mut roster = String::new();
+            append_live_members(&mut roster, board);
+            dynamic_suffix = Some(roster);
         }
-        *prompt = format!("{prompt}\n\n{instructions}");
-        Ok(turn)
+        Ok((
+            turn,
+            SwarmPromptSections {
+                static_prefix: Some(static_prefix),
+                identity_header: Some(format!("You are {}.", member.name)),
+                dynamic_suffix,
+                sent_roster_hash: None,
+            },
+        ))
     }
 
     pub(crate) fn actions(&self, output: &str) -> Vec<Action> {
@@ -1687,7 +1857,8 @@ mod tests {
         let turn =
             SwarmTurn::prepare(&board, thread_id, ProviderId::Codex, false, &mut prompt).unwrap();
         let marker = format!("T3_SWARM_ACTION {board_id}");
-        assert!(prompt.starts_with("cached user prompt\n\nSwarm board"));
+        assert!(prompt.starts_with(&format!("Swarm board {board_id}.\n")));
+        assert!(prompt.contains("You are coordinator.\ncached user prompt"));
         assert!(prompt.contains(&marker));
         assert_eq!(
             turn.actions(&format!(
@@ -2333,5 +2504,240 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn two_workers_on_same_swarm_share_byte_identical_static_prefix_before_brief() {
+        let board_id = Uuid::new_v4();
+        let coord = member("coordinator", "coordinator", "working");
+        let worker_a = member("worker-a", "worker", "working");
+        let worker_b = member("worker-b", "worker", "working");
+        let board = SwarmBoardSnapshot {
+            board_id,
+            coordinator_thread_id: coord.thread_id,
+            title: "prefix-sharing".into(),
+            members: vec![coord, worker_a.clone(), worker_b.clone()],
+            messages: Vec::new(),
+            head_seq: 0,
+        };
+        let project_instructions = Some("Keep diffs minimal and run unit tests.");
+        let handoff = Some("Context from the previous thread:\nShared design summary.");
+        let opts = SwarmPromptOptions {
+            omit_mcp_fallback: true,
+            omit_resumed_roster: false,
+        };
+        let (_, sections_a) =
+            SwarmTurn::prepare_sections(&board, worker_a.thread_id, ProviderId::Codex, false, opts)
+                .unwrap();
+        let (_, sections_b) =
+            SwarmTurn::prepare_sections(&board, worker_b.thread_id, ProviderId::Codex, false, opts)
+                .unwrap();
+        let prompt_a = assemble_turn_prompt(
+            project_instructions,
+            Some(&sections_a),
+            handoff,
+            "Brief A: inspect parser",
+            false,
+        );
+        let prompt_b = assemble_turn_prompt(
+            project_instructions,
+            Some(&sections_b),
+            handoff,
+            "Brief B: inspect store",
+            false,
+        );
+
+        let split_a = prompt_a.find("You are worker-a.").expect("worker-a header");
+        let split_b = prompt_b.find("You are worker-b.").expect("worker-b header");
+        assert_eq!(split_a, split_b);
+        assert_eq!(
+            &prompt_a.as_bytes()[..split_a],
+            &prompt_b.as_bytes()[..split_b]
+        );
+        let proj_pos = prompt_a.find("Project instructions:").unwrap();
+        let swarm_pos = prompt_a.find("Swarm board ").unwrap();
+        let handoff_pos = prompt_a.find("Context from the previous thread:").unwrap();
+        let brief_pos = prompt_a.find("Brief A: inspect parser").unwrap();
+        let members_pos = prompt_a.find("Members: ").unwrap();
+        assert!(proj_pos < swarm_pos);
+        assert!(swarm_pos < handoff_pos);
+        assert!(handoff_pos < brief_pos);
+        assert!(brief_pos < members_pos);
+    }
+
+    #[test]
+    fn mcp_fallback_omitted_only_when_injected_auto_approved_and_healthy() {
+        assert!(can_omit_mcp_fallback(
+            &ProviderId::Codex,
+            RuntimeMode::FullAccess,
+            InteractionMode::Default,
+            true,
+            false
+        ));
+        assert!(can_omit_mcp_fallback(
+            &ProviderId::Claude,
+            RuntimeMode::AutoAcceptEdits,
+            InteractionMode::Default,
+            true,
+            false
+        ));
+        assert!(!can_omit_mcp_fallback(
+            &ProviderId::Codex,
+            RuntimeMode::ApprovalRequired,
+            InteractionMode::Default,
+            true,
+            false
+        ));
+        assert!(!can_omit_mcp_fallback(
+            &ProviderId::Claude,
+            RuntimeMode::ApprovalRequired,
+            InteractionMode::Default,
+            true,
+            false
+        ));
+        assert!(!can_omit_mcp_fallback(
+            &ProviderId::Claude,
+            RuntimeMode::FullAccess,
+            InteractionMode::Plan,
+            true,
+            false
+        ));
+        assert!(!can_omit_mcp_fallback(
+            &ProviderId::Codex,
+            RuntimeMode::FullAccess,
+            InteractionMode::Default,
+            false,
+            false
+        ));
+        assert!(!can_omit_mcp_fallback(
+            &ProviderId::Codex,
+            RuntimeMode::FullAccess,
+            InteractionMode::Default,
+            true,
+            true
+        ));
+
+        let board_id = Uuid::new_v4();
+        let worker = member("coder", "worker", "working");
+        let board = SwarmBoardSnapshot {
+            board_id,
+            coordinator_thread_id: worker.thread_id,
+            title: "fallback-check".into(),
+            members: vec![worker.clone()],
+            messages: Vec::new(),
+            head_seq: 0,
+        };
+        let mut with_fallback = "brief".to_owned();
+        let turn_with = SwarmTurn::prepare_with_options(
+            &board,
+            worker.thread_id,
+            ProviderId::Codex,
+            false,
+            SwarmPromptOptions {
+                omit_mcp_fallback: false,
+                omit_resumed_roster: false,
+            },
+            &mut with_fallback,
+        )
+        .unwrap();
+        assert!(with_fallback.contains("When swarm MCP is unavailable or requires approval"));
+        assert!(with_fallback.contains(&format!("T3_SWARM_ACTION {board_id}")));
+
+        let mut without_fallback = "brief".to_owned();
+        let turn_without = SwarmTurn::prepare_with_options(
+            &board,
+            worker.thread_id,
+            ProviderId::Codex,
+            false,
+            SwarmPromptOptions {
+                omit_mcp_fallback: true,
+                omit_resumed_roster: false,
+            },
+            &mut without_fallback,
+        )
+        .unwrap();
+        assert!(!without_fallback.contains("When swarm MCP is unavailable or requires approval"));
+        assert!(!without_fallback.contains(&format!("T3_SWARM_ACTION {board_id}")));
+        assert!(without_fallback.len() < with_fallback.len());
+        assert_eq!(turn_with.marker, turn_without.marker);
+    }
+
+    #[tokio::test]
+    async fn resumed_roster_suppression_requires_matching_persisted_session_and_hash_across_restart()
+    {
+        let dir = SwarmTestDir::new();
+        let config = test_server_config(&dir.0);
+        let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+        let (coordinator, _worker, _board_id) = setup_swarm_pair(&state, &dir.0).await;
+        let board = state
+            .coordinator
+            .get_board(coordinator.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let roster = resumed_roster_text(&board, coordinator.id);
+        let hash = swarm_roster_hash(&roster);
+
+        assert_eq!(
+            state
+                .store
+                .get_swarm_member_roster_state(coordinator.id)
+                .await
+                .unwrap(),
+            None
+        );
+        state
+            .store
+            .set_swarm_member_roster_state(coordinator.id, "sess-1", &hash)
+            .await
+            .unwrap();
+        drop(state);
+
+        let restarted = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+        let saved = restarted
+            .store
+            .get_swarm_member_roster_state(coordinator.id)
+            .await
+            .unwrap();
+        assert_eq!(saved, Some(("sess-1".to_owned(), hash.clone())));
+
+        let omit_same_session = saved
+            .as_ref()
+            .is_some_and(|(s, h)| s == "sess-1" && h == &hash);
+        assert!(omit_same_session);
+        let mut compact = "follow-up".to_owned();
+        SwarmTurn::prepare_with_options(
+            &board,
+            coordinator.id,
+            ProviderId::Codex,
+            true,
+            SwarmPromptOptions {
+                omit_mcp_fallback: true,
+                omit_resumed_roster: omit_same_session,
+            },
+            &mut compact,
+        )
+        .unwrap();
+        assert!(compact.contains(&format!("Swarm board {} (coordinator).", board.board_id)));
+        assert!(!compact.contains("workers are waiting"));
+
+        let omit_new_session = saved
+            .as_ref()
+            .is_some_and(|(s, h)| s == "sess-2" && h == &hash);
+        assert!(!omit_new_session);
+        let mut with_roster = "follow-up".to_owned();
+        SwarmTurn::prepare_with_options(
+            &board,
+            coordinator.id,
+            ProviderId::Codex,
+            true,
+            SwarmPromptOptions {
+                omit_mcp_fallback: true,
+                omit_resumed_roster: omit_new_session,
+            },
+            &mut with_roster,
+        )
+        .unwrap();
+        assert!(with_roster.contains("1 workers are waiting"));
     }
 }

@@ -91,22 +91,14 @@ impl RunCoordinator {
         } else {
             None
         };
-        let mut prompt = if claude_slash {
-            handoff.unwrap_or_default()
-        } else if let Some(handoff) = handoff {
-            format!("{handoff}\n\nCurrent request:\n{request_prompt}")
-        } else {
-            request_prompt.clone()
-        };
-        if !desktop
-            && resume_session_id.is_none()
-            && let Some(instructions) = project
-                .instructions
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-        {
-            prompt = format!("Project instructions:\n{instructions}\n\n{prompt}");
-        }
+        let project_instructions = (!desktop && resume_session_id.is_none())
+            .then(|| {
+                project
+                    .instructions
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .flatten();
         let attachment_ids = queued.input.attachment_ids.clone();
         // The interrupted turn already delivered its attachments to the session.
         let attachments = if restarted {
@@ -114,19 +106,6 @@ impl RunCoordinator {
         } else {
             self.attachments(thread.id, &attachment_ids).await?
         };
-        let swarm = self
-            .get_board(thread.id)
-            .await?
-            .map(|board| {
-                SwarmTurn::prepare(
-                    &board,
-                    thread.id,
-                    selection.provider.clone(),
-                    resume_session_id.is_some(),
-                    &mut prompt,
-                )
-            })
-            .transpose()?;
         let enable_mcp = driver.supports_mcp();
         let (mcp_token, mcp_injection) = if enable_mcp {
             let token = self.0.tokens.register(ActiveMcpToken {
@@ -144,11 +123,57 @@ impl RunCoordinator {
         } else {
             (None, None)
         };
+        let previous_mcp_error = crate::swarm::previous_run_had_mcp_error(previous_run.as_ref());
+        let omit_mcp_fallback = crate::swarm::can_omit_mcp_fallback(
+            &selection.provider,
+            thread.runtime_mode,
+            thread.interaction_mode,
+            mcp_injection.is_some(),
+            previous_mcp_error,
+        );
+        let (swarm, swarm_sections) = if let Some(board) = self.get_board(thread.id).await? {
+            let omit_resumed_roster = if let Some(session_id) = resume_session_id.as_deref() {
+                let current_hash = crate::swarm::swarm_roster_hash(
+                    &crate::swarm::resumed_roster_text(&board, thread.id),
+                );
+                store
+                    .get_swarm_member_roster_state(thread.id)
+                    .await?
+                    .is_some_and(|(saved_session, saved_hash)| {
+                        saved_session == session_id && saved_hash == current_hash
+                    })
+            } else {
+                false
+            };
+            let (turn, sections) = SwarmTurn::prepare_sections(
+                &board,
+                thread.id,
+                selection.provider.clone(),
+                resume_session_id.is_some(),
+                crate::swarm::SwarmPromptOptions {
+                    omit_mcp_fallback,
+                    omit_resumed_roster,
+                },
+            )?;
+            (Some(turn), Some(sections))
+        } else {
+            (None, None)
+        };
+        let prompt = crate::swarm::assemble_turn_prompt(
+            project_instructions,
+            swarm_sections.as_ref(),
+            handoff.as_deref(),
+            &request_prompt,
+            claude_slash,
+        );
         let (prompt, claude_slash_context) = if claude_slash {
             (request_prompt, Some(prompt.trim().to_owned()))
         } else {
             (prompt, None)
         };
+        let sent_roster_hash = swarm_sections
+            .as_ref()
+            .and_then(|sections| sections.sent_roster_hash.clone());
         let request = TurnRequest {
             thread_id: thread.id,
             run_id,
@@ -163,8 +188,16 @@ impl RunCoordinator {
             mcp_injection,
         };
         let run = store
-            .start_queued_run(run_id, selection.clone(), resume_session_id)
+            .start_queued_run(run_id, selection.clone(), resume_session_id.clone())
             .await?;
+        if let (Some(session_id), Some(roster_hash)) =
+            (resume_session_id.as_deref(), sent_roster_hash.as_deref())
+            && let Err(error) = store
+                .set_swarm_member_roster_state(thread.id, session_id, roster_hash)
+                .await
+        {
+            tracing::warn!(%error, %run_id, "Could not persist swarm roster state");
+        }
         let (cancel, cancellation) = watch::channel(false);
         let (done, completion) = self
             .0

@@ -60,6 +60,8 @@ const MIGRATIONS: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS swarm_wake_deliveries_thread
         ON swarm_wake_deliveries(thread_id)",
+    "ALTER TABLE swarm_members ADD COLUMN last_sent_roster_session_id TEXT",
+    "ALTER TABLE swarm_members ADD COLUMN last_sent_roster_hash TEXT",
 ];
 
 const PREVIEW_BYTES: usize = 64 * 1024;
