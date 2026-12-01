@@ -723,8 +723,87 @@ pub struct ProviderHealth {
 #[serde(rename_all = "snake_case")]
 pub enum McpToolProfile {
     #[default]
-    Full,
+    Base,
     Worker,
+    #[serde(alias = "full")]
+    Orchestrator,
+}
+
+impl McpToolProfile {
+    pub const BASE_TOOLS: &'static [&'static str] =
+        &["code_index", "code_slice", "code_grep", "code_diff"];
+
+    pub const WORKER_TOOLS: &'static [&'static str] = &[
+        "swarm_status",
+        "swarm_post_message",
+        "swarm_read_board",
+        "code_index",
+        "code_slice",
+        "code_grep",
+        "code_diff",
+    ];
+
+    pub const ORCHESTRATOR_TOOLS: &'static [&'static str] = &[
+        "orchestrator_capabilities",
+        "pause_all",
+        "swarm_status",
+        "swarm_add_worker",
+        "swarm_post_message",
+        "swarm_read_board",
+        "swarm_kill_worker",
+        "delegate_task",
+        "task_status",
+        "task_cancel",
+        "task_diff",
+        "task_merge",
+        "thread_list",
+        "thread_read",
+        "thread_send",
+        "thread_fork",
+        "orch_stats",
+        "code_index",
+        "code_slice",
+        "code_grep",
+        "code_diff",
+        "compaction_econ",
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Worker => "worker",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
+
+    pub fn allowed_tools(self) -> &'static [&'static str] {
+        match self {
+            Self::Base => Self::BASE_TOOLS,
+            Self::Worker => Self::WORKER_TOOLS,
+            Self::Orchestrator => Self::ORCHESTRATOR_TOOLS,
+        }
+    }
+
+    pub fn allows_tool(self, name: &str) -> bool {
+        self.allowed_tools().contains(&name)
+    }
+
+    /// Internal t3rs MCP tools pre-approved when approvals are relayed.
+    /// Derived from the same canonical profile table as tool listing and authorization.
+    pub fn preapproved_tools(self, mode: RuntimeMode) -> Vec<&'static str> {
+        match self {
+            Self::Base => Self::BASE_TOOLS.to_vec(),
+            Self::Worker => Self::WORKER_TOOLS.to_vec(),
+            Self::Orchestrator => Self::ORCHESTRATOR_TOOLS
+                .iter()
+                .copied()
+                .filter(|&name| {
+                    name != "pause_all"
+                        && (name != "task_merge" || mode == RuntimeMode::AutoAcceptEdits)
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -735,6 +814,8 @@ pub struct McpInjectionSpec {
     pub thread_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cua_binary_path: Option<PathBuf>,
+    #[serde(default)]
+    pub computer_use_enabled: bool,
     #[serde(default)]
     pub tool_profile: McpToolProfile,
 }
@@ -865,6 +946,51 @@ mod tests {
             patch: String::new(),
         }]);
         assert_eq!(real_env.tier, UndoTier::NoUndo);
+    }
+
+    #[test]
+    fn mcp_tool_profile_tiers_and_preapproved_lists_stay_in_sync() {
+        assert_eq!(McpToolProfile::default(), McpToolProfile::Base);
+        assert_eq!(McpToolProfile::Base.allowed_tools().len(), 4);
+        assert_eq!(McpToolProfile::Worker.allowed_tools().len(), 7);
+        assert_eq!(McpToolProfile::Orchestrator.allowed_tools().len(), 22);
+        assert!(!McpToolProfile::Worker.allows_tool("compaction_econ"));
+        assert!(!McpToolProfile::Base.allows_tool("delegate_task"));
+        assert!(McpToolProfile::Base.allows_tool("code_grep"));
+        assert!(McpToolProfile::Orchestrator.allows_tool("compaction_econ"));
+
+        assert_eq!(
+            serde_json::from_str::<McpToolProfile>("\"full\"").unwrap(),
+            McpToolProfile::Orchestrator
+        );
+        assert_eq!(
+            serde_json::to_string(&McpToolProfile::Orchestrator).unwrap(),
+            "\"orchestrator\""
+        );
+        assert_eq!(
+            McpToolProfile::Base
+                .preapproved_tools(RuntimeMode::ApprovalRequired)
+                .len(),
+            4
+        );
+        assert_eq!(
+            McpToolProfile::Worker
+                .preapproved_tools(RuntimeMode::AutoAcceptEdits)
+                .len(),
+            7
+        );
+        assert_eq!(
+            McpToolProfile::Orchestrator
+                .preapproved_tools(RuntimeMode::ApprovalRequired)
+                .len(),
+            20
+        );
+        assert_eq!(
+            McpToolProfile::Orchestrator
+                .preapproved_tools(RuntimeMode::AutoAcceptEdits)
+                .len(),
+            21
+        );
     }
 }
 

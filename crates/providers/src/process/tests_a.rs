@@ -150,7 +150,7 @@ async fn stdout_accepts_a_line_at_the_limit_and_an_unterminated_final_line() {
         close,
         stop,
         DEFAULT_IDLE_STDOUT_TIMEOUT,
-        t3_core::McpToolProfile::Full,
+        t3_core::McpToolProfile::Orchestrator,
     )
     .await
     .unwrap();
