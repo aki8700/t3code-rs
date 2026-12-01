@@ -81,9 +81,9 @@ pub(crate) async fn stop_orphaned_processes_from_snapshot(
         if !group_alive(target.process_group_id) {
             return IdentityProbe::LeaderGone;
         }
-        probe_target_in_ps(ps, target, unsafe { libc::getuid() }, unsafe {
-            libc::getpgrp()
-        })
+        #[expect(unsafe_code, reason = "getuid/getpgrp have no preconditions")]
+        let (uid, pgrp) = unsafe { (libc::getuid(), libc::getpgrp()) };
+        probe_target_in_ps(ps, target, uid, pgrp)
     })
     .await
 }
@@ -99,6 +99,7 @@ where
 {
     let groups = {
         // SAFETY: getuid and getpgrp have no preconditions.
+        #[expect(unsafe_code, reason = "getuid/getpgrp have no preconditions")]
         let (uid, own_group) = unsafe { (libc::getuid(), libc::getpgrp()) };
         matching_groups(ps, &orphan_processes, uid, own_group)
     };
@@ -159,6 +160,10 @@ async fn stop_verified_groups(
     for target in groups {
         tracing::warn!(%target.run_id, pgid = target.process_group_id, "Stopping a provider process left by the previous server");
         // SAFETY: group IDs were matched to the persisted provider leader identity above.
+        #[expect(
+            unsafe_code,
+            reason = "sends SIGTERM to verified orphaned provider group"
+        )]
         unsafe {
             libc::killpg(target.process_group_id, libc::SIGTERM);
         }
@@ -184,6 +189,10 @@ async fn stop_verified_groups(
         .collect();
     for target in &survivors {
         // SAFETY: the group is verified not recycled and probe succeeded above.
+        #[expect(
+            unsafe_code,
+            reason = "sends SIGKILL to verified un-recycled survivor group"
+        )]
         unsafe {
             libc::killpg(target.process_group_id, libc::SIGKILL);
         }
@@ -292,18 +301,21 @@ fn process_identity_alive(target: &OrphanProcess) -> IdentityProbe {
     if !output.status.success() {
         return IdentityProbe::Failed;
     }
-    probe_target_in_ps(
-        &String::from_utf8_lossy(&output.stdout),
-        target,
-        unsafe { libc::getuid() },
-        unsafe { libc::getpgrp() },
-    )
+    #[expect(unsafe_code, reason = "getuid/getpgrp have no preconditions")]
+    let (uid, pgrp) = unsafe { (libc::getuid(), libc::getpgrp()) };
+    probe_target_in_ps(&String::from_utf8_lossy(&output.stdout), target, uid, pgrp)
 }
 
 #[cfg(unix)]
 fn group_alive(group: libc::pid_t) -> bool {
     // SAFETY: signal 0 only checks that the group exists.
-    unsafe { libc::killpg(group, 0) == 0 }
+    #[expect(
+        unsafe_code,
+        reason = "signal 0 checks whether process group still exists"
+    )]
+    unsafe {
+        libc::killpg(group, 0) == 0
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -371,11 +383,9 @@ garbage line
         };
         // This provider command intentionally has no MCP/thread-id arguments. The process table
         // snapshot proves the persisted PGID and leader start time are sufficient to select it.
-        let snapshot = format!(
-            "{pid} {pid} {} {}",
-            unsafe { libc::getuid() },
-            target.start_time
-        );
+        #[expect(unsafe_code, reason = "getuid has no preconditions")]
+        let uid = unsafe { libc::getuid() };
+        let snapshot = format!("{pid} {pid} {} {}", uid, target.start_time);
         let stopped = stop_orphaned_processes_from_snapshot(vec![target], &snapshot).await;
         let status = waiter.join().unwrap();
         assert_eq!(stopped.len(), 1);
