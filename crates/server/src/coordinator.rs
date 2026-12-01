@@ -2,7 +2,6 @@ mod execute;
 mod locks;
 mod queue;
 mod quota_resume;
-mod settle;
 mod start;
 mod state;
 mod stream;
