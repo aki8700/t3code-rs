@@ -19,11 +19,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self.0 {
             CoreError::NotFound(_) => StatusCode::NOT_FOUND,
-            CoreError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
-            CoreError::Conflict(_) => StatusCode::CONFLICT,
+            CoreError::InvalidArgument(_) | CoreError::Git(_) => StatusCode::BAD_REQUEST,
             CoreError::Auth(_) => StatusCode::UNAUTHORIZED,
-            CoreError::Git(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            CoreError::Provider(_) => StatusCode::BAD_GATEWAY,
+            CoreError::Conflict(_) | CoreError::Provider(_) => StatusCode::CONFLICT,
             CoreError::ProviderUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             CoreError::Storage(_) | CoreError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -76,12 +74,12 @@ mod tests {
             ),
             (
                 CoreError::Git("dirty".into()),
-                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::BAD_REQUEST,
                 "git error: dirty",
             ),
             (
                 CoreError::Provider("cli".into()),
-                StatusCode::BAD_GATEWAY,
+                StatusCode::CONFLICT,
                 "provider error: cli",
             ),
             (
