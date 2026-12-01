@@ -22,11 +22,34 @@ pub(crate) struct WorkspaceMeta {
     pub files: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) async fn scan_workspace(root: &Path) -> WorkspaceMeta {
+    scan_workspace_with_home(root, None).await
+}
+
+pub(crate) async fn scan_workspace_with_home(root: &Path, home: Option<&Path>) -> WorkspaceMeta {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut commands = Vec::new();
     collect_commands(&root, Path::new(".claude/commands"), false, &mut commands);
     collect_commands(&root, Path::new(".agents/skills"), true, &mut commands);
+    collect_commands(&root, Path::new(".claude/skills"), true, &mut commands);
+    if let Some(home_dir) = home {
+        let mut global_cmds = Vec::new();
+        collect_commands(
+            home_dir,
+            Path::new(".agents/skills"),
+            true,
+            &mut global_cmds,
+        );
+        let existing: std::collections::HashSet<String> =
+            commands.iter().map(|c| c.name.clone()).collect();
+        for mut cmd in global_cmds {
+            if !existing.contains(&cmd.name) {
+                cmd.source = format!("~/{}", cmd.source);
+                commands.push(cmd);
+            }
+        }
+    }
     commands.sort_by(|left, right| {
         left.name
             .cmp(&right.name)
@@ -244,6 +267,55 @@ fn shallow_files(root: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn global_skills_are_listed_after_project_skills() {
+        let base = std::env::temp_dir().join(format!("t3-meta-global-{}", uuid::Uuid::new_v4()));
+        let project = base.join("project");
+        let home = base.join("home");
+        fs::create_dir_all(project.join(".agents/skills/shared")).unwrap();
+        fs::create_dir_all(project.join(".claude/skills/project-only")).unwrap();
+        fs::create_dir_all(home.join(".agents/skills/shared")).unwrap();
+        fs::create_dir_all(home.join(".agents/skills/global-only")).unwrap();
+        fs::write(
+            project.join(".agents/skills/shared/SKILL.md"),
+            "---\ndescription: project version\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join(".claude/skills/project-only/SKILL.md"),
+            "# Project\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".agents/skills/shared/SKILL.md"),
+            "---\ndescription: global version\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".agents/skills/global-only/SKILL.md"),
+            "# Global\n",
+        )
+        .unwrap();
+
+        let meta = scan_workspace_with_home(&project, Some(&home)).await;
+        assert!(meta.commands.iter().any(|cmd| cmd.name == "project-only"));
+        assert!(
+            meta.commands
+                .iter()
+                .any(|cmd| cmd.name == "shared" && cmd.desc == "project version")
+        );
+        assert!(meta.commands.iter().any(|cmd| cmd.name == "global-only"
+            && cmd.source == "~/.agents/skills/global-only/SKILL.md"));
+        assert!(
+            !meta
+                .commands
+                .iter()
+                .any(|cmd| cmd.name == "shared" && cmd.source.starts_with("~/"))
+        );
+
+        let _ = fs::remove_dir_all(base);
+    }
 
     #[tokio::test]
     async fn scans_frontmatter_and_skips_symlinks_outside_workspace() {

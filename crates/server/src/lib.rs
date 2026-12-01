@@ -12,6 +12,7 @@ pub mod privacy;
 mod provider_hold;
 mod resume;
 pub mod routes;
+mod routines;
 mod settings;
 mod shell;
 mod sleep_guard;
@@ -50,6 +51,7 @@ pub struct ServerState {
     pub store: SqliteStore,
     pub config: Arc<ServerConfig>,
     settings: settings::SettingsStore,
+    routines: routines::RoutineStore,
     auth: AuthLayer,
     usage_home: Option<PathBuf>,
     usage_cache: Arc<Mutex<usage::UsageScanCache>>,
@@ -74,6 +76,7 @@ impl ServerState {
         let store = SqliteStore::open(config.db_path(), config.storage.clone())?;
         let recovered = store.recover_interrupted_runs()?;
         let settings = settings::SettingsStore::load_or_init(&config);
+        let routines = routines::RoutineStore::load_or_init(&config);
         let injection = McpInjectionSpec {
             binary_path: std::env::current_exe().map_err(internal_io)?,
             server_url,
@@ -102,6 +105,7 @@ impl ServerState {
             auth,
             config: Arc::new(config),
             settings,
+            routines,
             usage_home: std::env::home_dir(),
             usage_cache: Arc::new(Mutex::new(usage::UsageScanCache::default())),
             limits_cache,

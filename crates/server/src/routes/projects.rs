@@ -113,7 +113,11 @@ async fn project_workspace_meta(
 ) -> ApiResult<Json<crate::workspace_meta::WorkspaceMeta>> {
     let project = state.store.get_project(id).await?;
     Ok(Json(
-        crate::workspace_meta::scan_workspace(&project.workspace_root).await,
+        crate::workspace_meta::scan_workspace_with_home(
+            &project.workspace_root,
+            state.usage_home.as_deref(),
+        )
+        .await,
     ))
 }
 

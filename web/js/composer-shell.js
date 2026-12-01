@@ -41,6 +41,7 @@ export function createComposerShell({
   searchDialog,
   usageDialog,
   monitorDialog,
+  routineDialog,
   themeMenu,
   setTheme,
   goHome,
@@ -274,6 +275,11 @@ export function createComposerShell({
     const el = q('#cmd-palette');
     if (el) { el.hidden = true; el.replaceChildren(); }
     ta()?.setAttribute('aria-expanded', 'false');
+  }
+
+  function dismissCommandPalette() {
+    cmdDismissed = true;
+    hideCommandPalette();
   }
 
   function commandPaletteContext() {
@@ -811,6 +817,10 @@ export function createComposerShell({
         clearInput();
         monitorDialog();
         return { handled: true };
+      case 'routine':
+        clearInput();
+        routineDialog();
+        return { handled: true };
       case 'limits':
         clearInput();
         usageDialog({ metric: 'limits' });
@@ -1013,6 +1023,7 @@ export function createComposerShell({
     syncComposerHints,
     insertSwarmCommand,
     hideCommandPalette,
+    dismissCommandPalette,
     updateCommandPalette,
     moveCommandSelection,
     applyCommandChoice,

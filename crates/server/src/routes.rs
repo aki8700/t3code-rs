@@ -3,6 +3,7 @@ mod error;
 mod exec;
 mod mcp;
 mod projects;
+mod routines;
 mod swarm;
 mod system;
 mod task_board;
@@ -26,6 +27,7 @@ pub fn router(state: ServerState) -> Router {
         .merge(system::router())
         .merge(task_board::router())
         .merge(projects::router())
+        .merge(routines::router())
         .merge(threads::router())
         .merge(swarm::router())
         .merge(worktrees::router())

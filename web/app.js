@@ -26,6 +26,7 @@ import { createContextPanel } from './js/context-panel.js';
 import { createSidebarView } from './js/sidebar-view.js';
 import { createComposerShell } from './js/composer-shell.js';
 import { createUsageMonitor } from './js/usage-monitor.js';
+import { createRoutines } from './js/routines.js';
 import { reconcilePending } from './js/pending-requests.js';
 import { createReconnectReconciler } from './js/reconnect-reconcile.js';
 import { focusReturnTarget } from './js/focus-return.js';
@@ -813,6 +814,7 @@ const composerShell = createComposerShell({
   searchDialog,
   usageDialog: (...args) => usageDialog(...args),
   monitorDialog: () => monitorDialog(),
+  routineDialog: () => routines.routineDialog(),
   themeMenu,
   setTheme,
   goHome,
@@ -851,7 +853,9 @@ const {
   shellFinish,
   focusSlashPalette,
   wireComposer,
+  dismissCommandPalette,
 } = composerShell;
+const routines = createRoutines({ api, openModal, goHome, ta, autosize, syncSendEnabled, dismissCommandPalette });
 
 async function interrupt() {
   const t = curThread(); if (!t) return;
@@ -1576,6 +1580,7 @@ function wire() {
   $('#btn-search').onclick = searchDialog;
   $('#btn-sb-search').onclick = searchDialog;
   $('#btn-usage').onclick = () => usageDialog();
+  $('#btn-routine').onclick = () => routines.routineDialog();
   $('#btn-settings').onclick = () => settingsDialog();
   $('#btn-top-usage').onclick = () => usageDialog();
   $('#btn-monitor').onclick = () => monitorDialog();
@@ -1759,8 +1764,10 @@ async function boot() {
   else if (!isCoarse() && !$('dialog[open]')) ta().focus();
   $('#app').classList.add('ready');
   setTimeout(loadUsageLimits, 600); // background only: the CLIs behind it can be slow
+  setTimeout(routines.refreshRoutinePill, 900);
   setInterval(() => { if (!document.hidden) { loadThreads().catch(() => {}); refreshPauseAll(); } }, 15000);
   setInterval(() => { if (!document.hidden) loadUsage(7); }, 5 * 60000);
+  setInterval(() => { if (!document.hidden) routines.refreshRoutinePill(); }, 5 * 60000);
   setInterval(tickSwarmTimes, 30000);
   setInterval(() => { if (!document.hidden) renderLimitSurfaces(); }, 30000);
 }

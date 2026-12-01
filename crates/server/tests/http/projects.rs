@@ -10,13 +10,29 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
     let tmp = TempDir::new();
     let workspace = tmp.0.join("ws");
     std::fs::create_dir_all(workspace.join(".claude/commands")).unwrap();
+    std::fs::create_dir_all(workspace.join(".claude/skills/project-skill")).unwrap();
     std::fs::create_dir_all(workspace.join("src")).unwrap();
     std::fs::write(
         workspace.join(".claude/commands/deploy.md"),
         "# Deploy helper\nDeploys safely\n",
     )
     .unwrap();
+    std::fs::write(
+        workspace.join(".claude/skills/project-skill/SKILL.md"),
+        "---\ndescription: project skill\n---\n",
+    )
+    .unwrap();
     std::fs::write(workspace.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let home = std::env::home_dir().unwrap();
+    let global_name = format!("global-{}", Uuid::new_v4());
+    let global_skill = home.join(".agents/skills").join(&global_name);
+    std::fs::create_dir_all(&global_skill).unwrap();
+    std::fs::write(
+        global_skill.join("SKILL.md"),
+        "---\ndescription: global skill\n---\n",
+    )
+    .unwrap();
 
     let state = tmp.state(AuthConfig::LocalOnly);
     let store = state.store.clone();
@@ -61,6 +77,13 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
             .iter()
             .any(|c| c["name"] == "deploy")
     );
+    assert!(meta["commands"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "project-skill" && c["source"] == ".claude/skills/project-skill/SKILL.md"
+    }));
+    assert!(meta["commands"].as_array().unwrap().iter().any(|c| {
+        c["name"] == global_name
+            && c["source"] == format!("~/.agents/skills/{global_name}/SKILL.md")
+    }));
     assert!(
         meta["files"]
             .as_array()
@@ -68,6 +91,7 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
             .iter()
             .any(|f| f == "src/main.rs")
     );
+    let _ = std::fs::remove_dir_all(global_skill);
 
     // First turn in a new thread receives the project instructions prefix.
     let thread = json_req(
