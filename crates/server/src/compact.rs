@@ -101,7 +101,7 @@ impl CompactionEvalInput {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct CompactionEval {
     pub(crate) utilization_pct: f64,
     pub(crate) econ: Option<CompactionEconResult>,
@@ -616,7 +616,6 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
                 "printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\n",
                 "printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":100,\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"output_tokens\":20,\"reasoning_output_tokens\":0}}}}'\n",
             ),
-            compact_body = compact_body,
             exec_log = exec_log.display()
         );
         fs::write(&bin, script).unwrap();
