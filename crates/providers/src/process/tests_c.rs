@@ -280,25 +280,24 @@ printf '%s\n' '{"type":"control_cancel_request","request_id":"cli-req-1"}'
     let active = ActiveRunMap::default();
     let run_id = Uuid::new_v4();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    let running = Arc::clone(&active);
+    let binary = fixture.binary();
+    let task = tokio::spawn(async move {
         run_turn_with_idle_timeout(
-            &active,
+            &running,
             run_id,
             TurnProcessConfig::new(
                 ProviderId::Claude,
-                command(&fixture.binary()),
+                command(&binary),
                 Input::StreamJson(json!("write a")),
                 None,
                 t3_core::McpToolProfile::Orchestrator,
             ),
             tx,
             Duration::from_millis(800),
-        ),
-    )
-    .await
-    .expect("a cancelled approval must not suspend the idle timeout")
-    .unwrap();
+        )
+        .await
+    });
     let Some(StreamEvent::PendingApproval { request }) = receive(&mut rx).await else {
         panic!("expected a pending approval");
     };

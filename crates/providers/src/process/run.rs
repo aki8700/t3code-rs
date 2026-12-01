@@ -109,7 +109,11 @@ async fn run_turn_inner(
     #[cfg(not(unix))]
     let (stop, stop_rx) = oneshot::channel();
     let already_active = || CoreError::Provider(format!("run {run_id} is already active"));
-    if active.lock().unwrap().contains_key(&run_id) {
+    if active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&run_id)
+    {
         return Err(already_active());
     }
     // The active-run lock is a std mutex, so it is never held while the CLI execs.
@@ -124,7 +128,7 @@ async fn run_turn_inner(
         ))
     })?;
     let (mut child, guard) = {
-        let mut runs = active.lock().unwrap();
+        let mut runs = active.lock().unwrap_or_else(|e| e.into_inner());
         if runs.contains_key(&run_id) {
             #[cfg(unix)]
             GroupCleanup(child.id()).kill();
@@ -144,6 +148,7 @@ async fn run_turn_inner(
             run_id,
             ActiveProcess {
                 #[cfg(unix)]
+                #[expect(clippy::expect_used, reason = "newly spawned child has a valid OS pid")]
                 pid: child.id().expect("newly spawned child"),
                 #[cfg(unix)]
                 released: release_rx,
@@ -166,7 +171,15 @@ async fn run_turn_inner(
         )
     };
 
+    #[expect(
+        clippy::expect_used,
+        reason = "stdout was configured as Stdio::piped()"
+    )]
     let stdout = child.stdout.take().expect("piped stdout");
+    #[expect(
+        clippy::expect_used,
+        reason = "stderr was configured as Stdio::piped()"
+    )]
     let stderr = child.stderr.take().expect("piped stderr");
     let stdin = child.stdin.take();
     let (close_tx, close_rx) = oneshot::channel();
@@ -194,6 +207,7 @@ async fn run_turn_inner(
             }?;
             #[cfg(unix)]
             {
+                #[expect(clippy::expect_used, reason = "child has not been reaped yet")]
                 let pid = child.id().expect("unreaped child");
                 let result = tokio::select! {
                     result = wait_for_exit(pid) => result,
@@ -250,7 +264,10 @@ async fn run_turn_inner(
                 status,
                 terminal,
                 stderr,
-                stderr_limit.lock().unwrap().clone(),
+                stderr_limit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
             )
         })
     };
@@ -305,8 +322,8 @@ async fn run_turn_inner(
             reset_at: None,
             error_code: None,
         }
-    } else if matches!(terminal, Some(StreamEvent::RateLimited { .. })) {
-        terminal.expect("rate-limit event")
+    } else if let Some(rate_limited @ StreamEvent::RateLimited { .. }) = terminal {
+        rate_limited
     } else if !status.success() {
         let stderr = redact_stderr(&String::from_utf8_lossy(&stderr), secret);
         let (detail, reset_at, error_code) = match &terminal {

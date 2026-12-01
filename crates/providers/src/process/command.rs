@@ -46,9 +46,15 @@ pub(crate) async fn version(mut cmd: Command) -> Result<String, String> {
     let mut child = cmd.spawn().map_err(|err| err.to_string())?;
     #[cfg(unix)]
     let mut group = GroupCleanup(child.id());
-    #[expect(clippy::expect_used, reason = "stdout was configured as Stdio::piped()")]
+    #[expect(
+        clippy::expect_used,
+        reason = "stdout was configured as Stdio::piped()"
+    )]
     let stdout = child.stdout.take().expect("piped stdout");
-    #[expect(clippy::expect_used, reason = "stderr was configured as Stdio::piped()")]
+    #[expect(
+        clippy::expect_used,
+        reason = "stderr was configured as Stdio::piped()"
+    )]
     let stderr = child.stderr.take().expect("piped stderr");
     let wait = async {
         #[cfg(unix)]
