@@ -1,5 +1,11 @@
 //! Bounded, local code discovery for MCP clients.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "pre-existing unwrap/expect; cleanup tracked outside T3-63"
+)]
+
 mod diff;
 mod econ;
 mod file;

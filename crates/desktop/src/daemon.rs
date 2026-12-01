@@ -111,7 +111,10 @@ impl Drop for SpawnedDaemon {
             return;
         }
         // A child PID is not reused while the child is running or has yet to be reaped.
-        unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
+        #[expect(unsafe_code, reason = "sends SIGTERM to unreaped child daemon PID")]
+        unsafe {
+            libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM)
+        };
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         while let Some(remaining) = remaining_time(deadline) {
             if !matches!(self.0.try_wait(), Ok(None)) {
@@ -226,6 +229,7 @@ fn verify_health_json(body: &[u8]) -> bool {
     type JsString = *mut c_void;
 
     #[link(name = "JavaScriptCore", kind = "framework")]
+    #[expect(unsafe_code, reason = "FFI declarations for macOS JavaScriptCore")]
     unsafe extern "C" {
         fn JSGlobalContextCreate(class: *mut c_void) -> Context;
         fn JSGlobalContextRelease(context: Context);
@@ -251,6 +255,10 @@ fn verify_health_json(body: &[u8]) -> bool {
     };
     // The context and strings are owned by this call. Keep the parsed object
     // protected from GC while inspecting its data properties.
+    #[expect(
+        unsafe_code,
+        reason = "invokes JavaScriptCore C API to parse health JSON"
+    )]
     unsafe {
         let context = JSGlobalContextCreate(std::ptr::null_mut());
         let string = JSStringCreateWithUTF8CString(body.as_ptr());
