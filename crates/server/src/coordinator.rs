@@ -2,6 +2,7 @@ mod execute;
 mod locks;
 mod queue;
 mod quota_resume;
+mod settle;
 mod start;
 mod state;
 mod stream;
@@ -353,7 +354,7 @@ struct RunningTurn {
     verify_command: Option<String>,
 }
 
-fn redact_and_tail(text: &str, max_chars: usize) -> String {
+fn redact_secrets(text: &str) -> String {
     let cred_scrubbed = crate::threads::redact_credentials(text);
     let mut cleaned = Vec::new();
     for line in cred_scrubbed.lines() {
@@ -376,7 +377,12 @@ fn redact_and_tail(text: &str, max_chars: usize) -> String {
         }
         cleaned.push(out_tokens.join(" "));
     }
-    let joined = cleaned.join("\n");
+    cleaned.join("\n")
+}
+
+#[cfg(test)]
+fn redact_and_tail(text: &str, max_chars: usize) -> String {
+    let joined = redact_secrets(text);
     let count = joined.chars().count();
     if count <= max_chars {
         joined

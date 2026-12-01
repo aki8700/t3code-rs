@@ -559,7 +559,8 @@ async fn test_coordinator() -> (PathBuf, PathBuf, RunCoordinator, Project) {
             internal_token: "token".into(),
             thread_id: Uuid::nil(),
             cua_binary_path: None,
-            tool_profile: McpToolProfile::Full,
+            computer_use_enabled: false,
+            tool_profile: McpToolProfile::Orchestrator,
         },
     );
     (root, repo, coordinator, project)

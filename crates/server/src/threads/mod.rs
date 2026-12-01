@@ -46,6 +46,9 @@ pub struct PatchThread {
     pub interaction_mode: Option<InteractionMode>,
     pub archived: Option<bool>,
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub mcp_tool_profile: Option<McpToolProfile>,
+    pub computer_use_enabled: Option<bool>,
 }
 
 impl RunCoordinator {
@@ -94,7 +97,61 @@ impl RunCoordinator {
             })
             .await?;
         }
+        if patch.mcp_tool_profile.is_some() || patch.computer_use_enabled.is_some() {
+            self.set_thread_mcp_settings(id, patch.mcp_tool_profile, patch.computer_use_enabled)
+                .await?;
+        }
         store.get_thread(id).await
+    }
+
+    pub(crate) async fn thread_mcp_settings(&self, id: Uuid) -> (McpToolProfile, bool) {
+        self.sql(move |db| {
+            let row: Option<(String, bool)> = rusqlite::OptionalExtension::optional(db.query_row(
+                "SELECT mcp_tool_profile, computer_use_enabled FROM thread_mcp_settings WHERE thread_id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ))?;
+            Ok(match row {
+                Some((profile_json, computer_use)) => (
+                    serde_json::from_str(&profile_json).unwrap_or(McpToolProfile::Base),
+                    computer_use,
+                ),
+                None => (McpToolProfile::Base, false),
+            })
+        })
+        .await
+        .unwrap_or((McpToolProfile::Base, false))
+    }
+
+    pub(crate) async fn set_thread_mcp_settings(
+        &self,
+        id: Uuid,
+        profile: Option<McpToolProfile>,
+        computer_use_enabled: Option<bool>,
+    ) -> CoreResult<()> {
+        let (current_profile, current_cua) = self.thread_mcp_settings(id).await;
+        let next_profile = profile.unwrap_or(current_profile);
+        let next_cua = computer_use_enabled.unwrap_or(current_cua);
+        let encoded = serde_json::to_string(&next_profile)
+            .map_err(|error| CoreError::Internal(error.to_string()))?;
+        self.sql(move |db| {
+            db.execute(
+                "INSERT INTO thread_mcp_settings (thread_id, mcp_tool_profile, computer_use_enabled, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(thread_id) DO UPDATE SET
+                   mcp_tool_profile = excluded.mcp_tool_profile,
+                   computer_use_enabled = excluded.computer_use_enabled,
+                   updated_at = excluded.updated_at",
+                params![
+                    id.to_string(),
+                    encoded,
+                    next_cua,
+                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+                ],
+            )
+        })
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn select_model(

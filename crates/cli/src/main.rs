@@ -2,6 +2,7 @@ mod args;
 mod client;
 mod config;
 mod display;
+mod error;
 mod export;
 mod local;
 mod platform;
@@ -12,15 +13,14 @@ use display::{
     format_diff_output, format_limits_table, format_merge_result, format_monitor_table,
     format_threads_table, merge_has_conflict,
 };
+use error::CliResult;
 use export::write_private_file;
 use local::{gc_orphan_worktrees, local_config, local_store, print_stats};
 use platform::{print_plist, print_tunnel};
 use serde_json::Value;
-use std::{error::Error, process::ExitCode};
+use std::process::ExitCode;
 use t3_core::Store;
 use t3_store::SqliteStore;
-
-type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> ExitCode {
     let cli = <Cli as clap::Parser>::parse();
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     let result = builder
         .enable_all()
         .build()
-        .map_err(Into::into)
+        .map_err(error::CliError::from)
         .and_then(|runtime| runtime.block_on(run(cli)));
     match result {
         Ok(code) => code,

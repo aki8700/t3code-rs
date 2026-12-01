@@ -85,7 +85,10 @@ mod tests;
 
 pub use gc::{DaemonLock, GcReport, acquire_daemon_lock};
 pub use history::ImportHistoryReport;
-pub use queue::{QueuedRun, QueuedRunInput, VerifyDeadEnd};
+pub use queue::{
+    FinishRunParams, FinishedRunOutcome, FollowupRunParams, QueuedRun, QueuedRunInput,
+    VerifyDeadEnd,
+};
 pub use recovery::{INTERRUPTED_BY_RESTART, OrphanProcess, RecoveredRuns};
 pub use swarm::SwarmWakeDeliveryRow;
 

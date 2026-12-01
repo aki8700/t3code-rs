@@ -10,6 +10,8 @@ use t3_store::VerifyDeadEnd;
 
 const MAX_DEAD_ENDS: usize = 10;
 const SUMMARY_MAX_CHARS: usize = 200;
+pub(crate) const VERIFY_LOG_MAX_CHARS: usize = 2_000;
+const OMITTED_MARKER: &str = "\n…[omitted]…\n";
 
 /// Computes a deterministic signature of the failure outcome itself (excluding `post_tree`)
 /// so editing files and hitting the exact same error still triggers a same-result-twice exit.
@@ -70,20 +72,25 @@ fn pick_headline(text: &str) -> Option<String> {
     if non_empty.is_empty() {
         return None;
     }
-    let priority = non_empty.iter().find(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("error[")
-            || lower.starts_with("error:")
-            || lower.contains("panicked at")
-            || lower.contains("assertion")
-            || lower.contains("failed")
-            || lower.starts_with("fail ")
-            || lower.contains("exception:")
-    });
+    let priority = non_empty
+        .iter()
+        .find(|line| is_diagnostic_anchor_line(line));
     let chosen = priority
         .copied()
         .unwrap_or_else(|| *non_empty.last().unwrap());
     Some(chosen.to_owned())
+}
+
+fn is_diagnostic_anchor_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.starts_with("error[")
+        || lower.starts_with("error:")
+        || lower.contains("panicked at")
+        || lower.contains("assertion")
+        || lower.contains("failed")
+        || lower.starts_with("fail ")
+        || lower.contains("exception:")
+        || lower.starts_with("fatal:")
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -92,6 +99,130 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+fn take_head_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn take_tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_owned()
+    } else {
+        text.chars().skip(count - max_chars).collect()
+    }
+}
+
+/// Extracts up to `max_chars` characters from command failure output, prioritizing the first
+/// diagnostic anchor line and its surrounding context before filling remaining budget with head
+/// and tail lines. All slicing is UTF-8 character-boundary safe.
+pub(crate) fn extract_diagnostic_excerpt(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let marker_chars = OMITTED_MARKER.chars().count();
+    if max_chars <= marker_chars + 4 {
+        return take_tail_chars(text, max_chars);
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let anchor_idx = lines
+        .iter()
+        .position(|line| is_diagnostic_anchor_line(line));
+
+    let Some(anchor_idx) = anchor_idx else {
+        let budget = max_chars - marker_chars;
+        let head_budget = budget / 4;
+        let tail_budget = budget - head_budget;
+        return format!(
+            "{}{OMITTED_MARKER}{}",
+            take_head_chars(text, head_budget),
+            take_tail_chars(text, tail_budget)
+        );
+    };
+
+    let win_start = anchor_idx.saturating_sub(2);
+    let win_end = (anchor_idx + 8).min(lines.len().saturating_sub(1));
+    let has_head = win_start > 0;
+    let has_tail = win_end + 1 < lines.len();
+    let marker_count = usize::from(has_head) + usize::from(has_tail);
+    let total_marker_chars = marker_count * marker_chars;
+    let content_budget = max_chars.saturating_sub(total_marker_chars);
+
+    let anchor_budget = if !has_head && !has_tail {
+        content_budget
+    } else {
+        (content_budget * 3 / 5).max(1)
+    };
+    let anchor_window_raw = lines[win_start..=win_end].join("\n");
+    let anchor_section = if anchor_window_raw.chars().count() <= anchor_budget {
+        anchor_window_raw
+    } else {
+        let anchor_line = lines[anchor_idx];
+        if anchor_line.chars().count() >= anchor_budget {
+            take_head_chars(anchor_line, anchor_budget)
+        } else {
+            let mut picked = vec![anchor_line];
+            let mut used = anchor_line.chars().count();
+            for line in &lines[anchor_idx + 1..=win_end] {
+                let needed = 1 + line.chars().count();
+                if used + needed > anchor_budget {
+                    break;
+                }
+                picked.push(line);
+                used += needed;
+            }
+            for line in lines[win_start..anchor_idx].iter().rev() {
+                let needed = 1 + line.chars().count();
+                if used + needed > anchor_budget {
+                    break;
+                }
+                picked.insert(0, line);
+                used += needed;
+            }
+            picked.join("\n")
+        }
+    };
+
+    let remaining = content_budget.saturating_sub(anchor_section.chars().count());
+    let (head_budget, tail_budget) = match (has_head, has_tail) {
+        (true, true) => {
+            let head = remaining * 35 / 100;
+            (head, remaining.saturating_sub(head))
+        }
+        (true, false) => (remaining, 0),
+        (false, true) => (0, remaining),
+        (false, false) => (0, 0),
+    };
+
+    let mut out = String::new();
+    if has_head && head_budget > 0 {
+        let head_raw = lines[..win_start].join("\n");
+        let head_part = take_head_chars(&head_raw, head_budget);
+        if !head_part.is_empty() {
+            out.push_str(&head_part);
+            out.push_str(OMITTED_MARKER);
+        }
+    }
+    out.push_str(&anchor_section);
+    if has_tail && tail_budget > 0 {
+        let tail_raw = lines[win_end + 1..].join("\n");
+        let tail_part = take_tail_chars(&tail_raw, tail_budget);
+        if !tail_part.is_empty() {
+            out.push_str(OMITTED_MARKER);
+            out.push_str(&tail_part);
+        }
+    }
+
+    if out.chars().count() > max_chars {
+        take_head_chars(&out, max_chars)
+    } else {
+        out
+    }
 }
 
 /// Appends a dead end to the history, keeping at most `MAX_DEAD_ENDS` recent entries.
@@ -137,14 +268,15 @@ EXPECTED  exit_code=0, timed_out=false\n\
 SAW       exit_code={exit_code:?}, timed_out={timed_out} — {summary}\n"
     );
     if !dead_ends.is_empty() {
-        prompt
-            .push_str("\nDEAD ENDS (previous failed outcomes — try a genuinely different fix):\n");
+        prompt.push_str(
+            "\nDEAD ENDS (previous failed outcomes — try a genuinely different fix; full logs are stored in prior CommandExecution items via thread_read(item_id=...)):\n",
+        );
         for entry in dead_ends {
             prompt.push_str(&format!("- attempt {}: {}\n", entry.attempt, entry.summary));
         }
     }
     prompt.push_str(&format!(
-        "\nDiagnostic output (redacted tail):\n```\n{redacted_tail}\n```"
+        "\nDiagnostic output (redacted excerpt):\n```\n{redacted_tail}\n```"
     ));
     prompt
 }
@@ -250,5 +382,52 @@ mod tests {
         let output = "compiling app...\nerror[E0425]: cannot find value `x`\nfor more info run rustc --explain";
         let summary = summarize_failure("cargo check", Some(101), false, output);
         assert_eq!(summary, "exit 101: error[E0425]: cannot find value `x`");
+    }
+
+    #[test]
+    fn diagnostic_excerpt_preserves_middle_anchor_and_caps_at_2000_chars() {
+        let mut log = String::new();
+        log.push_str("HEAD_MARKER: cargo test --workspace\n");
+        for i in 0..120 {
+            log.push_str(&format!(
+                "compiling crate-{i:03} with verbose build info line padding\n"
+            ));
+        }
+        log.push_str("error[E0308]: mismatched types in crates/server/src/verify.rs:42\n");
+        log.push_str("  expected `usize`, found `&str`\n");
+        for i in 0..120 {
+            log.push_str(&format!(
+                "test module::case_{i:03} ... ok with extra output padding\n"
+            ));
+        }
+        log.push_str("TAIL_SUMMARY: test result: FAILED. 120 passed; 1 failed\n");
+        assert!(
+            log.len() > 10_000,
+            "fixture should exceed 10 KiB: {}",
+            log.len()
+        );
+
+        let excerpt = extract_diagnostic_excerpt(&log, VERIFY_LOG_MAX_CHARS);
+        assert!(excerpt.chars().count() <= VERIFY_LOG_MAX_CHARS);
+        assert!(
+            excerpt.contains("error[E0308]: mismatched types"),
+            "middle diagnostic anchor was dropped: {excerpt}"
+        );
+        assert!(
+            excerpt.contains("TAIL_SUMMARY: test result: FAILED"),
+            "tail summary was dropped: {excerpt}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_excerpt_handles_multibyte_utf8_without_panicking() {
+        let mut log = String::new();
+        log.push_str(&"前段ログの日本語テキストです。\n".repeat(120));
+        log.push_str("error[E0425]: 日本語識別子 `未定義` が見つかりません\n");
+        log.push_str(&"後段のテスト出力ログです。🎉\n".repeat(120));
+
+        let excerpt = extract_diagnostic_excerpt(&log, VERIFY_LOG_MAX_CHARS);
+        assert!(excerpt.chars().count() <= VERIFY_LOG_MAX_CHARS);
+        assert!(excerpt.contains("error[E0425]: 日本語識別子 `未定義`"));
     }
 }

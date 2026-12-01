@@ -517,6 +517,8 @@ impl RunCoordinator {
             spec.provider.clone().map(Into::into),
             spec.model.clone(),
             spec.effort.clone(),
+            &spec.name,
+            &spec.brief,
         )?;
         let desktop = model_selection.provider == ProviderId::GeminiApp;
         let isolation = if desktop {
@@ -1650,6 +1652,18 @@ fn next_wake_depth(depth: u8) -> u8 {
 fn silent_end_text(member: &SwarmMember, status: RunStatus, error: Option<&str>) -> String {
     let name = &member.name;
     let error = error.map(str::trim).filter(|error| !error.is_empty());
+    if status == RunStatus::Failed
+        && let Some(error) = error.filter(|error| error.contains("turn budget exceeded"))
+    {
+        let reason: String = error
+            .replace('@', "(at)")
+            .chars()
+            .take(ENDED_ERROR_CHARS)
+            .collect();
+        return format!(
+            "{reason}\n@coordinator [system] worker {name} stopped on turn budget ({status:?}) without posting. Worktree changes are preserved; narrow the brief or raise T3_WORKER_HARD_*_BUDGET and mention {name} to resume."
+        );
+    }
     if matches!(status, RunStatus::Failed | RunStatus::RateLimited)
         && let Some(error) = error
     {
@@ -1716,11 +1730,53 @@ fn can_dispatch(caller: &Thread, target: &Thread) -> bool {
             || target.interaction_mode == InteractionMode::Plan)
 }
 
+fn default_worker_effort(provider: &ProviderId, worker_name: &str, brief: &str) -> Option<String> {
+    let combined = format!("{worker_name} {brief}").to_ascii_lowercase();
+    let light_role = [
+        "review",
+        "inspect",
+        "audit",
+        "investigat",
+        "research",
+        "explor",
+        "search",
+        "read",
+        "doc",
+        "summar",
+        "調査",
+        "レビュー",
+        "確認",
+        "要約",
+    ]
+    .iter()
+    .any(|keyword| combined.contains(keyword));
+    let level = match provider {
+        ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => {
+            if light_role {
+                "low"
+            } else {
+                "medium"
+            }
+        }
+        ProviderId::GeminiApp => {
+            if light_role {
+                "low"
+            } else {
+                "standard"
+            }
+        }
+        ProviderId::Mock | ProviderId::Unknown(_) => return None,
+    };
+    Some(level.to_owned())
+}
+
 fn worker_model(
     default: &ModelSelection,
     provider: Option<ProviderId>,
     model: Option<String>,
     effort: Option<String>,
+    worker_name: &str,
+    brief: &str,
 ) -> CoreResult<ModelSelection> {
     let provider = provider.unwrap_or(default.provider.clone());
     let model = match model {
@@ -1738,10 +1794,14 @@ fn worker_model(
             })?,
     };
     let inherit = provider == default.provider && model == default.model;
+    let explicit_effort = effort
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let effort = explicit_effort.or_else(|| default_worker_effort(&provider, worker_name, brief));
     Ok(ModelSelection {
         provider,
         model,
-        effort: effort.or_else(|| inherit.then(|| default.effort.clone()).flatten()),
+        effort,
         agent: inherit.then(|| default.agent.clone()).flatten(),
     })
 }
@@ -1818,10 +1878,86 @@ mod tests {
     fn unknown_provider_without_model_returns_error_without_panicking() {
         let default = ModelSelection::default();
         let provider = ProviderId::Unknown("future-provider".into());
-        let result =
-            std::panic::catch_unwind(|| worker_model(&default, Some(provider), None, None));
+        let result = std::panic::catch_unwind(|| {
+            worker_model(&default, Some(provider), None, None, "worker", "check")
+        });
         assert!(result.is_ok());
         assert!(result.unwrap().is_err());
+    }
+
+    #[test]
+    fn worker_effort_prioritizes_explicit_user_value_over_role_defaults() {
+        let parent = ModelSelection {
+            provider: ProviderId::Codex,
+            model: "gpt-6-luna".into(),
+            effort: Some("high".into()),
+            agent: None,
+        };
+        let explicit = worker_model(
+            &parent,
+            None,
+            None,
+            Some("xhigh".into()),
+            "reviewer",
+            "Review the diff",
+        )
+        .unwrap();
+        assert_eq!(explicit.effort.as_deref(), Some("xhigh"));
+
+        let reviewer =
+            worker_model(&parent, None, None, None, "reviewer", "Review the diff").unwrap();
+        assert_eq!(reviewer.effort.as_deref(), Some("low"));
+
+        let coder = worker_model(
+            &parent,
+            None,
+            None,
+            None,
+            "coder",
+            "Implement the parser fix",
+        )
+        .unwrap();
+        assert_eq!(coder.effort.as_deref(), Some("medium"));
+
+        let desktop_coder = worker_model(
+            &parent,
+            Some(ProviderId::GeminiApp),
+            None,
+            None,
+            "coder",
+            "Implement the parser fix",
+        )
+        .unwrap();
+        assert_eq!(desktop_coder.effort.as_deref(), Some("standard"));
+
+        let mock_worker = worker_model(
+            &parent,
+            Some(ProviderId::Mock),
+            None,
+            None,
+            "coder",
+            "Run test",
+        )
+        .unwrap();
+        assert_eq!(mock_worker.effort, None);
+    }
+
+    #[test]
+    fn budget_stop_notice_reports_reason_and_continuation_without_waking_worker() {
+        let worker = member("coder", "worker", "working");
+        let text = silent_end_text(
+            &worker,
+            RunStatus::Failed,
+            Some(
+                "turn budget exceeded: 30 tool calls reached hard limit of 30 (worktree changes preserved; resume with a narrower brief or raise T3_WORKER_HARD_TOOL_BUDGET)",
+            ),
+        );
+        assert_eq!(mentions_in(&text), vec!["coordinator".to_owned()]);
+        assert!(text.contains("turn budget exceeded"), "{text}");
+        assert!(text.contains("Worktree changes are preserved"), "{text}");
+        assert!(text.contains("T3_WORKER_HARD_*_BUDGET"), "{text}");
+        assert!(!text.contains("@coder"), "{text}");
+        validate_text(&text).unwrap();
     }
 
     #[test]

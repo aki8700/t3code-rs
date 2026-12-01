@@ -217,3 +217,10 @@ CREATE TABLE IF NOT EXISTS thread_context (
     cache_write_tokens INTEGER NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS thread_mcp_settings (
+    thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    mcp_tool_profile TEXT NOT NULL DEFAULT '"base"',
+    computer_use_enabled INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);

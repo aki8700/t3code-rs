@@ -3,21 +3,20 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use t3_core::{AuthConfig, Store};
-use t3_server::router;
+use t3_core::Store;
 use uuid::Uuid;
 
 #[tokio::test]
 async fn attachment_download_sanitizes_and_encodes_stored_filename() {
-    let tmp = TempDir::new();
-    let state = tmp.state(AuthConfig::LocalOnly);
+    let test_app = TestApp::new();
     let bytes = b"legacy attachment";
     let hash = blake3::hash(bytes).to_hex().to_string();
-    let path = state.config.attachments_dir().join(&hash);
-    std::fs::create_dir_all(state.config.attachments_dir()).unwrap();
+    let path = test_app.state.config.attachments_dir().join(&hash);
+    std::fs::create_dir_all(test_app.state.config.attachments_dir()).unwrap();
     std::fs::write(&path, bytes).unwrap();
     let id = Uuid::new_v4();
-    state
+    test_app
+        .state
         .store
         .save_attachment(t3_core::Attachment {
             id,
@@ -31,9 +30,14 @@ async fn attachment_download_sanitizes_and_encodes_stored_filename() {
         })
         .await
         .unwrap();
-    let app = router(state);
+    assert_eq!(
+        test_app
+            .status(&format!("/api/attachments/{id}"), LOCAL, &[])
+            .await,
+        StatusCode::OK
+    );
     let response = request(
-        &app,
+        &test_app.app,
         Request::get(format!("/api/attachments/{id}"))
             .body(Body::empty())
             .unwrap(),
