@@ -17,7 +17,9 @@ pub struct SwarmWakeDeliveryRow {
 impl SqliteStore {
     pub async fn ensure_swarm_board(&self, coordinator: Thread) -> CoreResult<SwarmBoardSnapshot> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let thread = coordinator.id.to_string();
             let now = timestamp(Utc::now());
             tx.execute(
@@ -150,7 +152,9 @@ impl SqliteStore {
         sender_run_id: Option<Uuid>,
     ) -> CoreResult<SwarmMessage> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let created_at = Utc::now();
             tx.execute(
                 "INSERT INTO swarm_messages (board_id, sender, sender_run_id, text, mentions_json, created_at)
@@ -291,7 +295,9 @@ impl SqliteStore {
         rows: Vec<SwarmWakeDeliveryRow>,
     ) -> CoreResult<()> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             tx.execute(
                 "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1",
                 [thread_id.to_string()],
@@ -322,6 +328,31 @@ impl SqliteStore {
                 )
                 .map_err(storage_error)?;
             }
+            tx.commit().map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_swarm_wake_deliveries(
+        &self,
+        thread_id: Uuid,
+        run_ids: &[Uuid],
+    ) -> CoreResult<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        let run_ids: Vec<String> = run_ids.iter().map(Uuid::to_string).collect();
+        self.with_writer(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            tx.execute(
+                "DELETE FROM swarm_wake_deliveries
+                 WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
+                params![thread_id.to_string(), encode(&run_ids)?],
+            )
+            .map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
             Ok(())
         })

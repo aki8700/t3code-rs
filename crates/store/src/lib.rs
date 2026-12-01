@@ -236,7 +236,9 @@ impl SqliteStore {
                  PRAGMA temp_store=MEMORY;",
             )
             .map_err(storage_error)?;
-        let transaction = connection.transaction().map_err(storage_error)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
         transaction
             .execute_batch(include_str!("schema.sql"))
             .map_err(storage_error)?;
@@ -349,15 +351,16 @@ impl SqliteStore {
     pub async fn import_projects_from_t3_sqlite(&self, legacy_db_path: &Path) -> CoreResult<usize> {
         let legacy_path = legacy_db_path.to_owned();
         self.with_writer(move |connection| {
-            let legacy = Connection::open_with_flags(legacy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(storage_error)?;
+            let legacy = history::open_legacy_source(&legacy_path)?;
             let projects = query_all(
                 &legacy,
                 "SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL",
                 [],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )?;
-            let transaction = connection.transaction().map_err(storage_error)?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let mut inserted = 0;
             for (title, workspace_root) in projects {
                 inserted += transaction
@@ -390,8 +393,11 @@ impl SqliteStore {
         verify_command: Option<Option<String>>,
     ) -> CoreResult<Project> {
         self.with_writer(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let current = query_required(
-                connection,
+                &transaction,
                 "SELECT id, title, workspace_root, default_model, instructions, verify_command,
                         created_at, updated_at FROM projects WHERE id = ?1",
                 "project",
@@ -407,7 +413,7 @@ impl SqliteStore {
                 .map(trimmed_optional)
                 .unwrap_or(current.verify_command);
             let updated_at = Utc::now();
-            connection
+            transaction
                 .execute(
                     "UPDATE projects SET title = ?2, default_model = ?3, instructions = ?4,
                     verify_command = ?5, updated_at = ?6 WHERE id = ?1",
@@ -421,6 +427,7 @@ impl SqliteStore {
                     ],
                 )
                 .map_err(storage_error)?;
+            transaction.commit().map_err(storage_error)?;
             Ok(Project {
                 title,
                 default_model,
