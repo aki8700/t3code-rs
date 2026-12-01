@@ -2,7 +2,7 @@ use crate::common::*;
 use axum::{Router, http::Method};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
-use t3_core::{AuthConfig, RunStatus, ServerConfig, ThreadStatus, WsServerMessage};
+use t3_core::{AuthConfig, ServerConfig, ThreadStatus, WsServerMessage};
 use t3_server::router;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -548,16 +548,13 @@ async fn repeated_failing_swarm_action_stops_at_the_wake_depth_limit() {
     let tmp = TempDir::new();
     let (app, id, mut events) = swarm_text_action_fixture_with_events(&tmp, u32::MAX).await;
     start_swarm(&app, id).await;
-    wait_for_ws_event(&mut events, Duration::from_secs(15), |event| {
-        matches!(
-            event,
-            WsServerMessage::SwarmUpdated { board, .. }
-                if board
-                    .messages
-                    .iter()
-                    .any(|message| message.text.contains("wake depth limit"))
-        )
-    })
+    wait_for_swarm_message(
+        &app,
+        &mut events,
+        id,
+        "wake depth limit",
+        Duration::from_secs(15),
+    )
     .await;
     let detail = wait_for_runs_settled(&app, &mut events, id, 2).await;
     let calls: u32 = std::fs::read_to_string(tmp.0.join("calls"))
@@ -597,16 +594,13 @@ printf '{"type":"result","subtype":"success","result":"%s"}\n' "$text"
     )
     .await;
     start_swarm(&test_app.app, id).await;
-    wait_for_ws_event(&mut test_app.events, Duration::from_secs(15), |event| {
-        matches!(
-            event,
-            WsServerMessage::SwarmUpdated { board, .. }
-                if board
-                    .messages
-                    .iter()
-                    .any(|message| message.text.contains("wake depth limit"))
-        )
-    })
+    wait_for_swarm_message(
+        &test_app.app,
+        &mut test_app.events,
+        id,
+        "wake depth limit",
+        Duration::from_secs(15),
+    )
     .await;
     wait_for_runs_settled(&test_app.app, &mut test_app.events, id, 2).await;
     let calls = std::fs::read_to_string(test_app.dir.0.join("calls"))
@@ -1267,11 +1261,10 @@ esac
     wait_for_ws_event(&mut test_app.events, Duration::from_secs(10), |event| {
         matches!(
             event,
-            WsServerMessage::RunStatusChanged {
+            WsServerMessage::ThreadStatusChanged {
                 thread_id,
-                status: RunStatus::Queued,
-                ..
-            } if *thread_id == id
+                status: ThreadStatus::RateLimited,
+            } if *thread_id != id
         )
     })
     .await;

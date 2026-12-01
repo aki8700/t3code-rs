@@ -667,10 +667,29 @@ async fn pause_all_waiting_delegation_does_not_return_an_idle_empty_result() {
         )
         .await
     });
-    wait_for_ws_event(&mut test_app.events, Duration::from_secs(5), |event| {
-        matches!(event, WsServerMessage::TurnItemAdded { thread_id, .. } if *thread_id != parent_id)
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let threads = test_app.json(Method::GET, "/api/threads", None).await;
+            if let Some(child_id) = threads.as_array().unwrap().iter().find_map(|thread| {
+                (thread["parent_thread_id"] == json!(parent_id)
+                    && thread["title"] == "Paused wait child")
+                    .then(|| thread["id"].as_str().unwrap().to_owned())
+            }) {
+                let detail = test_app
+                    .json(Method::GET, &format!("/api/threads/{child_id}"), None)
+                    .await;
+                if detail["runs"]
+                    .as_array()
+                    .is_some_and(|runs| !runs.is_empty() && runs[0]["status"] == "queued")
+                {
+                    break;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(25), test_app.events.recv()).await;
+        }
     })
-    .await;
+    .await
+    .expect("paused wait child should be queued");
     assert_future_pending(
         &mut waiting,
         "a Wait delegation held by Pause all must remain pending",
@@ -740,22 +759,37 @@ printf '%s\n' '{{"type":"error","error":{{"type":"usage_limit","message":"You ha
         Duration::from_secs(5),
     )
     .await;
+    let threads = test_app.json(Method::GET, "/api/threads", None).await;
+    let child_id: Uuid = threads
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| {
+            thread["parent_thread_id"] == json!(parent_id)
+                && thread["title"] == "Verify follow-up wait child"
+        })
+        .map(|thread| serde_json::from_value(thread["id"].clone()).unwrap())
+        .expect("delegated child should exist");
     test_app
         .json(Method::PUT, "/api/pause-all", Some(json!({"paused":true})))
         .await;
     std::fs::write(test_app.dir.0.join("release-fallback"), "ready").unwrap();
 
-    wait_for_ws_event(&mut test_app.events, Duration::from_secs(5), |event| {
-        matches!(
-            event,
-            WsServerMessage::RunStatusChanged {
-                thread_id,
-                status: RunStatus::Queued,
-                ..
-            } if *thread_id != parent_id
-        )
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let detail = test_app
+                .json(Method::GET, &format!("/api/threads/{child_id}"), None)
+                .await;
+            if detail["runs"].as_array().unwrap().len() == 2
+                && detail["runs"][1]["status"] == "queued"
+            {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(25), test_app.events.recv()).await;
+        }
     })
-    .await;
+    .await
+    .expect("the verify follow-up should remain queued while paused");
     assert_future_pending(&mut waiting, "Wait must cover the queued verify follow-up").await;
 
     test_app

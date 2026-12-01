@@ -70,6 +70,41 @@ where
     .unwrap_or_else(|_| panic!("timed out after {timeout:?} waiting for WebSocket event"))
 }
 
+pub async fn wait_for_swarm_message(
+    app: &Router,
+    events: &mut broadcast::Receiver<WsServerMessage>,
+    thread_id: Uuid,
+    needle: &str,
+    timeout: Duration,
+) {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let board = json_req(
+                app,
+                Method::GET,
+                &format!("/api/threads/{thread_id}/swarm"),
+                None,
+            )
+            .await;
+            let found = board["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(needle))
+                })
+            });
+            if found {
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), events.recv()).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out after {timeout:?} waiting for swarm message containing {needle:?}")
+    });
+}
+
 pub async fn wait_for_runs_settled(
     app: &Router,
     events: &mut broadcast::Receiver<WsServerMessage>,
@@ -96,8 +131,7 @@ pub async fn wait_for_runs_settled(
                             | WsServerMessage::ThreadStatusChanged { thread_id: id, .. },
                         ) if id == thread_id => break,
                         Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => break,
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Err(_) => break,
                     }
                 }
             })
