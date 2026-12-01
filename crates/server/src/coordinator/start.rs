@@ -337,7 +337,9 @@ impl RunCoordinator {
 
     pub(crate) fn ensure_accepting_runs(&self) -> CoreResult<()> {
         if self.0.shutting_down.load(Ordering::SeqCst) {
-            return Err(CoreError::Provider("server is shutting down".into()));
+            return Err(CoreError::ProviderUnavailable(
+                "server is shutting down".into(),
+            ));
         }
         Ok(())
     }
