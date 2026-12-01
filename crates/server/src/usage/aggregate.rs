@@ -40,6 +40,7 @@ fn provider_info(provider: ProviderId) -> (&'static str, &'static str, &'static 
         ProviderId::Claude => ("claude", "Claude Code", "#d97757"),
         ProviderId::Codex => ("codex", "Codex", "var(--text)"),
         ProviderId::OpenCode => ("open-code", "OpenCode", "#5b9bbd"),
+        ProviderId::Antigravity => ("antigravity", "Antigravity", "#4285f4"),
         ProviderId::GeminiApp => ("gemini-app", "Gemini for Mac", "#4285f4"),
         ProviderId::Mock => ("mock", "Mock", "#808080"),
         ProviderId::Unknown(_) => ("unknown", "Unknown provider", "#808080"),

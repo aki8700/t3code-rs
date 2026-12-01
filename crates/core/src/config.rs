@@ -54,9 +54,15 @@ pub struct ProviderBinaryConfig {
     pub claude_bin: PathBuf,
     pub codex_bin: PathBuf,
     pub opencode_bin: PathBuf,
+    #[serde(default = "default_antigravity_bin")]
+    pub antigravity_bin: PathBuf,
     /// Optional path to the SwiftCUA `cua` CLI binary for macOS Computer Use MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cua_bin: Option<PathBuf>,
+}
+
+fn default_antigravity_bin() -> PathBuf {
+    PathBuf::from("/opt/homebrew/bin/agy")
 }
 
 impl Default for ProviderBinaryConfig {
@@ -65,6 +71,7 @@ impl Default for ProviderBinaryConfig {
             claude_bin: PathBuf::from("/opt/homebrew/bin/claude"),
             codex_bin: PathBuf::from("/opt/homebrew/bin/codex"),
             opencode_bin: PathBuf::from("/opt/homebrew/bin/opencode"),
+            antigravity_bin: default_antigravity_bin(),
             cua_bin: None,
         }
     }
@@ -254,7 +261,12 @@ impl Default for ServerConfig {
             follow_up_behavior: FollowUpBehavior::Steer,
             auto_resume_limited_threads: true,
             rate_limit_max_retries: 2,
-            enabled_providers: vec![ProviderId::Claude, ProviderId::Codex, ProviderId::OpenCode],
+            enabled_providers: vec![
+                ProviderId::Claude,
+                ProviderId::Codex,
+                ProviderId::Antigravity,
+                ProviderId::OpenCode,
+            ],
             fallback_models: Vec::new(),
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
             auto_compact_enabled: false,
@@ -319,9 +331,7 @@ impl ServerConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         let validate_provider = |provider: &ProviderId| {
-            if let ProviderId::Unknown(value) = provider
-                && value != "antigravity"
-            {
+            if let ProviderId::Unknown(value) = provider {
                 return Err(ConfigError::InvalidRuntimeSetting {
                     field: "provider",
                     reason: format!("unknown provider '{value}'"),
@@ -448,13 +458,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removed_provider_and_legacy_settings_decode_as_unknown_and_are_ignored() {
+    fn antigravity_selections_decode_and_removed_runtime_fields_are_ignored() {
         let selection: ModelSelection =
             serde_json::from_str(r#"{"provider":"antigravity","model":"legacy-model"}"#).unwrap();
-        assert_eq!(
-            selection.provider,
-            ProviderId::Unknown("antigravity".into())
-        );
+        assert_eq!(selection.provider, ProviderId::Antigravity);
         assert_eq!(selection.provider.as_str(), "antigravity");
 
         let patch: RuntimeSettingsPatch = serde_json::from_str(
@@ -465,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_unknown_providers_but_accepts_legacy_antigravity() {
+    fn config_rejects_unknown_providers_and_accepts_antigravity() {
         let config = ServerConfig {
             enabled_providers: vec![ProviderId::Unknown("future-provider".into())],
             ..ServerConfig::default()
@@ -478,15 +485,15 @@ mod tests {
                 .contains("unknown provider")
         );
 
-        let legacy_config = ServerConfig {
-            enabled_providers: vec![ProviderId::Unknown("antigravity".into())],
+        let antigravity_config = ServerConfig {
+            enabled_providers: vec![ProviderId::Antigravity],
             default_model: ModelSelection {
-                provider: ProviderId::Unknown("antigravity".into()),
+                provider: ProviderId::Antigravity,
                 ..ModelSelection::default()
             },
             ..ServerConfig::default()
         };
-        assert!(legacy_config.validate().is_ok());
+        assert!(antigravity_config.validate().is_ok());
     }
 
     #[test]
@@ -494,6 +501,23 @@ mod tests {
         let cfg = ServerConfig::default();
         assert!(cfg.validate().is_ok());
         assert!(cfg.allowed_outbound_urls().is_empty());
+        assert!(cfg.enabled_providers.contains(&ProviderId::Antigravity));
+        assert_eq!(
+            cfg.providers.antigravity_bin,
+            PathBuf::from("/opt/homebrew/bin/agy")
+        );
+    }
+
+    #[test]
+    fn provider_binary_config_defaults_antigravity_for_existing_configs() {
+        let config: ProviderBinaryConfig = serde_json::from_str(
+            r#"{"claude_bin":"claude","codex_bin":"codex","opencode_bin":"opencode"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.antigravity_bin,
+            PathBuf::from("/opt/homebrew/bin/agy")
+        );
     }
 
     #[test]

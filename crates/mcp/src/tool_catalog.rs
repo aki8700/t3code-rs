@@ -114,7 +114,8 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
     let uuid = json!({"type": "string", "format": "uuid"});
     let limit = json!({"type": "integer", "minimum": 0});
     let swarm_limit = json!({"type": "integer", "minimum": 0, "default": 20});
-    let provider = json!({"enum": ["claude", "codex", "open-code", "opencode", "mock"]});
+    let provider =
+        json!({"enum": ["claude", "codex", "open-code", "opencode", "antigravity", "mock"]});
     let make = |id, name: &'static str, description: &str, properties: Value, required: &[&str]| {
         let input_schema = json!({
             "type": "object", "properties": properties, "required": required,
@@ -152,7 +153,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             ToolId::SwarmAddWorker,
             "swarm_add_worker",
             "Start a named worker and return its member record with brief_chars (not the brief text). The brief states the objective, expected output, boundaries, effort budget and stop condition.",
-            json!({"thread_id": uuid, "name": string, "brief": string, "provider": {"enum":["claude","codex","open-code","opencode","mock","gemini-app"]},
+            json!({"thread_id": uuid, "name": string, "brief": string, "provider": {"enum":["claude","codex","open-code","opencode","antigravity","mock","gemini-app"]},
                 "model": string, "effort": string, "isolation": {"enum": ["shared", "worktree"]}}),
             &["name", "brief"],
         ),

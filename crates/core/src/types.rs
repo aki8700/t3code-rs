@@ -9,6 +9,7 @@ pub enum ProviderId {
     Claude,
     Codex,
     OpenCode,
+    Antigravity,
     GeminiApp,
     Mock,
     Unknown(String),
@@ -20,6 +21,7 @@ impl ProviderId {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
             Self::GeminiApp => "gemini-app",
             Self::Mock => "mock",
             Self::Unknown(value) => value,
@@ -31,6 +33,7 @@ impl ProviderId {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
             Self::GeminiApp => "Gemini for Mac",
             Self::Mock => "Mock (Test)",
             Self::Unknown(_) => "Unknown provider",
@@ -61,6 +64,7 @@ impl<'de> Deserialize<'de> for ProviderId {
             "codex" => Self::Codex,
             "opencode" => Self::OpenCode,
             "open-code" => Self::OpenCode,
+            "antigravity" => Self::Antigravity,
             "gemini-app" => Self::GeminiApp,
             "mock" => Self::Mock,
             _ => Self::Unknown(value),
@@ -96,6 +100,7 @@ impl<'de> Deserialize<'de> for ProviderInput {
             "claude" => ProviderId::Claude,
             "codex" => ProviderId::Codex,
             "opencode" | "open-code" => ProviderId::OpenCode,
+            "antigravity" => ProviderId::Antigravity,
             "gemini-app" => ProviderId::GeminiApp,
             "mock" => ProviderId::Mock,
             _ => {
@@ -844,12 +849,19 @@ mod tests {
             "\"open-code\""
         );
         assert_eq!(ProviderId::OpenCode.as_str(), "opencode");
+        assert_eq!(
+            serde_json::to_string(&ProviderId::Antigravity).unwrap(),
+            "\"antigravity\""
+        );
     }
 
     #[test]
     fn unknown_provider_roundtrip_preserves_original_value() {
-        let provider: ProviderId = serde_json::from_str("\"antigravity\"").unwrap();
-        assert_eq!(serde_json::to_string(&provider).unwrap(), "\"antigravity\"");
+        let provider: ProviderId = serde_json::from_str("\"future-provider\"").unwrap();
+        assert_eq!(
+            serde_json::to_string(&provider).unwrap(),
+            "\"future-provider\""
+        );
     }
 
     #[test]
@@ -859,6 +871,12 @@ mod tests {
                 .unwrap()
                 .into_provider_id(),
             ProviderId::OpenCode
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderInput>("\"antigravity\"")
+                .unwrap()
+                .into_provider_id(),
+            ProviderId::Antigravity
         );
         let error = serde_json::from_str::<ProviderInput>("\"future-provider\"")
             .unwrap_err()

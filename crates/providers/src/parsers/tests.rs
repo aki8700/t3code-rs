@@ -21,6 +21,31 @@ fn event_types(events: &[Value]) -> Vec<&str> {
 }
 
 #[test]
+fn antigravity_parses_live_agy_event_envelopes() {
+    let events = fixture(
+        ProviderId::Antigravity,
+        concat!(
+            r#"{"event":"init","conversation_id":"fake-agy"}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"OK"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"conversation_id":"fake-agy","status":"SUCCESS","response":"OK\n","usage":{"input_tokens":5,"output_tokens":2}}}"#,
+        ),
+    );
+    assert_eq!(
+        event_types(&events),
+        ["session_started", "assistant_delta", "usage", "completed"]
+    );
+    assert_eq!(events[0]["provider_session_id"], "fake-agy");
+    assert_eq!(events[1]["text"], "OK");
+    assert_eq!(
+        events[2],
+        json!({"type":"usage","input_tokens":5,"output_tokens":2})
+    );
+    assert_eq!(events[3]["final_text"], "OK\n");
+}
+
+#[test]
 fn claude_ndjson_uses_partial_deltas_and_preserves_tool_payloads() {
     let events = fixture(
         ProviderId::Claude,

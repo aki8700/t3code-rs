@@ -145,6 +145,11 @@ fn validate_patch_providers(
                     )));
                 }
             }
+            ProviderId::Antigravity
+                if current.default_model == *sel && !enabled_providers.contains(&sel.provider) =>
+            {
+                // Keep a saved selection from before Antigravity was disabled in config.
+            }
             provider if !enabled_providers.contains(provider) => {
                 return Err(CoreError::InvalidArgument(format!(
                     "provider '{}' is not enabled",
@@ -155,32 +160,40 @@ fn validate_patch_providers(
         }
     }
     if let Some(fallbacks) = &patch.fallback_models {
-        let mut remaining_unknown: Vec<&ModelSelection> = current
+        let mut remaining_legacy: Vec<&ModelSelection> = current
             .fallback_models
             .iter()
-            .filter(|sel| matches!(sel.provider, ProviderId::Unknown(_)))
+            .filter(|sel| {
+                matches!(sel.provider, ProviderId::Unknown(_))
+                    || (sel.provider == ProviderId::Antigravity
+                        && !enabled_providers.contains(&sel.provider))
+            })
             .collect();
         for sel in fallbacks {
-            match &sel.provider {
-                ProviderId::Unknown(value) => {
-                    if let Some(pos) = remaining_unknown
-                        .iter()
-                        .position(|existing| *existing == sel)
-                    {
-                        remaining_unknown.swap_remove(pos);
-                    } else {
-                        return Err(CoreError::InvalidArgument(format!(
-                            "unknown provider '{value}'"
-                        )));
-                    }
-                }
-                provider if !enabled_providers.contains(provider) => {
+            if matches!(sel.provider, ProviderId::Unknown(_))
+                || (sel.provider == ProviderId::Antigravity
+                    && !enabled_providers.contains(&sel.provider))
+            {
+                if let Some(pos) = remaining_legacy
+                    .iter()
+                    .position(|existing| *existing == sel)
+                {
+                    remaining_legacy.swap_remove(pos);
+                } else if let ProviderId::Unknown(value) = &sel.provider {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unknown provider '{value}'"
+                    )));
+                } else {
                     return Err(CoreError::InvalidArgument(format!(
                         "fallback provider '{}' is not enabled",
-                        provider.as_str()
+                        sel.provider.as_str()
                     )));
                 }
-                _ => {}
+            } else if !enabled_providers.contains(&sel.provider) {
+                return Err(CoreError::InvalidArgument(format!(
+                    "fallback provider '{}' is not enabled",
+                    sel.provider.as_str()
+                )));
             }
         }
     }
@@ -191,8 +204,10 @@ fn validate_settings_providers(
     settings: &RuntimeSettings,
     enabled_providers: &[ProviderId],
 ) -> CoreResult<()> {
-    if !matches!(settings.default_model.provider, ProviderId::Unknown(_))
-        && !enabled_providers.contains(&settings.default_model.provider)
+    if !matches!(
+        settings.default_model.provider,
+        ProviderId::Unknown(_) | ProviderId::Antigravity
+    ) && !enabled_providers.contains(&settings.default_model.provider)
     {
         return Err(CoreError::InvalidArgument(format!(
             "provider '{}' is not enabled",
@@ -200,8 +215,10 @@ fn validate_settings_providers(
         )));
     }
     for sel in &settings.fallback_models {
-        if !matches!(sel.provider, ProviderId::Unknown(_))
-            && !enabled_providers.contains(&sel.provider)
+        if !matches!(
+            sel.provider,
+            ProviderId::Unknown(_) | ProviderId::Antigravity
+        ) && !enabled_providers.contains(&sel.provider)
         {
             return Err(CoreError::InvalidArgument(format!(
                 "fallback provider '{}' is not enabled",
@@ -530,7 +547,7 @@ mod tests {
         let dir = TempDir::new("unknown-provider-persist");
         let mut cfg = test_config(dir.path().to_path_buf());
         let legacy = ModelSelection {
-            provider: ProviderId::Unknown("antigravity".into()),
+            provider: ProviderId::Unknown("future-provider".into()),
             model: "legacy-model".into(),
             effort: None,
             agent: None,
@@ -548,15 +565,56 @@ mod tests {
             .unwrap();
 
         let raw = fs::read_to_string(cfg.runtime_settings_path()).unwrap();
-        assert!(raw.contains(r#""provider": "antigravity""#), "{raw}");
+        assert!(raw.contains(r#""provider": "future-provider""#), "{raw}");
         assert_eq!(
             SettingsStore::load_or_init(&cfg)
                 .get()
                 .default_model
                 .provider
                 .as_str(),
-            "antigravity"
+            "future-provider"
         );
+    }
+
+    #[test]
+    fn patch_preserves_saved_antigravity_selection_when_provider_is_disabled() {
+        let dir = TempDir::new("antigravity-selection-preserve");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.enabled_providers = vec![ProviderId::Claude];
+        let saved = ModelSelection {
+            provider: ProviderId::Antigravity,
+            model: "gemini-4-hydrogen".into(),
+            effort: None,
+            agent: None,
+        };
+        fs::write(
+            cfg.runtime_settings_path(),
+            serde_json::to_vec_pretty(&RuntimeSettingsPatch {
+                default_model: Some(saved.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = SettingsStore::load_or_init(&cfg);
+        assert_eq!(store.get().default_model, saved);
+        store
+            .patch(
+                RuntimeSettingsPatch {
+                    follow_up_behavior: Some(FollowUpBehavior::Queue),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+
+        let persisted = fs::read_to_string(cfg.runtime_settings_path()).unwrap();
+        assert!(
+            persisted.contains(r#""provider": "antigravity""#),
+            "{persisted}"
+        );
+        assert_eq!(SettingsStore::load_or_init(&cfg).get().default_model, saved);
     }
 
     #[test]
@@ -565,7 +623,7 @@ mod tests {
         let mut cfg = test_config(dir.path().to_path_buf());
         cfg.enabled_providers = vec![ProviderId::Mock, ProviderId::Claude];
         let legacy = ModelSelection {
-            provider: ProviderId::Unknown("antigravity".into()),
+            provider: ProviderId::Unknown("future-provider".into()),
             model: "legacy-model".into(),
             effort: None,
             agent: None,
@@ -636,7 +694,7 @@ mod tests {
             vec![legacy.clone(), claude_entry.clone()]
         );
         let raw = fs::read_to_string(cfg.runtime_settings_path()).unwrap();
-        assert!(raw.contains(r#""provider": "antigravity""#), "{raw}");
+        assert!(raw.contains(r#""provider": "future-provider""#), "{raw}");
 
         // Adding a new unknown provider, a different unknown model, or duplicating the existing
         // unknown entry must all be rejected without mutating state.
@@ -653,7 +711,7 @@ mod tests {
             vec![
                 legacy.clone(),
                 ModelSelection {
-                    provider: ProviderId::Unknown("antigravity".into()),
+                    provider: ProviderId::Unknown("future-provider".into()),
                     model: "other-model".into(),
                     effort: None,
                     agent: None,

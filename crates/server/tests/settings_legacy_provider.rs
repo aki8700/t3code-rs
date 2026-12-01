@@ -126,14 +126,23 @@ async fn legacy_antigravity_fallback_models_survive_settings_edits_while_new_unk
 
     // Adding a brand-new unknown provider, a different model under the unknown provider,
     // or duplicating the existing unknown entry must be rejected.
-    for payload in [
-        json!({"fallback_models": [legacy, {"provider": "future-provider", "model": "model"}]}),
-        json!({"fallback_models": [legacy, {"provider": "antigravity", "model": "new-model"}]}),
-        json!({"fallback_models": [legacy, legacy]}),
+    for (payload, message) in [
+        (
+            json!({"fallback_models": [legacy, {"provider": "future-provider", "model": "model"}]}),
+            "unknown provider",
+        ),
+        (
+            json!({"fallback_models": [legacy, {"provider": "antigravity", "model": "new-model"}]}),
+            "fallback provider 'antigravity' is not enabled",
+        ),
+        (
+            json!({"fallback_models": [legacy, legacy]}),
+            "fallback provider 'antigravity' is not enabled",
+        ),
     ] {
         let (status, resp) = send_json(&app, Method::PATCH, "/api/settings", Some(payload)).await;
         assert!(status.is_client_error(), "returned {status}: {resp}");
-        assert!(resp.contains("unknown provider"), "{resp}");
+        assert!(resp.contains(message), "{resp}");
     }
 
     let (status, body) = send_json(&app, Method::GET, "/api/settings", None).await;

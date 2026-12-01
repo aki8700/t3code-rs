@@ -144,6 +144,7 @@ macro_rules! cli_driver {
 
 cli_driver!(ClaudeDriver, Claude, claude_args, true);
 cli_driver!(CodexDriver, Codex, codex_args, true);
+cli_driver!(AntigravityDriver, Antigravity, antigravity_args, false);
 cli_driver!(OpenCodeDriver, OpenCode, opencode_args, true);
 
 fn stream_json_args(cmd: &mut Command) {
@@ -379,6 +380,25 @@ fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
     Input::None
 }
 
+fn antigravity_args(cmd: &mut Command, req: &TurnRequest) -> Input {
+    cmd.args(["--output-format", "stream-json"]);
+    model_effort_args(cmd, req);
+    match (req.interaction_mode, req.runtime_mode) {
+        (InteractionMode::Plan, _) => cmd.args(["--mode", "plan"]),
+        (_, RuntimeMode::AutoAcceptEdits) => cmd.args(["--mode", "accept-edits"]),
+        (_, RuntimeMode::FullAccess) => {
+            cmd.args(["--mode", "auto", "--dangerously-skip-permissions"])
+        }
+        (_, RuntimeMode::ApprovalRequired) => cmd,
+    };
+    if let Some(session) = &req.resume_session_id {
+        cmd.args(["--conversation", session]);
+    }
+    cmd.arg("--print")
+        .arg(prompt_with_paths(&req.prompt, &req.attachments, false));
+    Input::None
+}
+
 fn mcp_args(spec: &McpInjectionSpec) -> Vec<String> {
     vec![
         "mcp".into(),
@@ -447,6 +467,44 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn antigravity_uses_cli_1520_streaming_and_print_flags() {
+        let req = request(ProviderId::Antigravity);
+        let mut cmd = Command::new("agy");
+        assert!(matches!(antigravity_args(&mut cmd, &req), Input::None));
+        assert_eq!(
+            args(&cmd),
+            [
+                "--output-format",
+                "stream-json",
+                "--model",
+                "test-model",
+                "--effort",
+                "high",
+                "--conversation",
+                "existing session",
+                "--print",
+                "hello\n\nAttachments (file paths):\n- /attachments/picture.png\n- /attachments/notes.txt",
+            ]
+        );
+
+        let mut full_access = req;
+        full_access.runtime_mode = RuntimeMode::FullAccess;
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &full_access);
+        let args = args(&cmd);
+        assert!(args.windows(2).any(|args| args == ["--mode", "auto"]));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--dangerously-skip-permissions")
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--input-format" || arg == "-p")
+        );
     }
 
     #[tokio::test]

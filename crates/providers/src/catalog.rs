@@ -29,6 +29,11 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
             ("argon", Tier2Review),
             ("neon", Tier3Arch),
         ],
+        Antigravity => &[
+            ("gemini-4-hydrogen", Tier1Fast),
+            ("gemini-4-argon", Tier2Review),
+            ("gemini-4-neon", Tier3Arch),
+        ],
         Mock => &[("mock-fast", Tier0FreeLocal)],
         _ => &[],
     };
@@ -78,6 +83,7 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
             }
         }
         ProviderId::GeminiApp => 0, // The app does not expose a context limit.
+        ProviderId::Antigravity => 1_000_000,
         ProviderId::Mock => 200_000,
         _ => 0,
     }
@@ -89,6 +95,7 @@ fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
         ProviderId::Codex => &["low", "medium", "high", "xhigh"],
         ProviderId::OpenCode => &["low", "medium", "high", "max"],
         ProviderId::GeminiApp => &["low", "standard", "high", "app"],
+        ProviderId::Antigravity => &["low", "medium", "high", "xhigh", "max"],
         ProviderId::Mock => &[],
         _ => &[],
     };

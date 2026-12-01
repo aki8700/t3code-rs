@@ -108,17 +108,14 @@ async fn legacy_provider_survives_thread_handoff_and_swarm_resaves() {
         .unwrap();
 
     let loaded = store.get_thread(original.id).await.unwrap();
+    assert_eq!(loaded.model_selection.provider, ProviderId::Antigravity);
     assert_eq!(loaded.model_selection.provider.as_str(), "antigravity");
     store
         .update_thread_model(original.id, loaded.model_selection.clone())
         .await
         .unwrap();
     let legacy_run = store
-        .create_run(run(
-            original.id,
-            1,
-            ProviderId::Unknown("antigravity".into()),
-        ))
+        .create_run(run(original.id, 1, ProviderId::Antigravity))
         .await
         .unwrap();
     store

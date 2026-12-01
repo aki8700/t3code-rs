@@ -259,8 +259,8 @@ export function wireDesktop() {
   });
 }
 
-export const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', 'open-code': 'OpenCode', opencode: 'OpenCode', mock: 'Mock' };
-export const PROVIDER_FALLBACK = ['claude', 'codex', 'open-code'];
+export const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', 'open-code': 'OpenCode', opencode: 'OpenCode', antigravity: 'Antigravity', 'gemini-app': 'Gemini for Mac', mock: 'Mock' };
+export const PROVIDER_FALLBACK = ['claude', 'codex', 'antigravity', 'open-code'];
 export const provLabel = (p) => PROVIDER_LABEL[p] || p || '?';
 export const provClass = (p) => `p-${p === 'opencode' ? 'open-code' : p || 'mock'}`;
 export const provDot = (p, extra = '') => h('span', { class: `pdot ${provClass(p)} ${extra}`, title: provLabel(p) });
