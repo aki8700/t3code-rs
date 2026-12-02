@@ -421,3 +421,200 @@ async fn branch_diff_summary_reports_three_dot_diff_and_enforces_budget() {
             .any(|f| f.patch == BUDGET_TRUNCATED_MARKER)
     );
 }
+
+#[tokio::test]
+async fn diff_trees_compares_two_snapshot_trees_and_enforces_budget() {
+    let repo = Repo::new().await;
+    fs::write(repo.0.join("space.txt"), "one two\n").unwrap();
+    fs::write(repo.0.join("rename_me.txt"), "same line\n".repeat(20)).unwrap();
+    let tree_before = GitManager::snapshot_tree(&repo.0).await.unwrap().unwrap();
+
+    // Identical tree SHAs report a clean diff.
+    let same = GitManager::diff_trees(&repo.0, &tree_before, &tree_before, false)
+        .await
+        .unwrap();
+    assert!(same.clean);
+    assert!(same.files.is_empty());
+
+    // Modify, add, rename, and make a whitespace-only edit without committing.
+    fs::write(repo.0.join("space.txt"), "one   two\n").unwrap();
+    fs::write(repo.0.join("added.txt"), "alpha\nbeta\n").unwrap();
+    fs::rename(repo.0.join("rename_me.txt"), repo.0.join("renamed.txt")).unwrap();
+    let tree_after = GitManager::snapshot_tree(&repo.0).await.unwrap().unwrap();
+
+    let full = GitManager::diff_trees(&repo.0, &tree_before, &tree_after, false)
+        .await
+        .unwrap();
+    assert!(!full.clean);
+    assert_eq!(full.branch.as_deref(), Some("main"));
+    assert!(full.files.iter().any(|f| f.path == "space.txt"));
+    let added = full.files.iter().find(|f| f.path == "added.txt").unwrap();
+    assert_eq!(
+        (added.status.as_str(), added.additions, added.deletions),
+        ("A", 2, 0)
+    );
+    assert!(added.patch.contains("+alpha\n+beta"));
+    let renamed = full.files.iter().find(|f| f.path == "renamed.txt").unwrap();
+    assert!(renamed.status.starts_with('R'));
+    assert!(renamed.patch.contains("rename from rename_me.txt"));
+
+    let ignore_ws = GitManager::diff_trees(&repo.0, &tree_before, &tree_after, true)
+        .await
+        .unwrap();
+    assert!(!ignore_ws.files.iter().any(|f| f.path == "space.txt"));
+    assert!(ignore_ws.files.iter().any(|f| f.path == "added.txt"));
+
+    // Invalid or option-like tree refs are rejected cleanly.
+    assert!(
+        GitManager::diff_trees(&repo.0, "--bad-ref", &tree_after, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        GitManager::diff_trees(&repo.0, "", &tree_after, false)
+            .await
+            .is_err()
+    );
+
+    // Budget enforcement truncates patches once exhausted.
+    let tiny = GitManager::diff_trees_with_budget(&repo.0, &tree_before, &tree_after, false, 40)
+        .await
+        .unwrap();
+    assert!(
+        tiny.files
+            .iter()
+            .any(|f| f.patch.ends_with(PATCH_TRUNCATED_MARKER))
+    );
+    assert!(
+        tiny.files
+            .iter()
+            .any(|f| f.patch == BUDGET_TRUNCATED_MARKER)
+    );
+}
+
+#[tokio::test]
+async fn unborn_and_detached_head_are_handled_without_panicking() {
+    // 1. Unborn HEAD (fresh repository with zero commits).
+    let unborn = Repo::temp_dir();
+    git_output(&unborn.0, &["init", "--initial-branch=main"])
+        .await
+        .unwrap();
+    git_output(&unborn.0, &["config", "user.name", "Git tests"])
+        .await
+        .unwrap();
+    git_output(
+        &unborn.0,
+        &["config", "user.email", "git-tests@example.invalid"],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        GitManager::current_branch(&unborn.0)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("main")
+    );
+    let empty_tree = GitManager::snapshot_tree(&unborn.0).await.unwrap().unwrap();
+    fs::write(unborn.0.join("staged.txt"), "hello\n").unwrap();
+    git_output(&unborn.0, &["add", "--", "staged.txt"])
+        .await
+        .unwrap();
+    let unborn_diff = GitManager::diff_summary(&unborn.0, false).await.unwrap();
+    assert_eq!(unborn_diff.files.len(), 1);
+    assert_eq!(unborn_diff.files[0].path, "staged.txt");
+    let staged_tree = GitManager::snapshot_tree(&unborn.0).await.unwrap().unwrap();
+    let tree_diff = GitManager::diff_trees(&unborn.0, &empty_tree, &staged_tree, false)
+        .await
+        .unwrap();
+    assert_eq!(tree_diff.files.len(), 1);
+    assert_eq!(tree_diff.files[0].path, "staged.txt");
+
+    // 2. Detached HEAD (checked out directly to a commit SHA).
+    let repo = Repo::new().await;
+    git_output(&repo.0, &["checkout", "--detach", "HEAD"])
+        .await
+        .unwrap();
+    assert_eq!(GitManager::current_branch(&repo.0).await.unwrap(), None);
+
+    fs::write(repo.0.join("tracked.txt"), "detached edit\n").unwrap();
+    let detached_diff = GitManager::diff_summary(&repo.0, false).await.unwrap();
+    assert_eq!(detached_diff.branch, None);
+    assert_eq!(detached_diff.files.len(), 1);
+
+    let status = GitManager::worktree_branch_status(&repo.0, "main")
+        .await
+        .unwrap();
+    assert_eq!(status.changed_files, vec!["tracked.txt".to_owned()]);
+    assert_eq!(status.behind, 0);
+
+    // Worktree created from detached HEAD snapshots uncommitted work cleanly on removal.
+    let manager = GitManager::new(repo.0.join(".worktrees"));
+    let (wt, _branch) = manager
+        .create_worktree(&repo.0, "detached-child", None)
+        .await
+        .unwrap();
+    git_output(&wt, &["checkout", "--detach", "HEAD"])
+        .await
+        .unwrap();
+    fs::write(wt.join("dirty.txt"), "unsaved\n").unwrap();
+    let snapshot = manager.remove_worktree(&repo.0, &wt).await.unwrap();
+    assert!(snapshot.is_some());
+    assert!(!wt.exists());
+}
+
+#[tokio::test]
+async fn remove_worktree_recovers_from_deleted_and_corrupted_worktree() {
+    let temp = Repo::temp_dir();
+    let repo = temp.0.join("repo");
+    Repo::init(&repo).await;
+    let manager = GitManager::new(temp.0.join("worktrees"));
+
+    // Case 1: Worktree directory manually deleted externally before remove_worktree.
+    let (wt_deleted, _branch1) = manager
+        .create_worktree(&repo, "external-delete", Some("main"))
+        .await
+        .unwrap();
+    fs::remove_dir_all(&wt_deleted).unwrap();
+    assert!(
+        manager
+            .remove_worktree(&repo, &wt_deleted)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let listed = String::from_utf8_lossy(
+        &git_output(&repo, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap(),
+    )
+    .into_owned();
+    assert!(!listed.contains(&wt_deleted.display().to_string()));
+
+    // Case 2: Managed worktree has a corrupted `.git` file.
+    let (wt_corrupt, _branch2) = manager
+        .create_worktree(&repo, "corrupted-gitfile", Some("main"))
+        .await
+        .unwrap();
+    fs::write(
+        wt_corrupt.join(".git"),
+        "gitdir: /nonexistent/corrupted/path\n",
+    )
+    .unwrap();
+    assert!(
+        manager
+            .remove_worktree(&repo, &wt_corrupt)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!wt_corrupt.exists());
+    let listed_after = String::from_utf8_lossy(
+        &git_output(&repo, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap(),
+    )
+    .into_owned();
+    assert!(!listed_after.contains(&wt_corrupt.display().to_string()));
+}
