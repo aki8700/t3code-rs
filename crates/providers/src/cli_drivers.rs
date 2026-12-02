@@ -384,6 +384,13 @@ fn antigravity_args(cmd: &mut Command, req: &TurnRequest) -> Input {
     cmd.args(["--output-format", "stream-json"]);
     if req.model_selection.model == "gemini-pro-orchestrator-neon" {
         cmd.args(["--model", &req.model_selection.model]);
+    } else if let Some(effort) = &req.model_selection.effort {
+        let base_model = catalog::antigravity_base_model(&req.model_selection.model);
+        if let Some(base_model) = base_model {
+            cmd.args(["--model", base_model, "--effort", effort]);
+        } else {
+            model_effort_args(cmd, req);
+        }
     } else {
         model_effort_args(cmd, req);
     }

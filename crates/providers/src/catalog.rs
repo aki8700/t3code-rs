@@ -1,5 +1,46 @@
 use t3_core::types::{ModelSpec, ModelTier, ProviderId};
 
+struct AntigravityVariant {
+    label: &'static str,
+    base_model: Option<&'static str>,
+    effort_levels: &'static [&'static str],
+    default_effort: Option<&'static str>,
+}
+
+fn antigravity_variant(id: &str) -> Option<AntigravityVariant> {
+    match id {
+        "gemini-4-hydrogen-medium" => Some(AntigravityVariant {
+            label: "Gemini 4 Hydrogen",
+            base_model: Some("gemini-4-hydrogen"),
+            effort_levels: &["low", "medium", "high", "xhigh"],
+            default_effort: Some("medium"),
+        }),
+        "gemini-4-carbon-medium" => Some(AntigravityVariant {
+            label: "Gemini 4 Carbon",
+            base_model: Some("gemini-4-carbon"),
+            effort_levels: &["low", "medium", "high"],
+            default_effort: Some("medium"),
+        }),
+        "gemini-4-neon-high" => Some(AntigravityVariant {
+            label: "Gemini 4 Neon",
+            base_model: Some("gemini-4-neon"),
+            effort_levels: &["low", "medium", "high", "xhigh"],
+            default_effort: Some("high"),
+        }),
+        "gemini-pro-orchestrator-neon" => Some(AntigravityVariant {
+            label: "Orchestrator (Neon)",
+            base_model: None,
+            effort_levels: &[],
+            default_effort: None,
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn antigravity_base_model(id: &str) -> Option<&'static str> {
+    antigravity_variant(id).and_then(|variant| variant.base_model)
+}
+
 pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
     use ModelTier::*;
     use ProviderId::*;
@@ -94,25 +135,27 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
 }
 
 fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
-    let effort_levels: &[&str] = match provider {
-        ProviderId::Claude => &["low", "medium", "high", "xhigh", "max"],
-        ProviderId::Codex => &["low", "medium", "high", "xhigh"],
-        ProviderId::OpenCode => &["low", "medium", "high", "max"],
-        ProviderId::GeminiApp => &["low", "standard", "high", "app"],
-        ProviderId::Antigravity => &[],
-        ProviderId::Mock => &[],
-        _ => &[],
+    let (effort_levels, default_effort, label): (&[&str], Option<&str>, &str) = match provider {
+        ProviderId::Claude => (&["low", "medium", "high", "xhigh", "max"], None, id),
+        ProviderId::Codex => (&["low", "medium", "high", "xhigh"], None, id),
+        ProviderId::OpenCode => (&["low", "medium", "high", "max"], None, id),
+        ProviderId::GeminiApp => (&["low", "standard", "high", "app"], None, id),
+        ProviderId::Antigravity => antigravity_variant(id).map_or((&[], None, id), |variant| {
+            (variant.effort_levels, variant.default_effort, variant.label)
+        }),
+        ProviderId::Mock => (&[], None, id),
+        _ => (&[], None, id),
     };
     ModelSpec {
         provider: provider.clone(),
         id: id.to_owned(),
-        label: id.to_owned(),
+        label: label.to_owned(),
         tier,
         effort_levels: effort_levels
             .iter()
             .map(|level| (*level).to_owned())
             .collect(),
-        default_effort: None,
+        default_effort: default_effort.map(str::to_owned),
         is_local: false,
         is_free: false,
         context_window: context_window_for(provider, id),
