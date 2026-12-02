@@ -141,6 +141,7 @@ pub(crate) fn cap_handoff_summary(summary: &str, max_bytes: usize) -> String {
     }
 }
 
+#[cfg(test)]
 pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> String {
     format_handoff_with_commit(
         title,
