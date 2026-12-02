@@ -16,7 +16,7 @@ pub use process::startup::with_spawn_hook;
 pub use retry::{
     FailureClass, MAX_CAPACITY_RETRIES, MAX_RETRY_AFTER_SECS, classify_harness_failure,
     classify_provider_failure, classify_rate_limit, format_delegated_error, format_run_error,
-    format_worker_error, is_hard_rate_limit, is_quota_exhausted, run_turn_with_retry,
+    format_worker_error, run_turn_with_retry,
 };
 
 use std::{collections::HashMap, sync::Arc};

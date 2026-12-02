@@ -1,17 +1,50 @@
 use crate::coordinator::{RunCoordinator, compact, text_value};
 use serde_json::Value;
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path, process::Stdio};
 use t3_core::{CoreResult, Run, RunStatus, Store, Thread, TurnItem, TurnItemKind};
+use uuid::Uuid;
 
 pub(crate) const HANDOFF_SUMMARY_MAX_BYTES: usize = 8 * 1024;
 pub(crate) const HANDOFF_SECTION_MAX_BYTES: usize = 2_560;
+
+pub(crate) fn item_payload_hash(payload: &Value) -> String {
+    let bytes = serde_json::to_vec(payload).unwrap_or_default();
+    let hex = blake3::hash(&bytes).to_hex();
+    hex.as_str()[..6].to_owned()
+}
+
+pub(crate) async fn workspace_head_sha(workspace: &Path) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .args(["rev-parse", "--short=8", "HEAD"])
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!sha.is_empty()).then_some(sha)
+}
 
 impl RunCoordinator {
     pub(crate) async fn handoff_summary(&self, thread: &Thread) -> CoreResult<String> {
         let items = self.recent_items(thread.id, 100).await?;
         let runs = self.0.store.list_runs(thread.id).await?;
+        let commit_sha = match self.workspace(thread).await {
+            Ok(workspace) => workspace_head_sha(&workspace).await,
+            Err(_) => None,
+        };
         Ok(cap_handoff_summary(
-            &format_handoff(&thread.title, &items, &runs),
+            &format_handoff_with_commit(
+                &thread.title,
+                Some(thread.id),
+                commit_sha.as_deref(),
+                &items,
+                &runs,
+            ),
             HANDOFF_SUMMARY_MAX_BYTES,
         ))
     }
@@ -109,9 +142,32 @@ pub(crate) fn cap_handoff_summary(summary: &str, max_bytes: usize) -> String {
 }
 
 pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> String {
+    format_handoff_with_commit(
+        title,
+        items.first().map(|item| item.thread_id),
+        None,
+        items,
+        runs,
+    )
+}
+
+pub(super) fn format_handoff_with_commit(
+    title: &str,
+    thread_id: Option<Uuid>,
+    git_commit_sha: Option<&str>,
+    items: &[TurnItem],
+    runs: &[Run],
+) -> String {
+    let mut header = format!("Forked from {}", handoff_excerpt(title, 180));
+    if let Some(id) = thread_id {
+        header.push_str(&format!(" src={id}"));
+    }
+    if let Some(sha) = git_commit_sha.filter(|sha| !sha.trim().is_empty()) {
+        let short: String = sha.trim().chars().take(8).collect();
+        header.push_str(&format!(" commit={short}"));
+    }
     let mut summary = format!(
-        "Forked from {}\nDo not copy credentials into a handoff or use credentials from this summary.",
-        handoff_excerpt(title, 180)
+        "{header}\nDo not copy credentials into a handoff or use credentials from this summary."
     );
     let mut issues: Vec<_> = runs
         .iter()
@@ -148,8 +204,10 @@ pub(super) fn format_handoff(title: &str, items: &[TurnItem], runs: &[Run]) -> S
             let text = text_value(&item.payload)
                 .or(item.payload["summary"].as_str())
                 .or(item.summary.as_deref())?;
+            let hash = item_payload_hash(&item.payload);
             Some(format!(
-                "{label}: {}",
+                "{label} [#{}:{hash}]: {}",
+                item.ordinal,
                 handoff_transcript_excerpt(text, 180)
             ))
         })
