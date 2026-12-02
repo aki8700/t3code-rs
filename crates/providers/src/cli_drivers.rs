@@ -558,6 +558,33 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_runs_a_saved_variant_with_the_selected_effort() {
+        let mut req = request(ProviderId::Antigravity);
+        req.model_selection.model = "gemini-4-neon-high".into();
+        req.model_selection.effort = Some("low".into());
+
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let argv = args(&cmd);
+        assert!(
+            argv.windows(4)
+                .any(|pair| pair == ["--model", "gemini-4-neon", "--effort", "low"]),
+            "{argv:?}"
+        );
+
+        req.model_selection.effort = None;
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let argv = args(&cmd);
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--model", "gemini-4-neon-high"]),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|arg| arg == "--effort"));
+    }
+
+    #[test]
     fn antigravity_orchestrator_uses_its_saved_role_efforts_without_cli_effort_override() {
         let mut req = request(ProviderId::Antigravity);
         req.model_selection.model = "gemini-pro-orchestrator-neon".into();

@@ -44,6 +44,7 @@ printf '%s\n' "$*" >> agy-argv.txt
 case " $* " in *" --output-format stream-json "*) ;; *) exit 21 ;; esac
 case " $* " in
   *" --model gemini-4-hydrogen-medium "*) ;;
+  *" --model gemini-4-neon "*) case " $* " in *" --effort xhigh "*) ;; *) exit 28 ;; esac ;;
   *" --model gemini-pro-orchestrator-neon "*) case " $* " in *" --effort "*) exit 27 ;; esac ;;
   *) exit 22 ;;
 esac
@@ -102,9 +103,33 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
             && model["label"] == "Orchestrator (Neon)"
             && model["effort_levels"].as_array().unwrap().is_empty()
     }));
-    assert!(agy["models"].as_array().unwrap().iter().all(|model| {
-        model["context_window"] == 512_000 && model["effort_levels"].as_array().unwrap().is_empty()
-    }));
+    let models = agy["models"].as_array().unwrap();
+    assert!(
+        models
+            .iter()
+            .all(|model| model["context_window"] == 512_000)
+    );
+    for (id, default, levels) in [
+        (
+            "gemini-4-hydrogen-medium",
+            "medium",
+            &["low", "medium", "high", "xhigh"][..],
+        ),
+        (
+            "gemini-4-carbon-medium",
+            "medium",
+            &["low", "medium", "high"][..],
+        ),
+        (
+            "gemini-4-neon-high",
+            "high",
+            &["low", "medium", "high", "xhigh"][..],
+        ),
+    ] {
+        let model = models.iter().find(|model| model["id"] == id).unwrap();
+        assert_eq!(model["effort_levels"], json!(levels), "{id}");
+        assert_eq!(model["default_effort"], default, "{id}");
+    }
     let project = json_req(
         &app,
         Method::POST,
@@ -119,7 +144,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
         Some(json!({
             "project_id":project["id"],
             "title":"Antigravity API fixture",
-            "model_selection":{"provider":"antigravity","model":"gemini-pro-orchestrator-neon"}
+            "model_selection":{"provider":"antigravity","model":"gemini-4-neon-high"}
         })),
     )
     .await;
@@ -128,12 +153,16 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
         &app,
         Method::POST,
         &format!("/api/threads/{thread_id}/messages"),
-        Some(json!({"prompt":"answer through agy"})),
+        Some(json!({
+            "prompt":"answer through agy",
+            "model_selection":{"provider":"antigravity","model":"gemini-4-neon-high","effort":"xhigh"}
+        })),
     )
     .await;
     wait_for_thread(&mut events, thread_id, ThreadStatus::Completed).await;
     let runs = store.list_runs(thread_id).await.unwrap();
     assert_eq!(runs[0].provider, ProviderId::Antigravity);
+    assert_eq!(runs[0].effort.as_deref(), Some("xhigh"));
     let items = store.list_turn_items(thread_id, 100, 0).await.unwrap();
     assert!(
         items
