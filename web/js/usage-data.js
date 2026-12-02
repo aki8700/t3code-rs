@@ -27,7 +27,7 @@ export const uNum = (v) => { const n = Number(v); return Number.isFinite(n) && n
 
 export function uId(p) {
   const s = String(p || 'unknown').toLowerCase();
-  return s === 'open-code' ? 'opencode' : s === 'claude-code' || s === 'claudeagent' ? 'claude' : s;
+  return s === 'open-code' ? 'opencode' : s;
 }
 
 export function uStats(x) {

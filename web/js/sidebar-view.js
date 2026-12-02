@@ -199,14 +199,7 @@ export function createSidebarView({
   const renderSidebarSoon = rafFn(renderSidebar);
 
   async function loadThreads() {
-    let list;
-    const q = 'include_archived=true&limit=500';
-    try {
-      list = await api(`/api/threads?${q}`);
-    } catch (e) {
-      if (e.status !== 400 && e.status !== 422) throw e;
-      list = (await Promise.all(S.projects.map((p) => api(`/api/threads?project_id=${p.id}&${q}`)))).flat();
-    }
+    const list = await api('/api/threads?include_archived=true&limit=500');
     S.threads = Array.isArray(list) ? list : [];
     syncSubscriptions?.();
     renderSidebar();
