@@ -33,9 +33,19 @@ fn antigravity_variant(id: &str) -> Option<AntigravityVariant> {
             effort_levels: &[],
             default_effort: None,
         }),
+        ORCHESTRATOR_HYDROGEN => Some(AntigravityVariant {
+            label: "Orchestrator (Neon · Hydrogen)",
+            base_model: None,
+            effort_levels: &[],
+            default_effort: None,
+        }),
         _ => None,
     }
 }
+
+/// agy has no Hydrogen orchestrator: this runs the Neon orchestrator with a Hydrogen executor.
+pub(crate) const ORCHESTRATOR_HYDROGEN: &str = "gemini-pro-orchestrator-neon-hydrogen";
+pub(crate) const ORCHESTRATOR_NEON: &str = "gemini-pro-orchestrator-neon";
 
 pub(crate) fn antigravity_base_model(id: &str) -> Option<&'static str> {
     antigravity_variant(id).and_then(|variant| variant.base_model)
@@ -75,6 +85,7 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
             ("gemini-4-carbon-medium", Tier2Review),
             ("gemini-4-neon-high", Tier3Arch),
             ("gemini-pro-orchestrator-neon", Tier3Arch),
+            (ORCHESTRATOR_HYDROGEN, Tier2Review),
         ],
         Mock => &[("mock-fast", Tier0FreeLocal)],
         _ => &[],
@@ -83,8 +94,11 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
         .iter()
         .map(|&(id, tier)| {
             let mut spec = model(provider.clone(), id, tier);
-            if provider == Antigravity && id == "gemini-pro-orchestrator-neon" {
-                spec.label = "Orchestrator (Neon)".into();
+            if provider == Antigravity
+                && let Some(variant) = antigravity_variant(id)
+                && variant.base_model.is_none()
+            {
+                spec.label = variant.label.into();
             }
             spec.is_free = tier == Tier0FreeLocal;
             spec.is_local = spec.is_free && !id.starts_with("opencode/");

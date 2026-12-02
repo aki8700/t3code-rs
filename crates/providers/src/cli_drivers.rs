@@ -382,7 +382,14 @@ fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
 
 fn antigravity_args(cmd: &mut Command, req: &TurnRequest) -> Input {
     cmd.args(["--output-format", "stream-json"]);
-    if req.model_selection.model == "gemini-pro-orchestrator-neon" {
+    if req.model_selection.model == catalog::ORCHESTRATOR_HYDROGEN {
+        cmd.args([
+            "--model",
+            catalog::ORCHESTRATOR_NEON,
+            "--settings",
+            r#"{"orchestrator":{"executor":"Gemini 4 Hydrogen (Medium)"}}"#,
+        ]);
+    } else if req.model_selection.model == catalog::ORCHESTRATOR_NEON {
         cmd.args(["--model", &req.model_selection.model]);
     } else if let Some(effort) = &req.model_selection.effort {
         let base_model = catalog::antigravity_base_model(&req.model_selection.model);
@@ -602,6 +609,26 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--model", "gemini-pro-orchestrator-neon"])
+        );
+        assert!(!args.iter().any(|arg| arg == "--effort"));
+    }
+
+    #[test]
+    fn antigravity_hydrogen_orchestrator_runs_neon_with_a_hydrogen_executor() {
+        let mut req = request(ProviderId::Antigravity);
+        req.model_selection.model = catalog::ORCHESTRATOR_HYDROGEN.into();
+        req.model_selection.effort = Some("high".into());
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let args = args(&cmd);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--model", "gemini-pro-orchestrator-neon"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--settings"
+                    && pair[1].contains("Gemini 4 Hydrogen (Medium)"))
         );
         assert!(!args.iter().any(|arg| arg == "--effort"));
     }

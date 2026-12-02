@@ -95,7 +95,8 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
             "gemini-4-hydrogen-medium",
             "gemini-4-carbon-medium",
             "gemini-4-neon-high",
-            "gemini-pro-orchestrator-neon"
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator-neon-hydrogen"
         ]
     );
     assert!(agy["models"].as_array().unwrap().iter().any(|model| {
