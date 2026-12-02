@@ -222,14 +222,14 @@ async fn tier4_streaming_shell_cancel_monitor_and_worktree_merge_routes() {
     let slow_exec_id: Uuid = slow_shell["exec_id"].as_str().unwrap().parse().unwrap();
     let mon = json_req(&app, Method::GET, "/api/monitor", None).await;
     assert!(mon["active_shells"].as_u64().unwrap() >= 1);
-    let cancel = json_req(
+    let cancel_res = request(
         &app,
-        Method::POST,
-        &format!("/api/exec/{slow_exec_id}/cancel"),
-        None,
+        Request::post(format!("/api/exec/{slow_exec_id}/cancel"))
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
-    assert_eq!(cancel["cancelled"], true);
+    assert_eq!(cancel_res.status(), StatusCode::NO_CONTENT);
     let mut saw_cancelled = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline && !saw_cancelled {

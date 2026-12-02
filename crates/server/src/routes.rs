@@ -10,7 +10,7 @@ mod task_board;
 mod threads;
 mod worktrees;
 
-pub(crate) use error::{ApiError, ApiResult};
+pub(crate) use error::{ApiError, ApiResult, PageQuery, clamp_page_limit};
 pub(crate) use task_board::TaskBoardSnapshotCache;
 
 use crate::{ServerState, assets, auth::authenticate};
