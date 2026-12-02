@@ -304,6 +304,15 @@ describe('limitsSummaryData', () => {
     const providers = [{ label: 'Claude', windows: [{ remaining: 5, resetsAt: 500 }] }];
     assert.deepEqual(limitsSummaryData(providers, 1000), { text: '', exhausted: false });
   });
+  it('names the Antigravity model group with the lowest remaining quota', () => {
+    const providers = [{ label: 'Antigravity', source: 'antigravity-cli', windows: [
+      { label: 'Gemini · 週', remaining: 92, resetsAt: 5000 },
+      { label: 'Claude / GPT · 週', remaining: 0, resetsAt: 5000 },
+    ] }];
+    assert.deepEqual(limitsSummaryData(providers, 1000), {
+      text: '上限の残り: Antigravity Claude / GPT · 週 0%', exhausted: true,
+    });
+  });
   it('marks exhausted when the tightest window is used up and joins providers', () => {
     const providers = [
       { label: 'Claude', windows: [{ remaining: 0, resetsAt: 0 }] },

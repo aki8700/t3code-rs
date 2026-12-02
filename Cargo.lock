@@ -3255,6 +3255,7 @@ dependencies = [
  "t3-mcp",
  "t3-providers",
  "t3-store",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tower",

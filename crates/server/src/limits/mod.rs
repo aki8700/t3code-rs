@@ -1,3 +1,4 @@
+mod antigravity;
 mod cache;
 mod claude;
 mod cli;
@@ -123,6 +124,7 @@ pub enum LimitSource {
     ClaudeCli,
     CodexAppServer,
     CodexSessionLog,
+    AntigravityCli,
     Runtime,
     None,
 }

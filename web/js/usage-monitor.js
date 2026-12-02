@@ -404,7 +404,8 @@ export function createUsageMonitor({
     const id = uId(state.compose.sel?.provider || curThread()?.model_selection?.provider);
     const p = state.limits.data?.providers.find((x) => x.id === id);
     const now = Date.now();
-    const live = p?.windows.filter((w) => !limitIsReset(w, now)) || [];
+    // Model groups in the CLI response do not identify the selected model.
+    const live = p?.source === 'antigravity-cli' ? [] : p?.windows.filter((w) => !limitIsReset(w, now)) || [];
     // among used-up windows the one that blocks longest matters; otherwise the tightest one
     const out = live.filter((w) => w.remaining <= 0).sort((a, b) => b.resetsAt - a.resetsAt)[0];
     const w = out || live.filter((x) => x.remaining <= LIMIT_CRITICAL).sort((a, b) => a.remaining - b.remaining)[0];
@@ -854,7 +855,7 @@ export function createUsageMonitor({
       range.textContent = '';
       setBusy(busy, '上限を再取得');
       const checked = d ? new Date(d.checkedAt || l.fetchedAt) : null;
-      foot.textContent = `Claude / Codex の上限は各 CLI の公式インターフェース経由で取得しています（認証ファイルの直接読取なし）。テレメトリ送信はありません${checked ? ` · 最終確認 ${checked.toLocaleTimeString('ja-JP', { hour12: false })}` : ''}`;
+      foot.textContent = `取得元はプロバイダごとに表示します${checked ? ` · 最終確認 ${checked.toLocaleTimeString('ja-JP', { hour12: false })}` : ''}`;
       // countdowns have minute resolution, so an unchanged minute needs no rebuild
       const st = [d, l.error, u.metric, !d && busy, l.redeeming, Math.floor(Date.now() / 60000)];
       if (st.every((v, i) => v === drawn[i])) return;
