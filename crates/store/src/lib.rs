@@ -1,3 +1,5 @@
+//! SQLite persistence, FTS search, and run queue storage for t3code-rs.
+
 #![expect(
     clippy::expect_used,
     reason = "pre-existing expect; cleanup tracked outside T3-63"
