@@ -46,7 +46,8 @@ async fn rest_errors_use_unified_api_error_envelope() {
     );
 
     // 404 Not Found
-    let local_app = router(tmp.state(AuthConfig::LocalOnly));
+    let local_tmp = TempDir::new();
+    let local_app = router(local_tmp.state(AuthConfig::LocalOnly));
     let (status, body) = read_json(
         request(
             &local_app,
@@ -68,7 +69,7 @@ async fn rest_errors_use_unified_api_error_envelope() {
             Request::post("/api/projects")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({"title": "   ", "workspace_root": tmp.0}).to_string(),
+                    json!({"title": "   ", "workspace_root": local_tmp.0}).to_string(),
                 ))
                 .unwrap(),
         )
