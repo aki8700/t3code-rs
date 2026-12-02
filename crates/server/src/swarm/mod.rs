@@ -6,13 +6,11 @@ mod wake;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use actions::Action;
 pub(crate) use prompt::{
-    SwarmPromptOptions, SwarmPromptSections, SwarmTurn, assemble_turn_prompt,
-    can_omit_mcp_fallback, is_swarm_command, previous_run_had_mcp_error, resumed_roster_text,
-    swarm_roster_hash,
+    SwarmPromptOptions, SwarmTurn, assemble_turn_prompt, can_omit_mcp_fallback, is_swarm_command,
+    previous_run_had_mcp_error, resumed_roster_text, swarm_roster_hash,
 };
-pub(crate) use wake::{WakeDeliveries, WakeDelivery, silent_end_text_with_context};
+pub(crate) use wake::WakeDeliveries;
 
 use t3_core::{CoreError, CoreResult, SwarmBoardSnapshot, SwarmMember};
 use uuid::Uuid;
