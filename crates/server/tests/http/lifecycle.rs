@@ -1112,19 +1112,20 @@ async fn busy_sqlite_on_finish_keeps_notified_memory_and_db_consistent() {
     .await;
     let queued_followup_id: Uuid = serde_json::from_value(queued["run_id"].clone()).unwrap();
 
-    // Wait until the slow run is mid-turn so its initial Running state is persisted.
+    // The mock emits assistant deltas after its tool items have been persisted.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
                 events.recv().await.unwrap(),
-                WsServerMessage::Delta { thread_id: id, .. } if id == thread_id
+                WsServerMessage::Delta { thread_id: id, run_id: event_run_id, channel, .. }
+                    if id == thread_id && event_run_id == run_id && channel == "assistant"
             ) {
                 break;
             }
         }
     })
     .await
-    .expect("slow run did not emit delta");
+    .expect("slow run did not emit an assistant delta");
 
     // Hold a separate SQLite write transaction so finish_run_and_thread hits SQLITE_BUSY.
     let blocker = rusqlite::Connection::open(config.db_path()).unwrap();
