@@ -108,122 +108,121 @@ impl SqliteStore {
     /// those that ended rate limited, keep their status.
     pub fn recover_interrupted_runs(&self) -> CoreResult<RecoveredRuns> {
         let mut connection = lock_connection(&self.connections.writer)?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_error)?;
-        let now = timestamp(Utc::now());
-        let in_flight = query_all(
-            &transaction,
-            "SELECT runs.id, runs.thread_id, runs.provider, runs.model, runs.restart_resumes,
+        let recovered = immediate_tx(&mut connection, |transaction| {
+            let now = timestamp(Utc::now());
+            let in_flight = query_all(
+                transaction,
+                "SELECT runs.id, runs.thread_id, runs.provider, runs.model, runs.restart_resumes,
                 EXISTS (SELECT 1 FROM queued_run_inputs WHERE run_id = runs.id),
                 threads.provider_session_id, threads.model_selection, threads.archived
              FROM runs JOIN threads ON threads.id = runs.thread_id
              WHERE runs.status IN (?1, ?2) AND runs.completed_at IS NULL",
-            params![
-                encode(&RunStatus::Running)?,
-                encode(&RunStatus::RateLimited)?
-            ],
-            |row| {
-                let provider: ProviderId = decode(row, 2)?;
-                let model: String = row.get(3)?;
-                let selection: ModelSelection = decode(row, 7)?;
-                let session: Option<String> = row.get(6)?;
-                let resumable = row.get::<_, i64>(4)? == 0
-                    && row.get::<_, bool>(5)?
-                    && !row.get::<_, bool>(8)?
-                    && selection.provider == provider
-                    && selection.model == model;
-                Ok((
-                    parse::<Uuid>(row, 0)?,
-                    parse::<Uuid>(row, 1)?,
-                    session.filter(|_| resumable),
-                ))
-            },
-        )?;
-        let mut recovered = RecoveredRuns::default();
-        for (run_id, thread_id, session) in in_flight {
-            transaction
-                .execute(
-                    "UPDATE run_orphan_processes SET cleanup_pending = 1 WHERE run_id = ?1",
-                    [run_id.to_string()],
-                )
-                .map_err(storage_error)?;
-            if let Some(session) = session {
+                params![
+                    encode(&RunStatus::Running)?,
+                    encode(&RunStatus::RateLimited)?
+                ],
+                |row| {
+                    let provider: ProviderId = decode(row, 2)?;
+                    let model: String = row.get(3)?;
+                    let selection: ModelSelection = decode(row, 7)?;
+                    let session: Option<String> = row.get(6)?;
+                    let resumable = row.get::<_, i64>(4)? == 0
+                        && row.get::<_, bool>(5)?
+                        && !row.get::<_, bool>(8)?
+                        && selection.provider == provider
+                        && selection.model == model;
+                    Ok((
+                        parse::<Uuid>(row, 0)?,
+                        parse::<Uuid>(row, 1)?,
+                        session.filter(|_| resumable),
+                    ))
+                },
+            )?;
+            let mut recovered = RecoveredRuns::default();
+            for (run_id, thread_id, session) in in_flight {
                 transaction
                     .execute(
-                        "UPDATE runs SET status = ?2, provider_session_id = ?3,
-                            restart_resumes = restart_resumes + 1, completed_at = NULL,
-                            error_message = NULL WHERE id = ?1",
-                        params![run_id.to_string(), encode(&RunStatus::Queued)?, session],
+                        "UPDATE run_orphan_processes SET cleanup_pending = 1 WHERE run_id = ?1",
+                        [run_id.to_string()],
                     )
                     .map_err(storage_error)?;
-                recovered.resumed.push(run_id);
-            } else {
+                if let Some(session) = session {
+                    transaction
+                        .execute(
+                            "UPDATE runs SET status = ?2, provider_session_id = ?3,
+                            restart_resumes = restart_resumes + 1, completed_at = NULL,
+                            error_message = NULL WHERE id = ?1",
+                            params![run_id.to_string(), encode(&RunStatus::Queued)?, session],
+                        )
+                        .map_err(storage_error)?;
+                    recovered.resumed.push(run_id);
+                } else {
+                    transaction
+                        .execute(
+                            "UPDATE runs SET status = ?2, completed_at = ?3, error_message = ?4
+                         WHERE id = ?1",
+                            params![
+                                run_id.to_string(),
+                                encode(&RunStatus::Cancelled)?,
+                                now,
+                                INTERRUPTED_BY_RESTART
+                            ],
+                        )
+                        .map_err(storage_error)?;
+                    transaction
+                        .execute(
+                            "DELETE FROM queued_run_inputs WHERE run_id = ?1",
+                            [run_id.to_string()],
+                        )
+                        .map_err(storage_error)?;
+                    transaction
+                        .execute(
+                            "DELETE FROM swarm_wake_deliveries WHERE run_id = ?1",
+                            [run_id.to_string()],
+                        )
+                        .map_err(storage_error)?;
+                    recovered.cancelled.push(run_id);
+                }
                 transaction
                     .execute(
-                        "UPDATE runs SET status = ?2, completed_at = ?3, error_message = ?4
-                         WHERE id = ?1",
+                        "UPDATE threads SET status = ?2, updated_at = ?3 WHERE id = ?1",
                         params![
-                            run_id.to_string(),
-                            encode(&RunStatus::Cancelled)?,
-                            now,
-                            INTERRUPTED_BY_RESTART
+                            thread_id.to_string(),
+                            encode(&ThreadStatus::Interrupted)?,
+                            now
                         ],
                     )
                     .map_err(storage_error)?;
-                transaction
-                    .execute(
-                        "DELETE FROM queued_run_inputs WHERE run_id = ?1",
-                        [run_id.to_string()],
-                    )
-                    .map_err(storage_error)?;
-                transaction
-                    .execute(
-                        "DELETE FROM swarm_wake_deliveries WHERE run_id = ?1",
-                        [run_id.to_string()],
-                    )
-                    .map_err(storage_error)?;
-                recovered.cancelled.push(run_id);
             }
             transaction
                 .execute(
-                    "UPDATE threads SET status = ?2, updated_at = ?3 WHERE id = ?1",
+                    "UPDATE threads SET status = ?1, updated_at = ?2 WHERE status = ?3",
                     params![
-                        thread_id.to_string(),
                         encode(&ThreadStatus::Interrupted)?,
-                        now
+                        now,
+                        encode(&ThreadStatus::Running)?,
                     ],
                 )
                 .map_err(storage_error)?;
-        }
-        transaction
-            .execute(
-                "UPDATE threads SET status = ?1, updated_at = ?2 WHERE status = ?3",
-                params![
-                    encode(&ThreadStatus::Interrupted)?,
-                    now,
-                    encode(&ThreadStatus::Running)?,
-                ],
-            )
-            .map_err(storage_error)?;
-        transaction.execute(
+            transaction.execute(
             "UPDATE swarm_members SET state = 'waiting' WHERE role = 'worker' AND state = 'working'",
             [],
         ).map_err(storage_error)?;
-        recovered.orphan_processes = query_all(
-            &transaction,
-            "SELECT run_id, process_group_id, start_time FROM run_orphan_processes
-             WHERE cleanup_pending = 1 ORDER BY run_id, process_group_id",
-            [],
-            |row| {
-                Ok(OrphanProcess {
-                    run_id: parse(row, 0)?,
-                    process_group_id: row.get(1)?,
-                    start_time: row.get(2)?,
-                })
-            },
-        )?;
-        transaction.commit().map_err(storage_error)?;
+            recovered.orphan_processes = query_all(
+                transaction,
+                "SELECT run_id, process_group_id, start_time FROM run_orphan_processes
+                 WHERE cleanup_pending = 1 ORDER BY run_id, process_group_id",
+                [],
+                |row| {
+                    Ok(OrphanProcess {
+                        run_id: parse(row, 0)?,
+                        process_group_id: row.get(1)?,
+                        start_time: row.get(2)?,
+                    })
+                },
+            )?;
+            Ok(recovered)
+        })?;
         if !recovered.resumed.is_empty() || !recovered.cancelled.is_empty() {
             tracing::info!(
                 resumed = recovered.resumed.len(),
