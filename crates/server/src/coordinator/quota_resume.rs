@@ -399,7 +399,7 @@ fn restored_provider_hold(
         return None;
     }
     let until = deadline(&error, ended);
-    let model = model_scoped(&model, &error).then_some(model);
+    let model = crate::provider_hold::limit_model(&provider, &model, &error);
     (until > ended).then_some(ProviderHold {
         provider,
         model,

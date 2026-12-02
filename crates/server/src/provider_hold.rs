@@ -186,6 +186,14 @@ pub(crate) fn limited_until(
     })
 }
 
+/// The model a limit holds, or `None` when it holds the whole provider.
+///
+/// Antigravity bills models from separate quota groups (Gemini, and Claude/GPT as "third-party"),
+/// and its limit messages never name the group, so one exhausted group must not hold the rest.
+pub(crate) fn limit_model(provider: &ProviderId, model: &str, message: &str) -> Option<String> {
+    (*provider == ProviderId::Antigravity || model_scoped(model, message)).then(|| model.to_owned())
+}
+
 /// A limit is model-scoped when its message names the model family (for example "Opus limit").
 pub(crate) fn model_scoped(model: &str, message: &str) -> bool {
     const GENERIC: [&str; 6] = ["claude", "gemini", "codex", "latest", "preview", "mock"];
@@ -244,6 +252,20 @@ mod tests {
         );
         assert_eq!(limited_until(None, 0, now), None);
         assert_eq!(limited_until(Some("1795682400"), 60, now), Some(expected));
+    }
+
+    #[test]
+    fn antigravity_limits_hold_only_the_limited_model() {
+        let message = "usage_limit: Third-party quota reached. Resets in 54h42m59s.";
+        assert_eq!(
+            limit_model(
+                &ProviderId::Antigravity,
+                "gemini-pro-orchestrator-neon",
+                message
+            ),
+            Some("gemini-pro-orchestrator-neon".into())
+        );
+        assert_eq!(limit_model(&ProviderId::Codex, "gpt-6-luna", message), None);
     }
 
     #[test]
