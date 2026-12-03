@@ -103,7 +103,11 @@ async fn load_snapshot(helper: &Path, cache: &TaskBoardSnapshotCache) -> Snapsho
 }
 
 fn unavailable(message: &str) -> Response {
-    super::ApiError::service_unavailable(message).into_response()
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": message})),
+    )
+        .into_response()
 }
 
 #[cfg(all(test, unix))]
