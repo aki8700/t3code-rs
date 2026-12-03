@@ -39,6 +39,7 @@ impl ApprovalPrompt {
         }
     }
 
+    /// Binds this prompt to concrete thread and run identifiers.
     pub fn into_pending_request(self, thread_id: Uuid, run_id: Uuid) -> PendingRequest {
         let mut payload = self.payload;
         if let Some(map) = payload.as_object_mut()
