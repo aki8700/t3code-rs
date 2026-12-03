@@ -286,11 +286,21 @@ impl RunCoordinator {
         self.0.scheduler.clone().spawn(move |tick| {
             let coord = coord.clone();
             async move {
+                let pending_orphans: HashSet<Uuid> = coord
+                    .0
+                    .store
+                    .threads_with_pending_orphan_processes()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
                 if tick.expired_holds > 0 {
-                    let _ = coord.resume_queued_runs().await;
+                    let _ = coord.resume_queued_runs_excluding(&pending_orphans).await;
                 }
                 for thread_id in tick.due_threads {
-                    let _ = coord.dispatch_next_queued(thread_id).await;
+                    if !pending_orphans.contains(&thread_id) {
+                        let _ = coord.dispatch_next_queued(thread_id).await;
+                    }
                 }
             }
         })
