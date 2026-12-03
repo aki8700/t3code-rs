@@ -106,9 +106,10 @@ impl ProviderDriver for Driver {
                 "Gemini app accepts text only".into(),
             ));
         }
-        validate_prompt(&req.prompt)?;
+        let prompt = req.prompt.as_str();
+        validate_prompt(prompt)?;
         let options = Options {
-            prompt: &req.prompt,
+            prompt,
             model: Some(&req.model_selection.model),
             effort: req.model_selection.effort.as_deref(),
             new: false,

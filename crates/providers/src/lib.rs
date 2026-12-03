@@ -1,9 +1,6 @@
 //! Local CLI providers and turn orchestration for t3code-rs.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "pre-existing unwrap; cleanup tracked outside T3-63"
-)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod adapter;
 mod catalog;
@@ -98,8 +95,7 @@ fn test_request(provider: ProviderId) -> t3_core::traits::TurnRequest {
         thread_id: uuid::Uuid::new_v4(),
         run_id: uuid::Uuid::new_v4(),
         workspace_dir: std::env::temp_dir(),
-        prompt: "hello".into(),
-        claude_slash_context: None,
+        prompt: t3_core::traits::PromptPayload::text("hello"),
         model_selection: t3_core::types::ModelSelection {
             provider,
             model: "test-model".into(),

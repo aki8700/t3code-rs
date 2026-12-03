@@ -5,7 +5,7 @@ use crate::{
 use serde_json::json;
 use std::path::PathBuf;
 use t3_core::{
-    traits::TurnRequest,
+    traits::{PromptPayload, TurnRequest},
     types::{
         Attachment, InteractionMode, McpInjectionSpec, McpToolProfile, ProviderId, RuntimeMode,
     },
@@ -152,17 +152,24 @@ fn claude_args(cmd: &mut Command, req: &TurnRequest) -> Input {
         cmd.arg("--mcp-config")
             .arg(json!({ "mcpServers": servers }).to_string());
     }
-    let content = match req.claude_slash_context.as_deref() {
-        Some(context) if !context.is_empty() || !req.attachments.is_empty() => {
+    let content = match &req.prompt {
+        PromptPayload::ClaudeSlash {
+            command,
+            context: Some(context),
+        } if !context.is_empty() || !req.attachments.is_empty() => {
             // Claude resolves the slash invocation from the last text block. Earlier blocks
             // remain user context and stay outside the command's arguments.
             let context = prompt_with_paths(context, &req.attachments, false);
             json!([
                 {"type": "text", "text": context.trim_start()},
-                {"type": "text", "text": req.prompt}
+                {"type": "text", "text": command}
             ])
         }
-        _ => json!(prompt_with_paths(&req.prompt, &req.attachments, false)),
+        _ => json!(prompt_with_paths(
+            req.prompt.as_str(),
+            &req.attachments,
+            false
+        )),
     };
     Input::StreamJson(content)
 }
@@ -242,7 +249,11 @@ fn codex_args(cmd: &mut Command, req: &TurnRequest) -> Input {
         }
     }
     cmd.arg("-");
-    Input::Text(prompt_with_paths(&req.prompt, &req.attachments, true))
+    Input::Text(prompt_with_paths(
+        req.prompt.as_str(),
+        &req.attachments,
+        true,
+    ))
 }
 
 fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
@@ -305,7 +316,7 @@ fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
         }
         cmd.env("OPENCODE_CONFIG_CONTENT", json!({ "mcp": mcp }).to_string());
     }
-    cmd.args(["--", &req.prompt]);
+    cmd.args(["--", req.prompt.as_str()]);
     Input::None
 }
 
@@ -436,6 +447,26 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("\n- /attachments/picture.png\n- /attachments/notes.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_slash_payload_keeps_context_and_command_in_separate_blocks() {
+        let mut req = test_request(ProviderId::Claude);
+        req.prompt = PromptPayload::claude_slash(
+            "/pstack:how",
+            Some("Project instructions:\nKeep it concise.".into()),
+        );
+        let mut cmd = ClaudeDriver::new("claude").command();
+        let Input::StreamJson(content) = claude_args(&mut cmd, &req) else {
+            panic!("expected NDJSON input")
+        };
+        assert_eq!(
+            content,
+            json!([
+                {"type": "text", "text": "Project instructions:\nKeep it concise."},
+                {"type": "text", "text": "/pstack:how"}
+            ])
         );
     }
 
