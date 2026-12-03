@@ -1,7 +1,6 @@
 use super::*;
 use t3_core::{
     InteractionMode, RuntimeMode, SwarmBoardSnapshot, SwarmMember, SwarmMemberState, SwarmMessage,
-    SwarmRole,
 };
 
 const SNAPSHOT_MESSAGES: usize = 50;
