@@ -189,7 +189,13 @@ impl RunCoordinator {
                 .flatten();
             let tree_changed = pre_tree.is_some() && post_tree != pre_tree;
             if outcome.had_file_changes || verify_fix_depth > 0 || tree_changed {
-                if let Ok(diff) = GitManager::diff_summary(&workspace_dir, false).await {
+                let diff = match (pre_tree.as_deref(), post_tree.as_deref()) {
+                    (Some(pre), Some(post)) => {
+                        GitManager::diff_trees(&workspace_dir, pre, post, false).await
+                    }
+                    _ => GitManager::diff_summary(&workspace_dir, false).await,
+                };
+                if let Ok(diff) = diff {
                     gate_audit_findings = crate::verify::audit_gate_integrity(&diff.files);
                 }
                 match crate::shell::run_shell_cancellable(
