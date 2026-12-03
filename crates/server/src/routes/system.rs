@@ -1,4 +1,4 @@
-use super::{ApiResult, clamp_page_limit};
+use super::ApiResult;
 use crate::{ServerState, VERSION, audit_privacy, ws};
 use axum::{
     Extension, Json, Router,
@@ -48,6 +48,7 @@ async fn meta(
         "version": VERSION, "auth_identity": identity, "telemetry_enabled": TELEMETRY_ENABLED,
         "privacy": audit_privacy(&effective_cfg), "follow_up_behavior": settings.follow_up_behavior,
         "default_model": settings.default_model,
+        "harness_policy": settings.harness_policy,
     }))
 }
 
@@ -117,7 +118,7 @@ async fn search(
     Ok(Json(
         state
             .store
-            .search_fts(&query.q, clamp_page_limit(query.limit, 30))
+            .search_fts(&query.q, query.limit.unwrap_or(30).min(200))
             .await?,
     ))
 }
