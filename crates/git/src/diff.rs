@@ -163,6 +163,46 @@ impl GitManager {
         })
     }
 
+    pub async fn diff_trees(
+        workspace: &Path,
+        from_tree: &str,
+        to_tree: &str,
+        ignore_whitespace: bool,
+    ) -> CoreResult<DiffSummary> {
+        let workspace = &worktree_repo(workspace).await?;
+        Self::diff_trees_with_budget(
+            workspace,
+            from_tree,
+            to_tree,
+            ignore_whitespace,
+            MAX_TOTAL_PATCH_BYTES,
+        )
+        .await
+    }
+
+    pub(super) async fn diff_trees_with_budget(
+        workspace: &Path,
+        from_tree: &str,
+        to_tree: &str,
+        ignore_whitespace: bool,
+        max_total_patch_bytes: usize,
+    ) -> CoreResult<DiffSummary> {
+        let root = git_output(workspace, &["rev-parse", "--show-toplevel"]).await?;
+        let root = git_path(root.strip_suffix(b"\n").unwrap_or(&root));
+        let from_sha = resolve_tree(&root, from_tree).await?;
+        let to_sha = resolve_tree(&root, to_tree).await?;
+        let branch = Self::current_branch(&root).await?;
+        Self::diff_spec_with_budget(
+            workspace,
+            &root,
+            &[from_sha.as_str(), to_sha.as_str()],
+            branch,
+            ignore_whitespace,
+            max_total_patch_bytes,
+        )
+        .await
+    }
+
     pub(super) async fn branch_diff_summary_with_budget(
         workspace: &Path,
         base_ref: &str,
@@ -175,9 +215,28 @@ impl GitManager {
         let base_sha = resolve_commit(&root, base_ref).await?;
         let head_sha = resolve_commit(&root, head_ref).await?;
         let range = format!("{base_sha}...{head_sha}");
-        let filters = disabled_filters(&root).await?;
+        Self::diff_spec_with_budget(
+            workspace,
+            &root,
+            &[range.as_str()],
+            Some(head_ref.to_owned()),
+            ignore_whitespace,
+            max_total_patch_bytes,
+        )
+        .await
+    }
 
-        let mut name_status_cmd = git_with_filters(&root, &filters);
+    async fn diff_spec_with_budget(
+        workspace: &Path,
+        root: &Path,
+        diff_args: &[&str],
+        branch: Option<String>,
+        ignore_whitespace: bool,
+        max_total_patch_bytes: usize,
+    ) -> CoreResult<DiffSummary> {
+        let filters = disabled_filters(root).await?;
+
+        let mut name_status_cmd = git_with_filters(root, &filters);
         name_status_cmd.args([
             "--literal-pathspecs",
             "diff",
@@ -191,11 +250,11 @@ impl GitManager {
         if ignore_whitespace {
             name_status_cmd.arg("-w");
         }
-        name_status_cmd.args([&range, "--"]);
+        name_status_cmd.args(diff_args).arg("--");
         let name_status_raw = checked_output(name_status_cmd, false).await?;
         let entries = parse_name_status(&name_status_raw)?;
 
-        let mut numstat_cmd = git_with_filters(&root, &filters);
+        let mut numstat_cmd = git_with_filters(root, &filters);
         numstat_cmd.args([
             "--literal-pathspecs",
             "diff",
@@ -209,7 +268,7 @@ impl GitManager {
         if ignore_whitespace {
             numstat_cmd.arg("-w");
         }
-        numstat_cmd.args([&range, "--"]);
+        numstat_cmd.args(diff_args).arg("--");
         let numstat_raw = checked_output(numstat_cmd, false).await?;
         let stats = parse_numstat_map(&numstat_raw)?;
 
@@ -224,7 +283,7 @@ impl GitManager {
                 }
                 BUDGET_TRUNCATED_MARKER.to_owned()
             } else {
-                let mut patch_cmd = git_with_filters(&root, &filters);
+                let mut patch_cmd = git_with_filters(root, &filters);
                 patch_cmd.args([
                     "--literal-pathspecs",
                     "diff",
@@ -237,7 +296,7 @@ impl GitManager {
                 if ignore_whitespace {
                     patch_cmd.arg("-w");
                 }
-                patch_cmd.arg(&range).arg("--").arg(&path);
+                patch_cmd.args(diff_args).arg("--").arg(&path);
                 if let Some(source) = &entry.rename_from {
                     patch_cmd.arg(git_path(source));
                 }
@@ -264,7 +323,7 @@ impl GitManager {
         let risk = Some(classify_diff_risk(&files));
         Ok(DiffSummary {
             workspace_path: workspace.to_owned(),
-            branch: Some(head_ref.to_owned()),
+            branch,
             clean: files.is_empty(),
             total_additions: files.iter().map(|file| file.additions).sum(),
             total_deletions: files.iter().map(|file| file.deletions).sum(),
@@ -471,6 +530,23 @@ async fn resolve_commit(repo_root: &Path, rev: &str) -> CoreResult<String> {
     )
     .await?;
     Ok(String::from_utf8_lossy(&commit).trim().to_owned())
+}
+
+async fn resolve_tree(repo_root: &Path, rev: &str) -> CoreResult<String> {
+    if rev.trim().is_empty() {
+        return Err(git_error("git tree ref must not be empty"));
+    }
+    let tree = git_output(
+        repo_root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{tree}}"),
+        ],
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_owned())
 }
 
 fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {

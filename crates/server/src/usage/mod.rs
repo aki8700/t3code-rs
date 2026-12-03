@@ -66,7 +66,7 @@ pub(crate) async fn get(
         let mut cache = state
             .usage_cache
             .lock()
-            .map_err(|_| CoreError::Internal("usage cache lock poisoned".into()))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.report(
             state.usage_home.as_deref(),
             &state.config.db_path(),

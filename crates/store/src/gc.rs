@@ -200,7 +200,7 @@ pub(super) fn open_gc_read_only(path: &Path, idle: bool) -> CoreResult<Connectio
         if byte.is_ascii_alphanumeric() || b"/-._".contains(&byte) {
             uri.push(char::from(byte));
         } else {
-            write!(uri, "%{byte:02X}").expect("format into string");
+            write!(uri, "%{byte:02X}").map_err(storage_error)?;
         }
     }
     // Immutable opening avoids creating sidecars on a clean, idle WAL database.

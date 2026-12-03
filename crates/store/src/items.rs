@@ -77,22 +77,19 @@ pub(super) fn append_item(
     item: NewTurnItem,
     cfg: &StorageConfig,
 ) -> CoreResult<TurnItem> {
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(storage_error)?;
-    let saved = insert_item(
-        &transaction,
-        item,
-        cfg,
-        ItemPosition {
-            id: Uuid::new_v4(),
-            ordinal: None,
-            created_at: Utc::now(),
-        },
-        true,
-    )?;
-    transaction.commit().map_err(storage_error)?;
-    Ok(saved)
+    immediate_tx(connection, |transaction| {
+        insert_item(
+            transaction,
+            item,
+            cfg,
+            ItemPosition {
+                id: Uuid::new_v4(),
+                ordinal: None,
+                created_at: Utc::now(),
+            },
+            true,
+        )
+    })
 }
 
 pub(super) struct ItemPosition {

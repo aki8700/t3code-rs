@@ -3,9 +3,9 @@ use crate::ServerState;
 use axum::{
     Json, Router,
     extract::{Path, State},
+    http::StatusCode,
     routing::post,
 };
-use serde_json::{Value, json};
 use t3_core::CoreError;
 use uuid::Uuid;
 
@@ -59,9 +59,9 @@ async fn project_exec_stream(
 async fn cancel_exec(
     State(state): State<ServerState>,
     Path(exec_id): Path<Uuid>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<StatusCode> {
     if !state.shells.cancel(exec_id) {
         return Err(CoreError::NotFound("active shell execution".into()).into());
     }
-    Ok(Json(json!({"cancelled": true, "exec_id": exec_id})))
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -176,6 +176,28 @@ pub(super) enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Diagnose local environment, git, storage, privacy policy, and provider CLIs.
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch a zero-API-key sandbox with a temporary git diff, Mock thread, and Swarm board.
+    Demo {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 3774)]
+        port: u16,
+        /// Keep the temporary sandbox directory after exiting.
+        #[arg(long)]
+        keep_dir: bool,
+        /// Seed the sandbox and print its summary without starting the HTTP server.
+        #[arg(long)]
+        no_serve: bool,
+    },
 }
 
 #[derive(Args)]

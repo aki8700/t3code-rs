@@ -186,10 +186,6 @@ pub(super) fn push_usage_fields(
     });
 }
 
-pub(super) fn stream_json_result_without_usage(event: &Value, out: &mut Vec<StreamEvent>) {
-    complete_json_result(event, out);
-}
-
 pub(super) fn complete_json_result(event: &Value, out: &mut Vec<StreamEvent>) {
     let failed = ["subtype", "status"].into_iter().any(|field| {
         string(event, field).is_some_and(|name| {

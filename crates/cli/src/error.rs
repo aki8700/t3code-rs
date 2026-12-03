@@ -9,6 +9,8 @@ pub(crate) enum CliError {
     HttpStatus { status: StatusCode, detail: String },
     #[error("HTTP {status}")]
     HttpEmpty { status: StatusCode },
+    #[error("HTTP response exceeds {limit} bytes")]
+    ResponseTooLarge { limit: usize },
     #[error(transparent)]
     Transport(#[from] reqwest::Error),
     #[error("{0}")]

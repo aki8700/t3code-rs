@@ -234,11 +234,15 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         make(
             ToolId::ThreadRead,
             "thread_read",
-            "Read thread metadata and recent turn items (default 20, max 100; serialized response capped at 8192 bytes). Use before_ordinal to page older items, or pass item_id to fetch one item's full untruncated payload.",
+            "Read thread items (<=8192B). Supports paging, item_id, around_ordinal, and hash/commit checks.",
             json!({
                 "thread_id": uuid,
                 "limit": {"type": "integer", "minimum": 0, "default": 20},
                 "before_ordinal": {"type": "integer", "minimum": 1},
+                "around_ordinal": {"type": "integer", "minimum": 1},
+                "expected_hash": string,
+                "expected_commit": string,
+                "max_bytes": {"type": "integer", "minimum": 256, "maximum": 8192},
                 "item_id": uuid
             }),
             &[],
@@ -329,4 +333,48 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             ],
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use t3_core::RuntimeMode;
+
+    #[test]
+    fn profile_allowlists_and_preapproved_tools_match_single_catalog() {
+        let all_names: std::collections::HashSet<&str> =
+            tool_registry().iter().map(|tool| tool.name).collect();
+        assert_eq!(
+            list(McpToolProfile::Base).len(),
+            McpToolProfile::BASE_TOOLS.len()
+        );
+        assert_eq!(
+            list(McpToolProfile::Worker).len(),
+            McpToolProfile::WORKER_TOOLS.len()
+        );
+        assert_eq!(list(McpToolProfile::Orchestrator).len(), all_names.len());
+
+        for profile in [
+            McpToolProfile::Base,
+            McpToolProfile::Worker,
+            McpToolProfile::Orchestrator,
+        ] {
+            for mode in [
+                RuntimeMode::ApprovalRequired,
+                RuntimeMode::AutoAcceptEdits,
+                RuntimeMode::FullAccess,
+            ] {
+                for tool in profile.preapproved_tools(mode) {
+                    assert!(
+                        all_names.contains(tool),
+                        "preapproved tool `{tool}` missing from tool_catalog"
+                    );
+                    assert!(
+                        profile.allows_tool(tool),
+                        "preapproved tool `{tool}` is not allowed by {profile:?}"
+                    );
+                }
+            }
+        }
+    }
 }

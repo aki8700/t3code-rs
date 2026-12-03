@@ -1577,3 +1577,53 @@ fn every_added_column_in_projects_and_runs_has_a_migration_and_matches_fresh_sch
         );
     }
 }
+
+#[tokio::test]
+async fn open_for_gc_handles_paths_with_spaces_and_unicode_without_panicking() {
+    let root = std::env::temp_dir().join(format!("t3-gc-{}", Uuid::new_v4()));
+    let nested = root.join("gc dir 日本語");
+    std::fs::create_dir_all(&nested).unwrap();
+    let db_path = nested.join("state.db");
+    let store = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
+    store
+        .create_project("GC Path".into(), nested.clone())
+        .await
+        .unwrap();
+    drop(store);
+
+    let gc_store = SqliteStore::open_for_gc(&db_path, StorageConfig::default(), false).unwrap();
+    let report = gc_store
+        .gc_storage(&nested.join("attachments"), false)
+        .await
+        .unwrap();
+    assert!(!report.applied);
+    assert_eq!(report.orphan_blobs_count, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn immediate_tx_rolls_back_and_normalizes_storage_errors() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let project_id = Uuid::new_v4();
+    let err = store
+        .with_writer(move |connection| {
+            immediate_tx(connection, |tx| {
+                tx.execute(
+                    "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
+                     VALUES (?1, 'Rolled Back', '/tmp/rollback', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    [project_id.to_string()],
+                )
+                .map_err(storage_error)?;
+                tx.execute("INSERT INTO nonexistent_table (id) VALUES (1)", [])
+                    .map_err(storage_error)?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(store.list_projects().await.unwrap().is_empty());
+}

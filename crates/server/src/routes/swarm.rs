@@ -3,6 +3,7 @@ use crate::ServerState;
 use axum::{
     Json, Router,
     extract::{Path, State},
+    http::StatusCode,
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -49,13 +50,16 @@ async fn swarm_add_worker(
     State(state): State<ServerState>,
     Path(id): Path<Uuid>,
     Json(spec): Json<SwarmWorkerSpec>,
-) -> ApiResult<Json<SwarmMember>> {
+) -> ApiResult<(StatusCode, Json<SwarmMember>)> {
     let thread = state.store.get_thread(id).await?;
     if thread.archived {
         return Err(CoreError::InvalidArgument("thread is archived".into()).into());
     }
     state.coordinator.ensure_board(&thread).await?;
-    Ok(Json(state.coordinator.add_worker(id, spec).await?))
+    Ok((
+        StatusCode::CREATED,
+        Json(state.coordinator.add_worker(id, spec).await?),
+    ))
 }
 
 async fn swarm_kill(

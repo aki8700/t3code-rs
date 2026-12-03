@@ -30,7 +30,11 @@ pub(super) struct RawTokens {
 }
 
 fn token_count_or_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or_default())
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default())
 }
 
 impl RawTokens {

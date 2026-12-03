@@ -136,7 +136,7 @@ impl<'tree, 'source> Symbol<'tree, 'source> {
             .filter(|parent| parent.kind() == "export_statement")
             .unwrap_or(declaration)
             .start_byte();
-        for word in source[start..end].split_whitespace() {
+        for word in source.get(start..end).unwrap_or("").split_whitespace() {
             if !signature.is_empty() {
                 signature.push(' ');
             }
