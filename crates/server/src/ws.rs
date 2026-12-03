@@ -10,7 +10,8 @@ use axum::{
 use futures_util::{Sink, SinkExt, StreamExt};
 use std::collections::{HashSet, VecDeque};
 use t3_core::{
-    AuthIdentity, SequencedWsServerMessage, TELEMETRY_ENABLED, WsClientMessage, WsServerMessage,
+    AuthIdentity, DeltaChannel, SequencedWsServerMessage, ShellStream, TELEMETRY_ENABLED,
+    WsClientMessage, WsServerMessage,
 };
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
@@ -285,13 +286,13 @@ mod lane_queue_tests {
                 0 => WsServerMessage::Delta {
                     thread_id,
                     run_id,
-                    channel: "assistant".into(),
+                    channel: DeltaChannel::Assistant,
                     text: i.to_string(),
                 },
                 1 => WsServerMessage::ShellOutput {
                     exec_id: run_id,
                     thread_id: Some(thread_id),
-                    stream: "stdout".into(),
+                    stream: ShellStream::Stdout,
                     chunk: i.to_string(),
                 },
                 _ => WsServerMessage::TurnItemAdded {
@@ -363,7 +364,7 @@ mod lane_queue_tests {
                     .push(WsServerMessage::Delta {
                         thread_id: Uuid::nil(),
                         run_id: Uuid::nil(),
-                        channel: "assistant".into(),
+                        channel: DeltaChannel::Assistant,
                         text: i.to_string(),
                     })
                     .is_none()

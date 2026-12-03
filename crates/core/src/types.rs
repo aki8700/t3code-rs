@@ -474,12 +474,34 @@ impl DelegationSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingRequestKind {
+    ToolApproval,
+    UserQuestion,
+}
+
+impl PendingRequestKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolApproval => "tool_approval",
+            Self::UserQuestion => "user_question",
+        }
+    }
+}
+
+impl std::fmt::Display for PendingRequestKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingRequest {
     pub id: Uuid,
     pub thread_id: Uuid,
     pub run_id: Uuid,
-    pub kind: String,
+    pub kind: PendingRequestKind,
     pub title: String,
     pub payload: Value,
     pub created_at: DateTime<Utc>,
@@ -617,9 +639,7 @@ pub fn classify_diff_risk(files: &[DiffFile]) -> DiffRiskReport {
                 "auth / schema / manifest / store boundary changed (second-opinion review recommended)",
             );
             push_path(&norm);
-        } else if !is_test_or_doc && file.status.trim().eq_ignore_ascii_case("D")
-            || (!is_test_or_doc && file.status.trim().eq_ignore_ascii_case("deleted"))
-        {
+        } else if !is_test_or_doc && file.status_kind() == DiffFileStatus::Deleted {
             if tier < UndoTier::Cleanup {
                 tier = UndoTier::Cleanup;
             }
@@ -771,6 +791,39 @@ fn has_destructive_sql_addition(patch: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    Untracked,
+    Other(String),
+}
+
+impl DiffFileStatus {
+    pub fn from_git_status(status: &str) -> Self {
+        let trimmed = status.trim();
+        if trimmed.eq_ignore_ascii_case("A") || trimmed.eq_ignore_ascii_case("added") {
+            Self::Added
+        } else if trimmed.eq_ignore_ascii_case("M") || trimmed.eq_ignore_ascii_case("modified") {
+            Self::Modified
+        } else if trimmed.eq_ignore_ascii_case("D") || trimmed.eq_ignore_ascii_case("deleted") {
+            Self::Deleted
+        } else if trimmed.eq_ignore_ascii_case("??") || trimmed.eq_ignore_ascii_case("untracked") {
+            Self::Untracked
+        } else if trimmed.starts_with('R') || trimmed.eq_ignore_ascii_case("renamed") {
+            Self::Renamed
+        } else if trimmed.starts_with('C') || trimmed.eq_ignore_ascii_case("copied") {
+            Self::Copied
+        } else {
+            Self::Other(status.to_owned())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffFile {
     pub path: String,
@@ -778,6 +831,12 @@ pub struct DiffFile {
     pub additions: usize,
     pub deletions: usize,
     pub patch: String,
+}
+
+impl DiffFile {
+    pub fn status_kind(&self) -> DiffFileStatus {
+        DiffFileStatus::from_git_status(&self.status)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -792,11 +851,39 @@ pub struct DiffSummary {
     pub risk: Option<DiffRiskReport>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthMethod {
+    LocalOnly,
+    Bearer,
+    Tailscale,
+    CloudflareAccess,
+    InternalMcp,
+}
+
+impl AuthMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local-only",
+            Self::Bearer => "bearer",
+            Self::Tailscale => "tailscale",
+            Self::CloudflareAccess => "cloudflare-access",
+            Self::InternalMcp => "internal-mcp",
+        }
+    }
+}
+
+impl std::fmt::Display for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthIdentity {
     pub subject: String,
     pub email: Option<String>,
-    pub method: String,
+    pub method: AuthMethod,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1193,6 +1280,152 @@ mod tests {
                 .unwrap();
         assert_eq!(rev.role, SwarmWorkerRole::Reviewer);
     }
+
+    #[test]
+    fn finite_enums_preserve_wire_json_compatibility() {
+        for (role, wire) in [
+            (SwarmRole::Coordinator, "\"coordinator\""),
+            (SwarmRole::Worker, "\"worker\""),
+            (SwarmRole::Reviewer, "\"reviewer\""),
+        ] {
+            assert_eq!(serde_json::to_string(&role).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<SwarmRole>(wire).unwrap(), role);
+            assert_eq!(role.as_str().parse::<SwarmRole>().unwrap(), role);
+        }
+        for (state, wire) in [
+            (SwarmMemberState::Waiting, "\"waiting\""),
+            (SwarmMemberState::Working, "\"working\""),
+            (SwarmMemberState::Killed, "\"killed\""),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<SwarmMemberState>(wire).unwrap(),
+                state
+            );
+            assert_eq!(state.as_str().parse::<SwarmMemberState>().unwrap(), state);
+        }
+        for (kind, wire) in [
+            (PendingRequestKind::ToolApproval, "\"tool_approval\""),
+            (PendingRequestKind::UserQuestion, "\"user_question\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<PendingRequestKind>(wire).unwrap(),
+                kind
+            );
+        }
+        for (method, wire) in [
+            (AuthMethod::LocalOnly, "\"local-only\""),
+            (AuthMethod::Bearer, "\"bearer\""),
+            (AuthMethod::Tailscale, "\"tailscale\""),
+            (AuthMethod::CloudflareAccess, "\"cloudflare-access\""),
+            (AuthMethod::InternalMcp, "\"internal-mcp\""),
+        ] {
+            assert_eq!(serde_json::to_string(&method).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<AuthMethod>(wire).unwrap(), method);
+        }
+        assert_eq!(
+            DiffFileStatus::from_git_status("D"),
+            DiffFileStatus::Deleted
+        );
+        assert_eq!(
+            DiffFileStatus::from_git_status("??"),
+            DiffFileStatus::Untracked
+        );
+        assert_eq!(
+            DiffFileStatus::from_git_status("R100"),
+            DiffFileStatus::Renamed
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmRole {
+    Coordinator,
+    #[default]
+    Worker,
+    Reviewer,
+}
+
+impl SwarmRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
+impl std::fmt::Display for SwarmRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SwarmRole {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "coordinator" => Ok(Self::Coordinator),
+            "worker" => Ok(Self::Worker),
+            "reviewer" => Ok(Self::Reviewer),
+            _ => Err(crate::CoreError::InvalidArgument(format!(
+                "unknown swarm role '{s}'"
+            ))),
+        }
+    }
+}
+
+impl From<SwarmWorkerRole> for SwarmRole {
+    fn from(role: SwarmWorkerRole) -> Self {
+        match role {
+            SwarmWorkerRole::Worker => Self::Worker,
+            SwarmWorkerRole::Reviewer => Self::Reviewer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmMemberState {
+    #[default]
+    Waiting,
+    Working,
+    Killed,
+}
+
+impl SwarmMemberState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Working => "working",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+impl std::fmt::Display for SwarmMemberState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SwarmMemberState {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "waiting" => Ok(Self::Waiting),
+            "working" => Ok(Self::Working),
+            "killed" => Ok(Self::Killed),
+            _ => Err(crate::CoreError::InvalidArgument(format!(
+                "unknown swarm member state '{s}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1203,8 +1436,8 @@ pub struct SwarmMember {
     pub provider: ProviderId,
     pub model: String,
     pub effort: Option<String>,
-    pub state: String,
-    pub role: String,
+    pub state: SwarmMemberState,
+    pub role: SwarmRole,
     pub last_read_seq: i64,
     pub created_at: DateTime<Utc>,
 }

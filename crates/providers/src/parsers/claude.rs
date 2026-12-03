@@ -1,7 +1,7 @@
 use super::*;
 use chrono::Utc;
 use serde_json::json;
-use t3_core::types::PendingRequest;
+use t3_core::types::{PendingRequest, PendingRequestKind};
 use uuid::Uuid;
 
 impl Parser {
@@ -144,7 +144,7 @@ impl Parser {
                 // The coordinator fills in the thread and run ids when it stores the request.
                 thread_id: Uuid::nil(),
                 run_id: Uuid::nil(),
-                kind: "tool_approval".into(),
+                kind: PendingRequestKind::ToolApproval,
                 title: tool_name.to_owned(),
                 payload: json!({
                     "_provider_request_id": provider_request_id,

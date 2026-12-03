@@ -174,7 +174,6 @@ impl RunCoordinator {
         let mut verify_failure: Option<settle::VerifyFailure> = None;
         let mut verify_cancelled = false;
         let mut verify_failed_error: Option<String> = None;
-        let mut gate_audit_findings = Vec::new();
         if !*cancellation.borrow()
             && result.is_ok()
             && matches!(outcome.terminal, Some((RunStatus::Completed, _)))
@@ -191,15 +190,6 @@ impl RunCoordinator {
                 .flatten();
             let tree_changed = pre_tree.is_some() && post_tree != pre_tree;
             if outcome.had_file_changes || verify_fix_depth > 0 || tree_changed {
-                let diff = match (pre_tree.as_deref(), post_tree.as_deref()) {
-                    (Some(pre), Some(post)) => {
-                        GitManager::diff_trees(&workspace_dir, pre, post, false).await
-                    }
-                    _ => GitManager::diff_summary(&workspace_dir, false).await,
-                };
-                if let Ok(diff) = diff {
-                    gate_audit_findings = crate::verify::audit_gate_integrity(&diff.files);
-                }
                 match crate::shell::run_shell_cancellable(
                     &workspace_dir,
                     crate::shell::ShellExecRequest {
@@ -389,7 +379,6 @@ impl RunCoordinator {
             verify_max_auto_fixes: self.0.settings.get().verify_max_auto_fixes.min(10) as u8,
             verify_failure,
             verify_failed_error,
-            gate_audit_findings,
             fallback_attempts,
             fallback_candidate,
         });
@@ -663,7 +652,7 @@ impl RunCoordinator {
         }
         if !defer_completion
             && (swarm.is_some() || thread.relationship.as_deref() == Some("swarm-worker"))
-            && let Err(error) = self.swarm_state(thread_id, "waiting").await
+            && let Err(error) = self.swarm_state(thread_id, SwarmMemberState::Waiting).await
         {
             tracing::error!(%error, %run_id, "Could not persist swarm member state");
         }
@@ -683,7 +672,7 @@ impl RunCoordinator {
                     if let Some(member) = board
                         .members
                         .iter()
-                        .find(|m| m.thread_id == thread_id && m.state != "killed")
+                        .find(|m| m.thread_id == thread_id && m.state != SwarmMemberState::Killed)
                     {
                         if let Err(error) = self
                             .ensure_quota_notice(

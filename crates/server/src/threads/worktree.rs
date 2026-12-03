@@ -4,7 +4,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, OnceLock},
 };
-use t3_core::{CoreError, CoreResult, DiffSummary, InteractionMode, Store, Thread};
+use t3_core::{
+    CoreError, CoreResult, DiffSummary, InteractionMode, Store, SwarmMemberState, Thread,
+};
 use t3_git::{GitManager, MergeOutcome};
 use t3_mcp::{TaskMergeResult, WorktreeChange, WorktreeOverlap};
 use uuid::Uuid;
@@ -144,6 +146,7 @@ impl RunCoordinator {
                         .git
                         .remove_worktree(&ctx.parent_workspace, &ctx.child_worktree)
                         .await;
+                    // A dirty child is snapshotted on top of its merged head before removal.
                     let remove_res = remove_res.map(drop);
                     let branch_res = if remove_res.is_ok() && ctx.child_branch.starts_with("t3rs/")
                     {
@@ -270,7 +273,7 @@ impl RunCoordinator {
                 board
                     .members
                     .into_iter()
-                    .filter(|member| member.state != "killed")
+                    .filter(|member| member.state != SwarmMemberState::Killed)
                     .map(|member| member.thread_id)
                     .collect::<std::collections::HashSet<_>>()
             })
@@ -319,6 +322,7 @@ impl RunCoordinator {
                     .or_default()
                     .push((report.thread_id, report.worker.clone()));
             }
+            // Overlaps carry the signal; per-worker lists stay short so status calls stay small.
             report.changed_file_count = report.changed_files.len();
             report.changed_files.truncate(MAX_LISTED_CHANGED_FILES);
             worktrees.push(report);

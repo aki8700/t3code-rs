@@ -1,5 +1,6 @@
 use crate::types::{
-    PendingRequest, Run, RunStatus, SwarmBoardSnapshot, ThreadStatus, TurnItem, TurnItemKind,
+    AuthMethod, PendingRequest, Run, RunStatus, SwarmBoardSnapshot, ThreadStatus, TurnItem,
+    TurnItemKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,6 +76,50 @@ pub enum StreamEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaChannel {
+    Assistant,
+    Reasoning,
+}
+
+impl DeltaChannel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Assistant => "assistant",
+            Self::Reasoning => "reasoning",
+        }
+    }
+}
+
+impl std::fmt::Display for DeltaChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellStream {
+    Stdout,
+    Stderr,
+}
+
+impl ShellStream {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+impl std::fmt::Display for ShellStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Messages sent from the WebSocket server to connected web/mobile clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -82,7 +127,7 @@ pub enum WsServerMessage {
     Hello {
         server_version: String,
         telemetry_enabled: bool,
-        auth_method: String,
+        auth_method: AuthMethod,
     },
     ThreadStatusChanged {
         thread_id: Uuid,
@@ -103,7 +148,7 @@ pub enum WsServerMessage {
     Delta {
         thread_id: Uuid,
         run_id: Uuid,
-        channel: String, // "assistant" | "reasoning"
+        channel: DeltaChannel,
         text: String,
     },
     TurnItemAdded {
@@ -138,7 +183,7 @@ pub enum WsServerMessage {
     ShellOutput {
         exec_id: Uuid,
         thread_id: Option<Uuid>,
-        stream: String,
+        stream: ShellStream,
         chunk: String,
     },
     ShellFinished {
@@ -187,7 +232,7 @@ mod tests {
         let out = WsServerMessage::ShellOutput {
             exec_id,
             thread_id,
-            stream: "stdout".into(),
+            stream: ShellStream::Stdout,
             chunk: "hello\n".into(),
         };
         let encoded = serde_json::to_value(&out).unwrap();
@@ -260,6 +305,26 @@ mod tests {
                 "context_tokens":100, "input_tokens":80, "output_tokens":20,
                 "cache_read_tokens":30, "cache_write_tokens":5, "seq":43
             })
+        );
+    }
+
+    #[test]
+    fn delta_channel_and_shell_stream_preserve_wire_json() {
+        assert_eq!(
+            serde_json::to_string(&DeltaChannel::Assistant).unwrap(),
+            "\"assistant\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DeltaChannel::Reasoning).unwrap(),
+            "\"reasoning\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ShellStream::Stdout).unwrap(),
+            "\"stdout\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ShellStream::Stderr).unwrap(),
+            "\"stderr\""
         );
     }
 }

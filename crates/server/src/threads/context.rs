@@ -1,4 +1,6 @@
-use crate::coordinator::{ItemBreakdown, LiveContextUsage, MAX_LIVE_CONTEXT_ENTRIES, RunCoordinator};
+use crate::coordinator::{
+    ItemBreakdown, LiveContextUsage, MAX_LIVE_CONTEXT_ENTRIES, RunCoordinator,
+};
 use t3_core::CoreResult;
 use t3_store::StoredThreadContext;
 use uuid::Uuid;
@@ -44,7 +46,7 @@ impl RunCoordinator {
         let _ = self.0.store.clear_thread_context(thread_id).await;
     }
 
-    pub(super) async fn record_live_context(&self, thread_id: Uuid, snap: LiveContextUsage) {
+    pub(crate) async fn record_live_context(&self, thread_id: Uuid, snap: LiveContextUsage) {
         let mut map = self.0.latest_context.lock().await;
         if map.len() >= MAX_LIVE_CONTEXT_ENTRIES
             && !map.contains_key(&thread_id)

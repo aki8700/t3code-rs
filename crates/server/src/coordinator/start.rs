@@ -256,7 +256,7 @@ impl RunCoordinator {
             status: ThreadStatus::Running,
         });
         if swarm.is_some()
-            && let Err(error) = self.swarm_state(thread.id, "working").await
+            && let Err(error) = self.swarm_state(thread.id, SwarmMemberState::Working).await
         {
             tracing::error!(%error, %run_id, "Could not persist swarm member state");
         }
@@ -398,17 +398,15 @@ impl RunCoordinator {
             .store
             .finish_run(
                 run_id,
-                FinishRunOutcome {
-                    status: RunStatus::Cancelled,
-                    provider_session_id: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_tokens: None,
-                    cache_creation_tokens: None,
-                    reasoning_tokens: None,
-                    duration_ms: 0,
-                    error_message: Some(error.clone()),
-                },
+                RunStatus::Cancelled,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+                Some(error.clone()),
             )
             .await?;
         self.discard_wake_delivery(thread_id, run_id).await;

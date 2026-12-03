@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{
@@ -183,11 +181,11 @@ fn large_swarm_board() -> SwarmBoardSnapshot {
             provider: ProviderId::Mock,
             model: "mock".into(),
             effort: None,
-            state: "working".into(),
+            state: SwarmMemberState::Working,
             role: if index == 0 {
-                "coordinator".into()
+                SwarmRole::Coordinator
             } else {
-                "worker".into()
+                SwarmRole::Worker
             },
             last_read_seq: 0,
             created_at,
@@ -345,7 +343,6 @@ async fn idempotency_key_replays_rejects_mismatch_and_does_not_cache_errors() {
     let fail_next = Arc::clone(&backend.fail_next_send);
     let server = McpServer::new(backend);
 
-    // 1. Failed call is not cached: subsequent retry with the same key executes and succeeds.
     fail_next.store(true, Ordering::SeqCst);
     let failed = call(
         &server,
@@ -366,7 +363,6 @@ async fn idempotency_key_replays_rejects_mismatch_and_does_not_cache_errors() {
     );
     assert_eq!(send_count.load(Ordering::SeqCst), 2);
 
-    // 2. Identical arguments replay the cached response without calling the backend again.
     let replayed = payload(
         call(
             &server,
@@ -378,7 +374,6 @@ async fn idempotency_key_replays_rejects_mismatch_and_does_not_cache_errors() {
     assert_eq!(replayed, first_ok);
     assert_eq!(send_count.load(Ordering::SeqCst), 2);
 
-    // 3. Reusing the same key with different arguments is rejected.
     let mismatch = call(
         &server,
         "thread_send",

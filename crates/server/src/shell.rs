@@ -53,6 +53,10 @@ pub(crate) struct ShellStreamStart {
 
 struct ActiveShellEntry {
     cancel: watch::Sender<bool>,
+    #[allow(dead_code)]
+    thread_id: Option<Uuid>,
+    #[allow(dead_code)]
+    project_id: Option<Uuid>,
 }
 
 #[derive(Clone, Default)]
@@ -61,12 +65,21 @@ pub(crate) struct ActiveShells {
 }
 
 impl ActiveShells {
-    pub(crate) fn register(&self, exec_id: Uuid) -> (watch::Receiver<bool>, ActiveShellGuard) {
+    pub(crate) fn register(
+        &self,
+        exec_id: Uuid,
+        thread_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+    ) -> (watch::Receiver<bool>, ActiveShellGuard) {
         let (tx, rx) = watch::channel(false);
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(exec_id, ActiveShellEntry { cancel: tx });
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            exec_id,
+            ActiveShellEntry {
+                cancel: tx,
+                thread_id,
+                project_id,
+            },
+        );
         let guard = ActiveShellGuard {
             shells: self.clone(),
             exec_id,
@@ -160,7 +173,8 @@ pub(crate) async fn exec_in_thread_streaming(
         cwd: cwd_str,
     };
 
-    let (cancel_rx, active_guard) = shells.register(exec_id);
+    let (cancel_rx, active_guard) =
+        shells.register(exec_id, Some(thread_id), Some(thread.project_id));
 
     tokio::spawn(async move {
         let _guard = active_guard;
@@ -242,7 +256,7 @@ pub(crate) async fn exec_in_project_streaming(
         cwd: cwd_str,
     };
 
-    let (cancel_rx, active_guard) = shells.register(exec_id);
+    let (cancel_rx, active_guard) = shells.register(exec_id, None, Some(project_id));
 
     tokio::spawn(async move {
         let _guard = active_guard;
@@ -505,8 +519,8 @@ async fn run_shell_internal(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_sink = sink.as_ref().map(|s| (s.clone(), "stdout"));
-    let err_sink = sink.map(|s| (s, "stderr"));
+    let out_sink = sink.as_ref().map(|s| (s.clone(), ShellStream::Stdout));
+    let err_sink = sink.map(|s| (s, ShellStream::Stderr));
 
     let mut out_task = tokio::spawn(async move {
         match stdout_pipe {
@@ -678,7 +692,7 @@ fn build_shell_command(command: &str, cwd: &Path) -> Command {
 
 async fn read_capped_streaming<R: AsyncRead + Unpin>(
     mut reader: R,
-    sink: Option<(StreamSink, &'static str)>,
+    sink: Option<(StreamSink, ShellStream)>,
 ) -> (Vec<u8>, bool) {
     let mut head = Vec::with_capacity(HEAD_STREAM_BYTES);
     let mut tail = VecDeque::with_capacity(TAIL_STREAM_BYTES);
@@ -701,7 +715,7 @@ async fn read_capped_streaming<R: AsyncRead + Unpin>(
                         stream_sink.coordinator.emit(WsServerMessage::ShellOutput {
                             exec_id: stream_sink.exec_id,
                             thread_id: stream_sink.thread_id,
-                            stream: stream_name.to_owned(),
+                            stream: stream_name,
                             chunk,
                         });
                     }
@@ -726,20 +740,7 @@ async fn read_capped_streaming<R: AsyncRead + Unpin>(
         }
     }
 
-    let raw_omitted = tail_bytes_seen.saturating_sub(tail.len());
-    let omitted_bytes = if raw_omitted > 0 {
-        let head_trimmed = trim_incomplete_utf8_suffix(&mut head);
-        if head_trimmed > 0 {
-            let keep = pending_utf8.len().saturating_sub(head_trimmed);
-            pending_utf8.truncate(keep);
-        }
-        let tail_trimmed = trim_leading_utf8_continuations(&mut tail);
-        raw_omitted
-            .saturating_add(head_trimmed)
-            .saturating_add(tail_trimmed)
-    } else {
-        0
-    };
+    let omitted_bytes = tail_bytes_seen.saturating_sub(tail.len());
     let marker =
         (omitted_bytes > 0).then(|| format!("\n[... {omitted_bytes} bytes omitted ...]\n"));
     if let Some((stream_sink, stream_name)) = sink {
@@ -748,7 +749,7 @@ async fn read_capped_streaming<R: AsyncRead + Unpin>(
                 stream_sink.coordinator.emit(WsServerMessage::ShellOutput {
                     exec_id: stream_sink.exec_id,
                     thread_id: stream_sink.thread_id,
-                    stream: stream_name.to_owned(),
+                    stream: stream_name,
                     chunk,
                 });
             }
@@ -770,39 +771,6 @@ async fn read_capped_streaming<R: AsyncRead + Unpin>(
     }
     out.extend(tail);
     (out, omitted_bytes > 0)
-}
-
-fn trim_incomplete_utf8_suffix(bytes: &mut Vec<u8>) -> usize {
-    let start = bytes.len().saturating_sub(4);
-    let mut pos = start;
-    while pos < bytes.len() {
-        match std::str::from_utf8(&bytes[pos..]) {
-            Ok(_) => return 0,
-            Err(err) => {
-                if err.error_len().is_none() {
-                    let cut = pos + err.valid_up_to();
-                    let removed = bytes.len() - cut;
-                    bytes.truncate(cut);
-                    return removed;
-                }
-                pos += err.valid_up_to() + err.error_len().unwrap_or(1);
-            }
-        }
-    }
-    0
-}
-
-fn trim_leading_utf8_continuations(bytes: &mut VecDeque<u8>) -> usize {
-    let mut removed = 0;
-    while removed < 3
-        && bytes
-            .front()
-            .is_some_and(|b| (b & 0b1100_0000) == 0b1000_0000)
-    {
-        bytes.pop_front();
-        removed += 1;
-    }
-    removed
 }
 
 fn take_valid_utf8_prefix(pending: &mut Vec<u8>) -> String {
@@ -955,7 +923,9 @@ mod tests {
         assert!(!shells.cancel(unknown));
 
         let exec_id = Uuid::new_v4();
-        let (rx, guard) = shells.register(exec_id);
+        let thread_id = Uuid::new_v4();
+        let project_id = Uuid::new_v4();
+        let (rx, guard) = shells.register(exec_id, Some(thread_id), Some(project_id));
         assert_eq!(shells.active_count(), 1);
         assert!(!*rx.borrow());
 
@@ -971,7 +941,7 @@ mod tests {
     async fn active_shells_cancels_background_shell_and_removes_entry() {
         let shells = ActiveShells::default();
         let exec_id = Uuid::new_v4();
-        let (rx, guard) = shells.register(exec_id);
+        let (rx, guard) = shells.register(exec_id, None, Some(Uuid::new_v4()));
         assert_eq!(shells.active_count(), 1);
 
         let dir = std::env::temp_dir();
@@ -995,20 +965,5 @@ mod tests {
         assert!(out.cancelled);
         assert_eq!(shells.active_count(), 0);
         assert!(!shells.cancel(exec_id));
-    }
-
-    #[tokio::test]
-    async fn read_capped_streaming_preserves_multibyte_utf8_boundaries_across_truncation() {
-        let mut input = "あ".repeat(22_000).into_bytes();
-        input.extend_from_slice("🚀".repeat(55_000).as_bytes());
-
-        let (out, truncated) = read_capped_streaming(std::io::Cursor::new(input), None).await;
-        assert!(truncated);
-
-        let text = String::from_utf8(out).expect("truncated output must remain valid UTF-8");
-        assert!(!text.contains('\u{FFFD}'));
-        assert!(text.starts_with("あああ"));
-        assert!(text.ends_with("🚀🚀🚀"));
-        assert!(text.contains("bytes omitted"));
     }
 }

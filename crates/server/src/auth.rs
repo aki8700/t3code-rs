@@ -3,15 +3,15 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use http::{HeaderMap, Method, Uri, header, uri::Authority};
+use http::{HeaderMap, Method, StatusCode, Uri, header, uri::Authority};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use reqwest::Url;
 use serde::Deserialize;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use t3_core::{
-    AuthConfig, AuthIdentity, CoreError, CoreResult, InteractionMode, RuntimeMode, ServerConfig,
-    parse_jwks_override,
+    AuthConfig, AuthIdentity, AuthMethod, CoreError, CoreResult, InteractionMode, RuntimeMode,
+    ServerConfig, parse_jwks_override,
 };
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::Instant;
@@ -153,14 +153,18 @@ impl AuthLayer {
                 return None;
             }
             let run = self.active_run(headers)?;
-            return Some(identity(&run.thread_id.to_string(), "internal-mcp", None));
+            return Some(identity(
+                &run.thread_id.to_string(),
+                AuthMethod::InternalMcp,
+                None,
+            ));
         }
 
         match &self.mode {
             AuthConfig::LocalOnly
                 if (loopback || peer.is_none()) && authority.as_ref().is_none_or(local_host) =>
             {
-                Some(identity("local", "local-only", None))
+                Some(identity("local", AuthMethod::LocalOnly, None))
             }
             AuthConfig::Bearer { token } => {
                 if matches_token(bearer(headers), token)
@@ -172,7 +176,7 @@ impl AuthLayer {
                             })
                         }))
                 {
-                    Some(identity("bearer", "bearer", None))
+                    Some(identity("bearer", AuthMethod::Bearer, None))
                 } else {
                     None
                 }
@@ -185,7 +189,11 @@ impl AuthLayer {
                 {
                     return None;
                 }
-                Some(identity(login, "tailscale", Some(login.to_owned())))
+                Some(identity(
+                    login,
+                    AuthMethod::Tailscale,
+                    Some(login.to_owned()),
+                ))
             }
             AuthConfig::CloudflareAccess { .. } => {
                 let token = header_text(headers, "cf-access-jwt-assertion")
@@ -210,16 +218,16 @@ pub(crate) async fn authenticate(
         .identity(req.headers(), req.method(), req.uri(), peer)
         .await
     else {
-        return crate::routes::ApiError::unauthorized("authentication required").into_response();
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     req.extensions_mut().insert(identity);
     next.run(req).await
 }
 
-fn identity(subject: &str, method: &str, email: Option<String>) -> AuthIdentity {
+fn identity(subject: &str, method: AuthMethod, email: Option<String>) -> AuthIdentity {
     AuthIdentity {
         subject: subject.to_owned(),
-        method: method.to_owned(),
+        method,
         email,
     }
 }
@@ -401,7 +409,11 @@ impl Cloudflare {
         } else {
             &claims.sub
         };
-        Some(identity(subject, "cloudflare-access", claims.email.clone()))
+        Some(identity(
+            subject,
+            AuthMethod::CloudflareAccess,
+            claims.email.clone(),
+        ))
     }
 
     async fn key(&self, kid: &str) -> Option<DecodingKey> {
@@ -472,7 +484,6 @@ fn cached_key(cache: &JwksCache, kid: &str) -> Option<DecodingKey> {
 mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
-    use http::StatusCode;
     use serde_json::{Value, json};
     use t3_core::{
         DelegationSpec, InteractionMode, IsolationMode, ModelSelection, ProviderId, RuntimeMode,
@@ -542,7 +553,7 @@ mod tests {
                 .await
                 .unwrap()
                 .method,
-            "internal-mcp"
+            AuthMethod::InternalMcp
         );
         for (method, path, peer) in [
             (Method::POST, mcp.clone(), external),

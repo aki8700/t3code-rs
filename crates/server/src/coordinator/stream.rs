@@ -94,7 +94,7 @@ impl RunCoordinator {
                 self.emit(WsServerMessage::Delta {
                     thread_id,
                     run_id,
-                    channel: "assistant".into(),
+                    channel: DeltaChannel::Assistant,
                     text,
                 });
             }
@@ -105,7 +105,7 @@ impl RunCoordinator {
                 self.emit(WsServerMessage::Delta {
                     thread_id,
                     run_id,
-                    channel: "reasoning".into(),
+                    channel: DeltaChannel::Reasoning,
                     text,
                 });
             }
@@ -235,6 +235,8 @@ impl RunCoordinator {
                 accumulate_usage(&mut out.cache_creation, cache_creation_tokens);
                 accumulate_usage(&mut out.output, output_tokens);
                 accumulate_usage(&mut out.reasoning_tokens, reasoning_tokens);
+                // Codex turn usage sums every request in the turn; its context size comes from
+                // the session file instead (see `build_thread_context`).
                 if !out.has_context_usage && out.provider != ProviderId::Codex {
                     let input_tokens = input_tokens.unwrap_or(0);
                     let output_tokens = output_tokens.unwrap_or(0);

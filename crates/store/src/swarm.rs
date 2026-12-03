@@ -1,5 +1,8 @@
 use super::*;
-use t3_core::{InteractionMode, RuntimeMode, SwarmBoardSnapshot, SwarmMember, SwarmMessage};
+use t3_core::{
+    InteractionMode, RuntimeMode, SwarmBoardSnapshot, SwarmMember, SwarmMemberState, SwarmMessage,
+    SwarmRole,
+};
 
 const SNAPSHOT_MESSAGES: usize = 50;
 
@@ -72,8 +75,8 @@ impl SqliteStore {
                         encode(&member.provider)?,
                         member.model,
                         member.effort,
-                        member.state,
-                        member.role,
+                        member.state.as_str(),
+                        member.role.as_str(),
                         member.last_read_seq,
                         timestamp(member.created_at)
                     ],
@@ -95,9 +98,9 @@ impl SqliteStore {
     pub async fn update_swarm_member_state(
         &self,
         thread_id: Uuid,
-        state: &str,
+        state: SwarmMemberState,
     ) -> CoreResult<bool> {
-        let state = state.to_owned();
+        let state = state.as_str().to_owned();
         self.with_writer(move |connection| {
             connection
                 .execute(
@@ -451,11 +454,28 @@ fn board_by_thread(
         "SELECT board_id, name, thread_id, provider, model, effort, state, role, last_read_seq, created_at
          FROM swarm_members WHERE board_id = ?1 ORDER BY role, created_at, name",
         [board_id.to_string()],
-        |row| Ok(SwarmMember {
-            board_id: parse(row, 0)?, name: row.get(1)?, thread_id: parse(row, 2)?,
-            provider: decode(row, 3)?, model: row.get(4)?, effort: row.get(5)?,
-            state: row.get(6)?, role: row.get(7)?, last_read_seq: row.get(8)?, created_at: parse(row, 9)?,
-        }),
+        |row| {
+            let state_raw: String = row.get(6)?;
+            let state = state_raw
+                .parse()
+                .map_err(|error| conversion_error(6, Type::Text, error))?;
+            let role_raw: String = row.get(7)?;
+            let role = role_raw
+                .parse()
+                .map_err(|error| conversion_error(7, Type::Text, error))?;
+            Ok(SwarmMember {
+                board_id: parse(row, 0)?,
+                name: row.get(1)?,
+                thread_id: parse(row, 2)?,
+                provider: decode(row, 3)?,
+                model: row.get(4)?,
+                effort: row.get(5)?,
+                state,
+                role,
+                last_read_seq: row.get(8)?,
+                created_at: parse(row, 9)?,
+            })
+        },
     )?;
     let mut messages = query_all(
         connection,

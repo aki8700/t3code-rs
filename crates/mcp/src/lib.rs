@@ -152,8 +152,8 @@ pub struct SwarmMemberResult {
     pub provider: ProviderId,
     pub model: String,
     pub effort: Option<String>,
-    pub state: String,
-    pub role: String,
+    pub state: SwarmMemberState,
+    pub role: SwarmRole,
     pub last_read_seq: i64,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -185,7 +185,7 @@ pub struct SwarmWorkerResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct SwarmMemberSummary {
     pub name: String,
-    pub state: String,
+    pub state: SwarmMemberState,
     pub provider: ProviderId,
     pub model: String,
     pub last_read_seq: i64,

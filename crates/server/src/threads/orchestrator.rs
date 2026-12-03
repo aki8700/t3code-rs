@@ -2,8 +2,8 @@ use crate::coordinator::{Message, RunCoordinator};
 use async_trait::async_trait;
 use t3_core::{
     CoreError, CoreResult, DelegationSpec, DiffSummary, FollowUpBehavior, McpToolProfile,
-    OrchModelStat, RunStatus, Store, SwarmWorkerSpec, Thread, ThreadStatus, UndoTier,
-    classify_diff_risk,
+    OrchModelStat, RunStatus, Store, SwarmMemberState, SwarmRole, SwarmWorkerSpec, Thread,
+    ThreadStatus, UndoTier, classify_diff_risk,
 };
 use t3_mcp::{
     Capabilities, DelegateMode, DelegatedTask, ForkOptions, OrchestratorBackend, SwarmMemberResult,
@@ -29,15 +29,14 @@ impl OrchestratorBackend for RunCoordinator {
         if let Ok(Some(board)) = self.get_board(thread_id).await {
             if board.members.iter().any(|member| {
                 member.thread_id == thread_id
-                    && matches!(member.role.as_str(), "worker" | "reviewer")
+                    && matches!(member.role, SwarmRole::Worker | SwarmRole::Reviewer)
             }) {
                 return McpToolProfile::Worker;
             }
             if board.coordinator_thread_id == thread_id
-                || board
-                    .members
-                    .iter()
-                    .any(|member| member.thread_id == thread_id && member.role == "coordinator")
+                || board.members.iter().any(|member| {
+                    member.thread_id == thread_id && member.role == SwarmRole::Coordinator
+                })
             {
                 return McpToolProfile::Orchestrator;
             }
@@ -83,7 +82,7 @@ impl OrchestratorBackend for RunCoordinator {
         let (killed, live): (Vec<_>, Vec<_>) = board
             .members
             .into_iter()
-            .partition(|member| member.state == "killed");
+            .partition(|member| member.state == SwarmMemberState::Killed);
         Ok(Some(SwarmStatusResult {
             board_id: board.board_id,
             members: live.into_iter().map(SwarmMemberSummary::from).collect(),
@@ -261,6 +260,8 @@ impl OrchestratorBackend for RunCoordinator {
         commit_message: Option<String>,
         cleanup: bool,
     ) -> CoreResult<TaskMergeResult> {
+        // Undo-price gate for autonomous agent merges: `no-undo` changes (migrations, secrets,
+        // deploy/infra, destructive SQL) require explicit human sign-off via the UI or `t3d merge`.
         let diff = self
             .child_worktree_diff(caller_id, child_thread_id, false)
             .await?;
