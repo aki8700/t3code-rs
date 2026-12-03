@@ -154,7 +154,6 @@ impl RunCoordinator {
                     result = &mut worker => break result,
                 }
             };
-            // A terminal event may already be queued when the shutdown signal wins.
             while let Ok(event) = rx.try_recv() {
                 if let Err(error) = self.event(thread_id, run_id, event, &mut outcome).await {
                     result = Err(error);
@@ -164,9 +163,6 @@ impl RunCoordinator {
             result
         };
         drop(mcp_token);
-        // The provider worker has returned, so its attempt groups have gone through the
-        // driver's process cleanup. Rows from retries and terminal failures are no longer
-        // restart cleanup targets either.
         if let Err(error) = self.0.store.clear_run_orphan_processes(run_id).await {
             tracing::warn!(%error, %run_id, "Could not clear finished provider process tracking");
         }
@@ -303,9 +299,6 @@ impl RunCoordinator {
             .as_ref()
             .map(|turn| turn.actions(&outcome.assistant))
             .unwrap_or_default();
-        // Only multi-member actions and silent-worker notifications need board
-        // serialization. Take the board before a member so reciprocal wakes
-        // cannot deadlock. An existing post for this run cannot disappear.
         let mut may_notify = false;
         let board_id = if let Some(turn) = &swarm {
             if let Some(name) = &turn.worker_name {
@@ -318,7 +311,6 @@ impl RunCoordinator {
             }
             (may_notify || !actions.is_empty()).then_some(turn.board_id)
         } else if thread.relationship.as_deref() == Some("swarm-worker") {
-            // Membership can become visible after this turn was prepared.
             match self.get_board(thread_id).await {
                 Ok(board) => {
                     may_notify = board.is_some();
@@ -333,21 +325,16 @@ impl RunCoordinator {
             None
         };
         let mut board_guard = match board_id {
-            Some(id) => Some(self.lock_board_by_id(id).await),
+            Some(id) => Some(self.0.board_locks.get(id).write_owned().await),
             None => None,
         };
-        let guard = match &board_guard {
-            Some(board) => board.lock_thread(thread_id).await,
-            None => self.lock_thread(thread_id).await,
-        };
+        let guard = self.lock_thread(thread_id).await;
         let cancelled = *cancellation.borrow() || verify_cancelled;
         let shutting_down_run = cancelled
             && self
                 .active()
                 .get(&thread_id)
                 .is_some_and(|r| !r.stop_requested);
-        // Persist a provider-reported terminal limit even if shutdown races finalization.
-        // Other in-flight turns keep their session and inputs for crash recovery.
         let terminal_limit =
             settle::is_terminal_limit(outcome.terminal.as_ref(), outcome.failure_class);
         if shutting_down_run && !terminal_limit {
@@ -454,8 +441,6 @@ impl RunCoordinator {
                 {
                     outcome.reset_at = Some(until.to_rfc3339());
                 }
-                // Preserve the effective modes and delivery depth even when coalescing
-                // rewrote the original queued prompt or the daemon restarts before reset.
                 if let Err(failure) = self
                     .append(NewTurnItem {
                         thread_id,
@@ -484,7 +469,7 @@ impl RunCoordinator {
                 outcome.reset_at.as_deref(),
             ));
         }
-        let reported = crate::database::RunTokens {
+        let reported = crate::coordinator::RunTokens {
             input: outcome.input,
             output: outcome.output,
             cache_read: outcome.cache_read,
@@ -508,7 +493,7 @@ impl RunCoordinator {
                 .await
                 .ok()
                 .flatten()
-                .map_or(reported, |usage| crate::database::RunTokens {
+                .map_or(reported, |usage| crate::coordinator::RunTokens {
                     input: Some(usage.input_tokens),
                     output: Some(usage.output_tokens),
                     cache_read: Some(usage.cache_read_tokens),
@@ -595,7 +580,6 @@ impl RunCoordinator {
         };
         self.settle_live_state(thread_id, run_id, outcome.session)
             .await;
-        // Before any wake below (parent, coordinator) so a woken run on this provider is held.
         if let Some(until) = outcome.limited_until.filter(|until| *until > Utc::now())
             && (status == RunStatus::RateLimited
                 || (status == RunStatus::Failed
@@ -734,8 +718,6 @@ impl RunCoordinator {
                 status: thread_status,
             });
         }
-        // Keep the old entry until the successor is installed, so a project
-        // deletion cannot slip between the two runs.
         let next = if accepting_runs {
             self.start_next(&guard, thread.project_id, None).await
         } else {
