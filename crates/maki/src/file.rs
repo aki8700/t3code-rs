@@ -92,6 +92,7 @@ mod unix {
     ))]
     const O_NONBLOCK: c_int = 0x4;
 
+    #[expect(unsafe_code, reason = "FFI declaration for POSIX openat")]
     unsafe extern "C" {
         fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
     }
@@ -113,6 +114,7 @@ mod unix {
             let name = CString::new(name.as_encoded_bytes())?;
             // Each lookup is relative to the previously opened directory descriptor.
             // O_NONBLOCK prevents a substituted FIFO from blocking before metadata validation.
+            #[expect(unsafe_code, reason = "calls POSIX openat with NUL-terminated CString")]
             let fd = unsafe {
                 openat(
                     file.as_raw_fd(),
@@ -124,6 +126,10 @@ mod unix {
                 return Err(io::Error::last_os_error());
             }
             // openat returned a new descriptor whose ownership is transferred to File.
+            #[expect(
+                unsafe_code,
+                reason = "transfers owned fd returned by openat into File"
+            )]
             file = unsafe { File::from_raw_fd(fd) };
             if components.peek().is_some() && !file.metadata()?.is_dir() {
                 return Err(io::Error::from(io::ErrorKind::NotADirectory));

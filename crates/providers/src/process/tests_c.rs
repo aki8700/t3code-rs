@@ -285,10 +285,13 @@ printf '%s\n' '{"type":"control_cancel_request","request_id":"cli-req-1"}'
         run_turn_with_idle_timeout(
             &active,
             run_id,
-            ProviderId::Claude,
-            command(&fixture.binary()),
-            Input::StreamJson(json!("write a")),
-            None,
+            TurnProcessConfig::new(
+                ProviderId::Claude,
+                command(&fixture.binary()),
+                Input::StreamJson(json!("write a")),
+                None,
+                t3_core::McpToolProfile::Orchestrator,
+            ),
             tx,
             Duration::from_millis(800),
         ),

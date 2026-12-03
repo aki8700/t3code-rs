@@ -1,5 +1,10 @@
 //! Local CLI providers and turn orchestration for t3code-rs.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "pre-existing unwrap; cleanup tracked outside T3-63"
+)]
+
 mod adapter;
 mod catalog;
 mod cli_drivers;

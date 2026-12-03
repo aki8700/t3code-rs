@@ -264,19 +264,7 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn finish_run(
-        &self,
-        run_id: Uuid,
-        status: RunStatus,
-        provider_session_id: Option<String>,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        cache_read_tokens: Option<u64>,
-        cache_creation_tokens: Option<u64>,
-        reasoning_tokens: Option<u64>,
-        duration_ms: u64,
-        error_message: Option<String>,
-    ) -> CoreResult<()> {
+    async fn finish_run(&self, run_id: Uuid, outcome: FinishRunOutcome) -> CoreResult<()> {
         self.with_writer(move |connection| {
             immediate_tx(connection, |transaction| {
                 require_change(
@@ -286,9 +274,17 @@ impl Store for SqliteStore {
                             cache_creation_tokens = ?7, reasoning_tokens = ?8, duration_ms = ?9,
                             error_message = ?10, completed_at = ?11 WHERE id = ?1",
                         params![
-                            run_id.to_string(), encode(&status)?, provider_session_id,
-                            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                            reasoning_tokens, duration_ms, error_message, timestamp(Utc::now()),
+                            run_id.to_string(),
+                            encode(&outcome.status)?,
+                            outcome.provider_session_id,
+                            outcome.input_tokens,
+                            outcome.output_tokens,
+                            outcome.cache_read_tokens,
+                            outcome.cache_creation_tokens,
+                            outcome.reasoning_tokens,
+                            outcome.duration_ms,
+                            outcome.error_message,
+                            timestamp(Utc::now()),
                         ],
                     ),
                     "run",

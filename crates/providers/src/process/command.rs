@@ -1,6 +1,15 @@
-use super::*;
+#[cfg(unix)]
+use super::lifecycle::{GroupCleanup, already_reaped, wait_for_exit};
+use super::{
+    VERSION_TIMEOUT,
+    stream::{exit_message, read_tail},
+};
+#[cfg(unix)]
+use std::io;
+use std::process::Stdio;
+use tokio::process::Command;
 
-pub(crate) fn prepare(cmd: &mut Command) {
+pub(super) fn prepare(cmd: &mut Command) {
     cmd.envs([
         ("DO_NOT_TRACK", "1"),
         ("DISABLE_TELEMETRY", "1"),
@@ -13,6 +22,10 @@ pub(crate) fn prepare(cmd: &mut Command) {
     .kill_on_drop(true);
 
     #[cfg(unix)]
+    #[expect(
+        unsafe_code,
+        reason = "pre_exec requires unsafe; callback only invokes async-signal-safe setpgid"
+    )]
     // SAFETY: the pre-exec callback only invokes the async-signal-safe setpgid syscall.
     unsafe {
         cmd.pre_exec(|| {
@@ -32,7 +45,15 @@ pub(crate) async fn version(mut cmd: Command) -> Result<String, String> {
     let mut child = cmd.spawn().map_err(|err| err.to_string())?;
     #[cfg(unix)]
     let mut group = GroupCleanup(child.id());
+    #[expect(
+        clippy::expect_used,
+        reason = "stdout was configured as Stdio::piped()"
+    )]
     let stdout = child.stdout.take().expect("piped stdout");
+    #[expect(
+        clippy::expect_used,
+        reason = "stderr was configured as Stdio::piped()"
+    )]
     let stderr = child.stderr.take().expect("piped stderr");
     let wait = async {
         #[cfg(unix)]

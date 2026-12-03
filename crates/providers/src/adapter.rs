@@ -147,11 +147,13 @@ impl<A: CliAdapter> ProviderDriver for CliDriver<A> {
         process::run_turn_with_profile(
             &self.active,
             req.run_id,
-            self.adapter.provider_id(),
-            cmd,
-            input,
-            secret,
-            tool_profile,
+            process::TurnProcessConfig::new(
+                self.adapter.provider_id(),
+                cmd,
+                input,
+                secret,
+                tool_profile,
+            ),
             tx,
         )
         .await

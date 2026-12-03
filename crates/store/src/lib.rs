@@ -1,3 +1,5 @@
+//! SQLite persistence, FTS search, and run queue storage for t3code-rs.
+
 use std::{
     collections::HashSet,
     error::Error,
@@ -22,9 +24,9 @@ use rusqlite::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use t3_core::{
-    Attachment, ContextHandoff, CoreError, CoreResult, DbStats, InteractionMode, ModelSelection,
-    NewTurnItem, Project, ProviderId, Run, RunStatus, RuntimeMode, SearchHit, StorageConfig, Store,
-    Thread, ThreadStatus, TurnItem,
+    Attachment, ContextHandoff, CoreError, CoreResult, DbStats, FinishRunOutcome, InteractionMode,
+    ModelSelection, NewTurnItem, Project, ProviderId, Run, RunStatus, RuntimeMode, SearchHit,
+    StorageConfig, Store, Thread, ThreadStatus, TurnItem,
 };
 use uuid::Uuid;
 

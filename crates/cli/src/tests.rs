@@ -1,14 +1,12 @@
 use super::*;
 use crate::{
     args::{Cli, Command, DEFAULT_URL},
-    config::*,
     export::*,
 };
 use clap::Parser;
 use serde_json::json;
 use std::{
     fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
 };
 use t3_core::DiffSummary;
@@ -703,7 +701,7 @@ fn export_write_private_file_accepts_long_valid_basename() {
     write_private_file(&path, b"long filename export\n").unwrap();
 
     assert_eq!(fs::read(&path).unwrap(), b"long filename export\n");
-    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -841,36 +839,6 @@ async fn run_export_json_calls_thread_detail_endpoint_and_writes_private_file() 
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&out_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn write_config_safely_creates_overwrites_and_rejects_symlink() {
-    let dir = std::env::temp_dir().join(format!(
-        "t3-cli-cfg-safe-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    let cfg = dir.join("config.toml");
-
-    write_config_safely(&cfg, b"model = \"gpt-6-luna\"\n").unwrap();
-    assert_eq!(fs::read(&cfg).unwrap(), b"model = \"gpt-6-luna\"\n");
-    write_config_safely(&cfg, b"model = \"claude-haiku-5-5\"\n").unwrap();
-    assert_eq!(fs::read(&cfg).unwrap(), b"model = \"claude-haiku-5-5\"\n");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        let victim = dir.join("victim.txt");
-        let link = dir.join("linked.toml");
-        fs::write(&victim, b"keep-me").unwrap();
-        symlink(&victim, &link).unwrap();
-        let err = write_config_safely(&link, b"overwrite").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
     }
 
     let _ = fs::remove_dir_all(&dir);

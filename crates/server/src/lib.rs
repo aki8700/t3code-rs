@@ -1,5 +1,11 @@
 //! HTTP, WebSocket, and MCP services for t3code-rs.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "pre-existing unwrap/expect; cleanup tracked outside T3-63"
+)]
+
 mod assets;
 pub mod auth;
 mod compact;
@@ -445,13 +451,9 @@ mod startup_tests {
             first_startup.orphan_processes
         );
         let target = &next_startup.orphan_processes[0];
-        let snapshot = format!(
-            "{} {} {} {}",
-            child_pid,
-            child_pid,
-            unsafe { libc::getuid() },
-            target.start_time
-        );
+        #[expect(unsafe_code, reason = "getuid has no preconditions")]
+        let uid = unsafe { libc::getuid() };
+        let snapshot = format!("{child_pid} {child_pid} {uid} {}", target.start_time);
         let stopped = resume::stop_orphaned_processes_from_snapshot(
             next_startup.orphan_processes.clone(),
             &snapshot,

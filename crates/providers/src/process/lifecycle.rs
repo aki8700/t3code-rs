@@ -1,4 +1,21 @@
-use super::*;
+use super::{
+    ActiveRunMap, DEFAULT_IDLE_STDOUT_TIMEOUT, IDLE_TIMEOUT_ENV, MAX_IDLE_TIMEOUT_SECS,
+    MIN_IDLE_TIMEOUT_SECS, StdinMsg, stream::process_error,
+};
+use serde_json::json;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use t3_core::{traits::CoreResult, types::PendingResponse};
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+use uuid::Uuid;
 
 pub(super) struct RunGuard<'a> {
     pub(super) active: &'a ActiveRunMap,
@@ -10,12 +27,12 @@ pub(super) struct RunGuard<'a> {
 
 impl RunGuard<'_> {
     pub(super) fn finish(&self, #[cfg_attr(not(unix), allow(unused_variables))] kill_group: bool) {
-        let mut runs = self.active.lock().unwrap();
+        let mut runs = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if runs
             .get(&self.run_id)
             .is_some_and(|run| Arc::ptr_eq(&run.interrupted, &self.interrupted))
+            && let Some(run) = runs.remove(&self.run_id)
         {
-            let run = runs.remove(&self.run_id).expect("matched active run");
             #[cfg(unix)]
             {
                 if kill_group {
@@ -94,6 +111,10 @@ pub(super) fn classify_group_signal_error(
 pub(super) fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
     let pid = checked_pid(pid)?;
     // SAFETY: pre_exec puts the child in its own group and the leader is still unreaped.
+    #[expect(
+        unsafe_code,
+        reason = "signals isolated child process group via libc::kill"
+    )]
     if unsafe { libc::kill(-pid, signal) } == 0 {
         return Ok(());
     }
@@ -115,7 +136,12 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
         let exited_already = {
             // SAFETY: waitid writes into siginfo. WNOWAIT preserves the PID until
             // cleanup has signaled the group and explicitly reaped its leader.
+            #[expect(unsafe_code, reason = "zero-initialized siginfo_t for waitid")]
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            #[expect(
+                unsafe_code,
+                reason = "waitid(WNOWAIT) inspects child exit without reaping"
+            )]
             let result = unsafe {
                 libc::waitid(
                     libc::P_PID,
@@ -132,7 +158,10 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
                 return Err(error);
             }
             // SAFETY: waitid supplied SIGCHLD information or left the struct zeroed.
-            unsafe { info.si_pid() != 0 }
+            #[expect(unsafe_code, reason = "reads si_pid from initialized siginfo_t")]
+            unsafe {
+                info.si_pid() != 0
+            }
         };
         if exited_already {
             return Ok(());
@@ -144,7 +173,7 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
 #[cfg(unix)]
 pub(crate) async fn interrupt(active: &ActiveRunMap, run_id: Uuid) -> CoreResult<()> {
     let mut released = {
-        let mut runs = active.lock().unwrap();
+        let mut runs = active.lock().unwrap_or_else(|e| e.into_inner());
         let Some(run) = runs.get_mut(&run_id) else {
             return Ok(());
         };
@@ -158,7 +187,7 @@ pub(crate) async fn interrupt(active: &ActiveRunMap, run_id: Uuid) -> CoreResult
         .await
         .is_err()
     {
-        let runs = active.lock().unwrap();
+        let runs = active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(run) = runs.get(&run_id)
             && run.released.same_channel(&released)
         {
@@ -170,7 +199,11 @@ pub(crate) async fn interrupt(active: &ActiveRunMap, run_id: Uuid) -> CoreResult
 
 #[cfg(not(unix))]
 pub(crate) async fn interrupt(active: &ActiveRunMap, run_id: Uuid) -> CoreResult<()> {
-    if let Some(run) = active.lock().unwrap().remove(&run_id) {
+    if let Some(run) = active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&run_id)
+    {
         run.interrupted.store(true, Ordering::Release);
         let _ = run.stop.send(());
     }
@@ -187,12 +220,17 @@ pub(crate) fn send_control_response(
     run_id: Uuid,
     resp: &PendingResponse,
 ) -> bool {
-    let Some(request) = active.lock().unwrap().get(&run_id).and_then(|run| {
-        run.control_requests
-            .lock()
-            .unwrap()
-            .remove(&resp.request_id)
-    }) else {
+    let Some(request) = active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&run_id)
+        .and_then(|run| {
+            run.control_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&resp.request_id)
+        })
+    else {
         return false;
     };
     let response = if resp.approved {
@@ -219,7 +257,7 @@ pub(crate) fn send_control_response(
 fn send_stdin(active: &ActiveRunMap, run_id: Uuid, msg: StdinMsg) -> bool {
     active
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&run_id)
         .and_then(|run| run.stdin_tx.as_ref())
         .is_some_and(|tx| tx.send(msg).is_ok())

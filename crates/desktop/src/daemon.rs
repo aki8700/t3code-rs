@@ -115,6 +115,10 @@ impl Drop for SpawnedDaemon {
         // A child PID is not reused while the child is running or has yet to be reaped.
         // Signal the entire process group first so grandchildren are cleaned up too.
         let pid = self.0.id() as libc::pid_t;
+        #[expect(
+            unsafe_code,
+            reason = "sends SIGTERM to unreaped child daemon process group and PID"
+        )]
         unsafe {
             libc::kill(-pid, libc::SIGTERM);
             libc::kill(pid, libc::SIGTERM);
@@ -126,6 +130,10 @@ impl Drop for SpawnedDaemon {
             }
             thread::sleep(remaining.min(POLL_INTERVAL));
         }
+        #[expect(
+            unsafe_code,
+            reason = "sends SIGKILL to unreaped child daemon process group after timeout"
+        )]
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
@@ -236,6 +244,7 @@ fn verify_health_json(body: &[u8]) -> bool {
     type JsString = *mut c_void;
 
     #[link(name = "JavaScriptCore", kind = "framework")]
+    #[expect(unsafe_code, reason = "FFI declarations for macOS JavaScriptCore")]
     unsafe extern "C" {
         fn JSGlobalContextCreate(class: *mut c_void) -> Context;
         fn JSGlobalContextRelease(context: Context);
@@ -261,6 +270,10 @@ fn verify_health_json(body: &[u8]) -> bool {
     };
     // The context and strings are owned by this call. Keep the parsed object
     // protected from GC while inspecting its data properties.
+    #[expect(
+        unsafe_code,
+        reason = "invokes JavaScriptCore C API to parse health JSON"
+    )]
     unsafe {
         let context = JSGlobalContextCreate(std::ptr::null_mut());
         let string = JSStringCreateWithUTF8CString(body.as_ptr());
@@ -404,6 +417,8 @@ mod tests {
         let started = Instant::now();
         drop(SpawnedDaemon(child));
         assert!(started.elapsed() < Duration::from_secs(3));
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        #[expect(unsafe_code, reason = "checks child process existence after drop")]
+        let kill_res = unsafe { libc::kill(pid, 0) };
+        assert_eq!(kill_res, -1);
     }
 }

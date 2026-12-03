@@ -1,3 +1,5 @@
+//! Git repository, worktree, and diff operations for t3code-rs.
+
 pub mod coalesce;
 pub use coalesce::RepoCoalescer;
 

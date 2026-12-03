@@ -114,16 +114,16 @@ pub(super) fn decide_terminal(input: SettleInput<'_>) -> SettleDecision {
         );
         if input.verify_fix_depth < max_fixes && !repeated {
             let next_depth = input.verify_fix_depth + 1;
-            let fix_prompt = crate::verify::build_fix_prompt(
-                &failure.command,
-                failure.exit_code,
-                failure.timed_out,
-                &failure.summary,
-                &failure.tail,
-                next_depth,
-                max_fixes,
-                &input.verify_dead_ends,
-            );
+            let fix_prompt = crate::verify::build_fix_prompt(&crate::verify::FixPromptContext {
+                command: &failure.command,
+                exit_code: failure.exit_code,
+                timed_out: failure.timed_out,
+                summary: &failure.summary,
+                redacted_tail: &failure.tail,
+                next_attempt: next_depth,
+                max_attempts: max_fixes,
+                dead_ends: &input.verify_dead_ends,
+            });
             let next_dead_ends = crate::verify::record_dead_end(
                 input.verify_dead_ends,
                 next_depth,

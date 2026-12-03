@@ -95,8 +95,20 @@ pub struct NewTurnItem {
     pub searchable_text: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct FinishRunOutcome {
+    pub status: RunStatus,
+    pub provider_session_id: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub duration_ms: u64,
+    pub error_message: Option<String>,
+}
+
 #[async_trait]
-#[allow(clippy::too_many_arguments)]
 pub trait Store: Send + Sync {
     async fn create_project(&self, title: String, workspace_root: PathBuf) -> CoreResult<Project>;
     async fn list_projects(&self) -> CoreResult<Vec<Project>>;
@@ -126,19 +138,7 @@ pub trait Store: Send + Sync {
 
     async fn create_run(&self, run: Run) -> CoreResult<Run>;
     async fn list_runs(&self, thread_id: Uuid) -> CoreResult<Vec<Run>>;
-    async fn finish_run(
-        &self,
-        run_id: Uuid,
-        status: RunStatus,
-        provider_session_id: Option<String>,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        cache_read_tokens: Option<u64>,
-        cache_creation_tokens: Option<u64>,
-        reasoning_tokens: Option<u64>,
-        duration_ms: u64,
-        error_message: Option<String>,
-    ) -> CoreResult<()>;
+    async fn finish_run(&self, run_id: Uuid, outcome: FinishRunOutcome) -> CoreResult<()>;
 
     async fn append_turn_item(&self, item: NewTurnItem) -> CoreResult<TurnItem>;
     async fn list_turn_items(

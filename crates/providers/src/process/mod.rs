@@ -9,66 +9,23 @@ mod tests;
 #[cfg(unix)]
 pub(crate) mod startup;
 
-#[allow(unused_imports)]
-pub(crate) use command::{prepare, version};
-use lifecycle::{GroupCleanup, RunGuard, already_reaped, configured_idle_timeout, wait_for_exit};
-#[cfg(test)]
-use lifecycle::{classify_group_signal_error, parse_idle_timeout, signal_group};
+pub(crate) use command::version;
 pub(crate) use lifecycle::{interrupt, send_control_response, send_steer};
-#[cfg(test)]
-use run::run_turn_with_idle_timeout;
-pub(crate) use run::run_turn_with_profile;
-#[cfg(test)]
-use stream::normalize_process_start_time;
-use stream::{
-    ReadOutcome, exit_message, process_error, process_start_time, read_events, read_tail,
-    read_tail_watching_limit, redact_stderr, write_input,
-};
-#[allow(unused_imports)]
-pub(crate) use stream::{command, detect_fatal_stderr_limit};
+pub(crate) use run::{TurnProcessConfig, run_turn_with_profile};
+pub(crate) use stream::command;
 
-use crate::{
-    parsers::{Parser, provider_error},
-    retry::TOOL_FAILURE_LOOP_ERROR_CODE,
-    watchdog::{
-        BudgetAction, RepetitionWatchdog, ToolFailureAction, ToolFailureWatchdog, ToolLoopWatchdog,
-        TurnBudgetWatchdog,
-    },
-};
-#[allow(unused_imports)]
 use serde_json::{Value, json};
-#[allow(unused_imports)]
 use std::{
-    borrow::Cow,
     collections::HashMap,
-    io,
-    path::Path,
-    process::Stdio,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
-#[allow(unused_imports)]
-use t3_core::{
-    protocol::StreamEvent,
-    traits::{CoreError, CoreResult},
-    types::{PendingResponse, ProviderId, TurnItemKind},
-};
-#[allow(unused_imports)]
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, Command},
-    sync::{mpsc, oneshot},
-};
+use t3_core::{protocol::StreamEvent, types::TurnItemKind};
+use tokio::sync::mpsc;
+#[cfg(not(unix))]
+use tokio::sync::oneshot;
 #[cfg(unix)]
-#[allow(unused_imports)]
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    sync::watch,
-};
-#[allow(unused_imports)]
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const STDERR_LIMIT: usize = 16 * 1024;

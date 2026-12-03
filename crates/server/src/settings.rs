@@ -60,8 +60,7 @@ impl SettingsStore {
         }
     }
 
-    /// Creates a non-persisted store (primarily for tests).
-    #[allow(dead_code)]
+    /// Creates a non-persisted store (primarily for tests and in-memory coordinator helpers).
     pub(crate) fn in_memory(initial: RuntimeSettings) -> Self {
         Self {
             inner: Arc::new(RwLock::new(SettingsState {

@@ -339,15 +339,17 @@ impl RunCoordinator {
                     store
                         .finish_run(
                             run_id,
-                            RunStatus::Failed,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            0,
-                            Some(message.clone()),
+                            FinishRunOutcome {
+                                status: RunStatus::Failed,
+                                provider_session_id: None,
+                                input_tokens: None,
+                                output_tokens: None,
+                                cache_read_tokens: None,
+                                cache_creation_tokens: None,
+                                reasoning_tokens: None,
+                                duration_ms: 0,
+                                error_message: Some(message.clone()),
+                            },
                         )
                         .await?;
                     self.discard_wake_delivery(thread.id, run_id).await;

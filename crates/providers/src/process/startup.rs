@@ -1,4 +1,8 @@
-use super::{Command, CoreError, CoreResult, io, process_error, process_start_time};
+use super::{
+    lifecycle::GroupCleanup,
+    stream::{process_error, process_start_time},
+};
+use std::io;
 use std::{
     io::{Read, Write},
     os::fd::AsRawFd,
@@ -6,6 +10,8 @@ use std::{
     sync::Arc,
     thread,
 };
+use t3_core::traits::{CoreError, CoreResult};
+use tokio::process::Command;
 use tokio::{process::Child, sync::oneshot};
 
 type Hook =
@@ -48,9 +54,14 @@ fn await_gate(reader: &mut io::PipeReader, parent: libc::pid_t) -> io::Result<()
         // SAFETY: only async-signal-safe operations run between fork and exec.
         // If another pre-exec child inherited our writer, reparenting still aborts
         // this child even when the parent's death cannot immediately deliver EOF.
+        #[expect(
+            unsafe_code,
+            reason = "async-signal-safe getppid between fork and exec"
+        )]
         if unsafe { libc::getppid() } != parent {
             return Err(denied());
         }
+        #[expect(unsafe_code, reason = "async-signal-safe poll between fork and exec")]
         match unsafe { libc::poll(&mut fd, 1, 1000) } {
             -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
             -1 => return Err(io::Error::last_os_error()),
@@ -89,6 +100,10 @@ pub(super) async fn spawn(mut cmd: Command) -> CoreResult<io::Result<Child>> {
 
     // SAFETY: the callback uses only close, getpid, write and await_gate's syscalls.
     // The parent owns writer_fd until the synchronous PID handshake completes.
+    #[expect(
+        unsafe_code,
+        reason = "pre_exec runs async-signal-safe gate between fork and exec"
+    )]
     unsafe {
         cmd.pre_exec(move || {
             libc::close(writer_fd);
@@ -106,7 +121,7 @@ pub(super) async fn spawn(mut cmd: Command) -> CoreResult<io::Result<Child>> {
             let _entered = runtime.enter();
             // A dropped turn cannot adopt the exec'd CLI, so its group is killed here.
             if let Err(Ok(child)) = child_tx.send(cmd.spawn()) {
-                super::GroupCleanup(child.id()).kill();
+                GroupCleanup(child.id()).kill();
             }
         })
         .map_err(process_error)?;
@@ -145,6 +160,10 @@ pub(super) async fn spawn(mut cmd: Command) -> CoreResult<io::Result<Child>> {
     .map_err(|err| CoreError::Provider(format!("CLI start-time probe task failed: {err}")))?
     .ok_or_else(|| CoreError::Provider(format!("could not identify starting CLI process {pid}")))?;
     record(pid, start).await?;
+    #[expect(
+        clippy::expect_used,
+        reason = "permit holds Some until written or dropped"
+    )]
     if let Err(err) = permit.0.take().expect("pending gate").write_all(&[1]) {
         return Ok(Err(err));
     }
