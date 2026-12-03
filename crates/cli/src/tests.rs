@@ -843,3 +843,85 @@ async fn run_export_json_calls_thread_detail_endpoint_and_writes_private_file() 
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_gemini_command_defaults_and_flags() {
+    let basic = Cli::try_parse_from(["t3d", "gemini", "hello"]).unwrap();
+    match basic.command {
+        Command::Gemini {
+            prompt,
+            prompt_file,
+            model,
+            effort,
+            conversation,
+            cua_bin,
+            config,
+            json,
+        } => {
+            assert_eq!(prompt.as_deref(), Some("hello"));
+            assert!(prompt_file.is_none());
+            assert_eq!(model, "hydrogen");
+            assert!(effort.is_none());
+            assert!(conversation.is_none());
+            assert!(cua_bin.is_none());
+            assert!(config.is_none());
+            assert!(!json);
+        }
+        _ => panic!("expected gemini command"),
+    }
+
+    let flagged = Cli::try_parse_from([
+        "t3d",
+        "gemini",
+        "--prompt-file",
+        "-",
+        "--model",
+        "neon",
+        "--effort",
+        "high",
+        "--conversation",
+        "sidebar.conversation.1",
+        "--json",
+    ])
+    .unwrap();
+    match flagged.command {
+        Command::Gemini {
+            prompt,
+            prompt_file,
+            model,
+            effort,
+            conversation,
+            json,
+            ..
+        } => {
+            assert!(prompt.is_none());
+            assert_eq!(prompt_file.as_deref(), Some(Path::new("-")));
+            assert_eq!(model, "neon");
+            assert_eq!(effort.as_deref(), Some("high"));
+            assert_eq!(conversation.as_deref(), Some("sidebar.conversation.1"));
+            assert!(json);
+        }
+        _ => panic!("expected gemini command"),
+    }
+}
+
+#[test]
+fn resolve_gemini_prompt_validates_sources() {
+    assert!(resolve_gemini_prompt(None, None).is_err());
+    assert!(resolve_gemini_prompt(Some("hi".into()), Some(Path::new("p.txt"))).is_err());
+    assert!(resolve_gemini_prompt(Some("   ".into()), None).is_err());
+    assert_eq!(
+        resolve_gemini_prompt(Some("hello".into()), None).unwrap(),
+        "hello"
+    );
+
+    let dir = std::env::temp_dir().join(format!("t3-cli-gemini-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prompt.txt");
+    fs::write(&file, "from file").unwrap();
+    assert_eq!(
+        resolve_gemini_prompt(None, Some(&file)).unwrap(),
+        "from file"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

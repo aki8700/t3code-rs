@@ -41,9 +41,9 @@ pub fn default_routing_hints() -> Vec<RoutingHint> {
         },
         RoutingHint {
             task_type: "design/review".to_owned(),
-            recommended_provider: "/gemini".to_owned(),
-            recommended_model: "Gemini macOS app (0 API tokens)".to_owned(),
-            notes: "Design, review, and standalone code generation via Gemini Mac app".to_owned(),
+            recommended_provider: "t3d gemini".to_owned(),
+            recommended_model: "Gemini macOS app CLI (0 GUI tokens)".to_owned(),
+            notes: "Design, review, and standalone code generation via code-based `t3d gemini` CLI (no SwiftCUA MCP needed)".to_owned(),
         },
         RoutingHint {
             task_type: "impl".to_owned(),

@@ -30,13 +30,17 @@ if method == "getAppState":
         sys.exit(1)
     controls = [button(1, "tab_stop_model_selector", s["model"]), button(2, "sidebar_toggle"),
                 dict(index=3, role="AXTextArea", value=s["draft"]),
-                button(4, "send_button"), button(6, "newChat_button" if s["sent"] else "tempChat_button")]
+                button(4, "send_button")]
+    if s.get("scenario") not in ("sidebar_new_chat", "truncated_long_chat"):
+        controls.append(button(6, "newChat_button" if s["sent"] else "tempChat_button"))
     if s["menu"]:
         controls.append(dict(role="AXPopover", children=[
             button(5, None, s["model"], True), button(10, None, "思考レベル"),
             button(11, None, "高、高速")]))
     if s["sidebar"]:
         controls.append(button(7, "sidebar_header_search"))
+        if s.get("scenario") in ("sidebar_new_chat", "truncated_long_chat"):
+            controls.append(button(6, None, "新しいチャット"))
         for chat in range(len(s["conversations"])):
             controls.append(button(100 + chat, f"sidebar.conversation.{chat}", selected=chat == s["chat"]))
     history = s["conversations"][s["chat"]]
@@ -58,17 +62,37 @@ if method == "getAppState":
         controls = [node for node in controls if node.get("identifier") in (
             "sidebar_toggle", "sidebar_header_search"
         )]
+    if s.get("generating_chat0") and s["chat"] == 0:
+        controls.append(button(8, "stop_button"))
+    long_chat_truncated = (
+        s.get("scenario") == "truncated_long_chat"
+        and s["chat"] == 0
+        and not s["sidebar"]
+    )
+    if long_chat_truncated:
+        controls = [node for node in controls if node.get("identifier") != "sidebar_toggle"]
     q = args.get("query")
     if q:
         controls = [item for node in controls if (item := filtered(node, q))]
     window_id = 2 if scoped_reads > 1 and s.get("scenario") == "scoped_truncated_window_changed" else 1
     state = {"info":{"window":{"id":window_id}},"accessibility":{"nodes":controls}}
-    if scoped_truncated:
+    if scoped_truncated or long_chat_truncated:
         state["accessibility"]["truncated"] = True
     print(json.dumps({"state":state}))
 elif method == "setValue":
     assert args["elementIndex"] == 3
     s["draft"] = args["value"]
+    print('{"accepted":true}')
+elif method == "pressKey":
+    key = args.get("key")
+    if key == "Control+Command+s":
+        s["sidebar"] = not s["sidebar"]
+    elif key == "Command+n":
+        s["chat"] = len(s["conversations"])
+        s["conversations"].append([])
+        s["sent"], s["retried"] = "", False
+    else:
+        raise AssertionError(key)
     print('{"accepted":true}')
 elif method == "click":
     s["clicks"] = s.get("clicks", 0) + 1

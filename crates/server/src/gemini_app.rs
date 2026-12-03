@@ -26,6 +26,59 @@ pub(crate) struct Request {
     prompt: String,
 }
 
+pub struct GeminiCliRequest<'a> {
+    pub cua_bin: &'a Path,
+    pub prompt: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub conversation: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GeminiCliResponse {
+    pub answer: String,
+    pub conversation: String,
+    pub model: String,
+    pub effort: String,
+}
+
+pub async fn ask_direct(req: GeminiCliRequest<'_>) -> CoreResult<GeminiCliResponse> {
+    validate_prompt(req.prompt)?;
+    let model = req.model.unwrap_or("hydrogen");
+    let effort = req
+        .effort
+        .unwrap_or(if model == "auto" { "app" } else { "low" });
+    validate_selection(&ModelSelection {
+        provider: ProviderId::GeminiApp,
+        model: model.to_owned(),
+        effort: Some(effort.to_owned()),
+        agent: None,
+    })?;
+    let _guard = SESSION.lock().await;
+    let mut desktop = Desktop {
+        bin: req.cua_bin,
+        window: None,
+    };
+    let (conversation, prior_matches) =
+        send(&mut desktop, req.prompt, req.conversation, model, effort).await?;
+    if req.conversation.is_none() {
+        desktop.sidebar(false).await?;
+    }
+    let answer = timeout(
+        Duration::from_secs(15 * 60),
+        wait_for_answer(&desktop, req.prompt, prior_matches),
+    )
+    .await
+    .map_err(|_| failure("回答が15分以内に完了しませんでした"))??;
+    let answer = copy_answer(&desktop).await.unwrap_or(answer);
+    Ok(GeminiCliResponse {
+        answer,
+        conversation,
+        model: model.to_owned(),
+        effort: effort.to_owned(),
+    })
+}
+
 pub(crate) async fn ask(
     state: &ServerState,
     id: Uuid,
@@ -359,7 +412,7 @@ impl Desktop<'_> {
             let controls = nodes(&state);
             let complete = snapshot_complete(&state);
             saw_truncated |= !complete;
-            if complete && chat_controls(&controls) {
+            if chat_controls(&controls) && (complete || composer(&state).is_some()) {
                 return Ok(state);
             }
             if !complete
@@ -405,17 +458,52 @@ impl Desktop<'_> {
         )))
     }
 
+    async fn wait_for_new_chat(&self) -> CoreResult<Value> {
+        let mut last = String::new();
+        for _ in 0..4 {
+            let state = self.snapshot_query(Some("AXButton")).await?;
+            let controls = nodes(&state);
+            if is_new_chat_ready(&state, &controls) {
+                return Ok(state);
+            }
+            last = describe(&state, &controls);
+            sleep(Duration::from_millis(250)).await;
+        }
+        Err(failure(&format!(
+            "Gemini の新規チャット画面を確認できません（最後の画面: {last}）"
+        )))
+    }
+
+    async fn press_key(&self, key: &str) -> CoreResult<()> {
+        self.action("pressKey", json!({"key": key})).await
+    }
+
     async fn sidebar(&self, open: bool) -> CoreResult<Value> {
         let state = self.snapshot().await?;
         let controls = nodes(&state);
         if button(&controls, "sidebar_header_search").is_some() == open {
             return Ok(state);
         }
-        let toggle = button(&controls, "sidebar_toggle")
-            .ok_or_else(|| failure("サイドバーを操作できません"))?;
-        self.press_node(toggle).await?;
-        self.wait_for(|controls| button(controls, "sidebar_header_search").is_some() == open)
-            .await
+        if let Some(toggle) = button(&controls, "sidebar_toggle") {
+            self.press_node(toggle).await?;
+            return self
+                .wait_for(|controls| button(controls, "sidebar_header_search").is_some() == open)
+                .await;
+        }
+        if !snapshot_complete(&state) {
+            for key in ["Control+Command+s", "Command+Option+s"] {
+                if self.press_key(key).await.is_ok()
+                    && let Ok(next) = self
+                        .wait_for(|controls| {
+                            button(controls, "sidebar_header_search").is_some() == open
+                        })
+                        .await
+                {
+                    return Ok(next);
+                }
+            }
+        }
+        Err(failure("サイドバーを操作できません"))
     }
 
     async fn choose_model(&self, model: &str, effort: &str) -> CoreResult<()> {
@@ -551,6 +639,36 @@ fn button<'a>(nodes: &[&'a Value], id: &str) -> Option<&'a Value> {
     nodes.iter().copied().find(|node| {
         node["role"] == "AXButton" && node["identifier"] == id && has_state(node, "enabled")
     })
+}
+
+fn new_chat_button<'a>(nodes: &[&'a Value]) -> Option<&'a Value> {
+    if let Some(found) = button(nodes, "newChat_button") {
+        return Some(found);
+    }
+    nodes.iter().copied().find(|node| {
+        node["role"] == "AXButton"
+            && has_state(node, "enabled")
+            && [node["description"].as_str(), node["title"].as_str()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .any(|label| {
+                    matches!(label, "新しいチャット" | "チャットを新規作成")
+                        || label.eq_ignore_ascii_case("new chat")
+                        || label.eq_ignore_ascii_case("start new chat")
+                })
+    })
+}
+
+fn has_conversation_content(nodes: &[&Value]) -> bool {
+    nodes
+        .iter()
+        .any(|node| matches!(node["role"].as_str(), Some("AXHeading" | "AXRow")))
+}
+
+fn is_new_chat_ready(state: &Value, nodes: &[&Value]) -> bool {
+    button(nodes, "tempChat_button").is_some()
+        || (snapshot_complete(state) && chat_controls(nodes) && !has_conversation_content(nodes))
 }
 
 fn snapshot_complete(state: &Value) -> bool {
@@ -781,15 +899,7 @@ fn selected_conversation<'a>(nodes: &[&'a Value]) -> Option<&'a str> {
         .and_then(|node| node["identifier"].as_str())
 }
 
-async fn empty_composer(desktop: &Desktop<'_>) -> CoreResult<u64> {
-    if button(
-        &nodes(&desktop.snapshot_query(Some("stop_button")).await?),
-        "stop_button",
-    )
-    .is_some()
-    {
-        return Err(failure("別の回答を生成中です"));
-    }
+async fn composer_without_foreign_draft(desktop: &Desktop<'_>) -> CoreResult<u64> {
     let state = desktop.snapshot_query(Some("AXTextArea")).await?;
     let field = composer(&state).ok_or_else(|| {
         failure(&format!(
@@ -819,6 +929,18 @@ async fn empty_composer(desktop: &Desktop<'_>) -> CoreResult<u64> {
     index(field)
 }
 
+async fn empty_composer(desktop: &Desktop<'_>) -> CoreResult<u64> {
+    if button(
+        &nodes(&desktop.snapshot_query(Some("stop_button")).await?),
+        "stop_button",
+    )
+    .is_some()
+    {
+        return Err(failure("別の回答を生成中です"));
+    }
+    composer_without_foreign_draft(desktop).await
+}
+
 fn prompt_count(controls: &[&Value], prompt: &str) -> usize {
     controls
         .iter()
@@ -837,7 +959,7 @@ async fn send(
     // An open history sidebar makes SwiftCUA's snapshot hit its deadline before the
     // chat pane (122 nodes, truncated, no composer; closed: 47 nodes in 0.2 s).
     desktop.sidebar(false).await?;
-    empty_composer(desktop).await?;
+    composer_without_foreign_draft(desktop).await?;
     if let Some(conversation) = resume {
         let sidebar = desktop.sidebar(true).await?;
         let rows = nodes(&sidebar);
@@ -852,13 +974,28 @@ async fn send(
     } else {
         let current = desktop.sidebar(false).await?;
         let controls = nodes(&current);
-        if button(&controls, "tempChat_button").is_none() {
-            let new = button(&controls, "newChat_button")
-                .ok_or_else(|| failure("新規チャットのボタンが見つかりません"))?;
-            desktop.press_node(new).await?;
-            desktop
-                .wait_for(|controls| button(controls, "tempChat_button").is_some())
-                .await?;
+        if !is_new_chat_ready(&current, &controls) {
+            if let Some(new) = new_chat_button(&controls) {
+                desktop.press_node(new).await?;
+            } else if let Ok(sidebar) = desktop.sidebar(true).await {
+                let sidebar_controls = nodes(&sidebar);
+                let new = new_chat_button(&sidebar_controls);
+                if let Some(new) = new {
+                    desktop.press_node(new).await?;
+                } else {
+                    let queried = desktop.snapshot_query(Some("AXButton")).await?;
+                    let queried_controls = nodes(&queried);
+                    let new = new_chat_button(&queried_controls)
+                        .ok_or_else(|| failure("新規チャットのボタンが見つかりません"))?;
+                    desktop.press_node(new).await?;
+                }
+                desktop.sidebar(false).await?;
+            } else if !snapshot_complete(&current) {
+                desktop.press_key("Command+n").await?;
+            } else {
+                return Err(failure("新規チャットのボタンが見つかりません"));
+            }
+            desktop.wait_for_new_chat().await?;
         }
     }
     desktop.choose_model(model, effort).await?;
@@ -1140,6 +1277,118 @@ mod tests {
         assert!(effort_option(&refs, "low").is_some());
         assert!(effort_option(&refs, "standard").is_some());
         assert!(effort_option(&refs, "high").is_some());
+    }
+
+    #[test]
+    fn new_chat_button_matches_identifier_and_localized_labels() {
+        let by_id =
+            json!({"role": "AXButton", "identifier": "newChat_button", "states": ["enabled"]});
+        let by_ja =
+            json!({"role": "AXButton", "description": "新しいチャット", "states": ["enabled"]});
+        let by_ja_alt =
+            json!({"role": "AXButton", "description": "チャットを新規作成", "states": ["enabled"]});
+        let by_en = json!({"role": "AXButton", "title": " New Chat ", "states": ["enabled"]});
+        let by_en_alt =
+            json!({"role": "AXButton", "description": "Start new chat", "states": ["enabled"]});
+        let disabled =
+            json!({"role": "AXButton", "description": "新しいチャット", "states": ["disabled"]});
+        assert_eq!(new_chat_button(&[&by_ja, &by_id]), Some(&by_id));
+        assert_eq!(new_chat_button(&[&disabled, &by_ja]), Some(&by_ja));
+        assert_eq!(new_chat_button(&[&by_ja_alt]), Some(&by_ja_alt));
+        assert_eq!(new_chat_button(&[&by_en]), Some(&by_en));
+        assert_eq!(new_chat_button(&[&by_en_alt]), Some(&by_en_alt));
+        assert_eq!(new_chat_button(&[&disabled]), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ask_direct_opens_sidebar_to_press_new_chat_when_toolbar_button_is_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gemini-cua-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("cua.py");
+        let state_file = bin.with_extension("json");
+        std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &state_file,
+            json!({
+                "scenario":"sidebar_new_chat","busy":1,"sidebar":false,"chat":0,"draft":"",
+                "sent":"previous question","menu":false,"retried":true,"model":"hydrogen",
+                "conversations":[["previous question"]],"submitted":[]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resp = ask_direct(GeminiCliRequest {
+            cua_bin: &bin,
+            prompt: "1+1",
+            model: Some("hydrogen"),
+            effort: Some("high"),
+            conversation: None,
+        })
+        .await
+        .unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(persisted["submitted"], json!(["1+1"]));
+        assert_eq!(persisted["chat"], 1);
+        assert_eq!(resp.conversation, "sidebar.conversation.1");
+        assert!(resp.answer.contains("回答"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ask_direct_recovers_from_truncated_long_conversation_when_toolbar_is_cut_off() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gemini-cua-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("cua.py");
+        let state_file = bin.with_extension("json");
+        std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &state_file,
+            json!({
+                "scenario":"truncated_long_chat","busy":1,"sidebar":false,"chat":0,"draft":"",
+                "sent":"previous long chat","menu":false,"retried":true,"model":"hydrogen",
+                "generating_chat0":true,
+                "conversations":[["previous long chat"]],"submitted":[]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resp = ask_direct(GeminiCliRequest {
+            cua_bin: &bin,
+            prompt: "1+1",
+            model: Some("hydrogen"),
+            effort: Some("high"),
+            conversation: None,
+        })
+        .await
+        .unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(persisted["submitted"], json!(["1+1"]));
+        assert_eq!(persisted["chat"], 1);
+        assert_eq!(resp.conversation, "sidebar.conversation.1");
+        assert!(resp.answer.contains("回答"));
+    }
+
+    #[tokio::test]
+    async fn ask_direct_rejects_invalid_model() {
+        let err = ask_direct(GeminiCliRequest {
+            cua_bin: Path::new("/nonexistent/cua"),
+            prompt: "hello",
+            model: Some("unknown"),
+            effort: None,
+            conversation: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidArgument(_)));
     }
 
     #[test]
