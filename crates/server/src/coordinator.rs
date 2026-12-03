@@ -280,7 +280,7 @@ impl RunCoordinator {
         }))
     }
 
-    /// Points the pre-resume session check and the Codex usage reads at another home directory.
+    /// Spawns the unified wake scheduler, skipping threads with pending orphan cleanup.
     pub(crate) fn spawn_wake_scheduler(&self) -> tokio::task::JoinHandle<()> {
         let coord = self.clone();
         self.0.scheduler.clone().spawn(move |tick| {
