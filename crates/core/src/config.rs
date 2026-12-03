@@ -110,7 +110,6 @@ pub struct RuntimeSettings {
     pub fallback_models: Vec<ModelSelection>,
     pub verify_max_auto_fixes: u32,
     pub auto_compact_enabled: bool,
-    #[serde(default)]
     pub harness_policy: HarnessPolicy,
 }
 
@@ -131,6 +130,7 @@ impl Default for RuntimeSettings {
 
 /// Partial update payload for `RuntimeSettings`. Only `Some(...)` fields are modified.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelSelection>,
@@ -223,23 +223,9 @@ pub struct ServerConfig {
     pub auth: AuthConfig,
     pub providers: ProviderBinaryConfig,
     pub storage: StorageConfig,
-    pub default_model: ModelSelection,
-    pub follow_up_behavior: FollowUpBehavior,
-    pub auto_resume_limited_threads: bool,
-    pub rate_limit_max_retries: u32,
     pub enabled_providers: Vec<ProviderId>,
-    /// Ordered fallback models to try after a hard rate limit or quota exhaustion.
-    #[serde(default)]
-    pub fallback_models: Vec<ModelSelection>,
-    /// Maximum automatic fix attempts when a project's verify command fails.
-    #[serde(default = "default_verify_max_auto_fixes")]
-    pub verify_max_auto_fixes: u32,
-    /// Opt-in automatic context compaction before turns when utilization and economics qualify.
-    #[serde(default)]
-    pub auto_compact_enabled: bool,
-    /// Dual-harness policy (`auto`, `freehand`, or `standard`).
-    #[serde(default)]
-    pub harness_policy: HarnessPolicy,
+    #[serde(flatten)]
+    pub runtime: RuntimeSettings,
     /// Opt-in SwiftCUA macOS Computer Use MCP injection (`cua mcp`) for supported providers.
     #[serde(default)]
     pub computer_use_enabled: bool,
@@ -261,15 +247,8 @@ impl Default for ServerConfig {
             auth: AuthConfig::LocalOnly,
             providers: ProviderBinaryConfig::default(),
             storage: StorageConfig::default(),
-            default_model: ModelSelection::default(),
-            follow_up_behavior: FollowUpBehavior::Steer,
-            auto_resume_limited_threads: true,
-            rate_limit_max_retries: 2,
             enabled_providers: vec![ProviderId::Claude, ProviderId::Codex, ProviderId::OpenCode],
-            fallback_models: Vec::new(),
-            verify_max_auto_fixes: default_verify_max_auto_fixes(),
-            auto_compact_enabled: false,
-            harness_policy: HarnessPolicy::Auto,
+            runtime: RuntimeSettings::default(),
             computer_use_enabled: false,
             task_board_helper: None,
         }
@@ -294,27 +273,11 @@ impl ServerConfig {
     }
 
     pub fn runtime_settings(&self) -> RuntimeSettings {
-        RuntimeSettings {
-            default_model: self.default_model.clone(),
-            follow_up_behavior: self.follow_up_behavior,
-            auto_resume_limited_threads: self.auto_resume_limited_threads,
-            rate_limit_max_retries: self.rate_limit_max_retries,
-            fallback_models: self.fallback_models.clone(),
-            verify_max_auto_fixes: self.verify_max_auto_fixes,
-            auto_compact_enabled: self.auto_compact_enabled,
-            harness_policy: self.harness_policy,
-        }
+        self.runtime.clone()
     }
 
     pub fn apply_runtime_settings(&mut self, s: &RuntimeSettings) {
-        self.default_model = s.default_model.clone();
-        self.follow_up_behavior = s.follow_up_behavior;
-        self.auto_resume_limited_threads = s.auto_resume_limited_threads;
-        self.rate_limit_max_retries = s.rate_limit_max_retries;
-        self.fallback_models = s.fallback_models.clone();
-        self.verify_max_auto_fixes = s.verify_max_auto_fixes;
-        self.auto_compact_enabled = s.auto_compact_enabled;
-        self.harness_policy = s.harness_policy;
+        self.runtime = s.clone();
     }
 
     pub fn resolved_cua_bin(&self) -> Option<PathBuf> {
@@ -332,24 +295,7 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let validate_provider = |provider: &ProviderId| {
-            if let ProviderId::Unknown(value) = provider
-                && value != "antigravity"
-            {
-                return Err(ConfigError::InvalidRuntimeSetting {
-                    field: "provider",
-                    reason: format!("unknown provider '{value}'"),
-                });
-            }
-            Ok(())
-        };
-        validate_provider(&self.default_model.provider)?;
-        for provider in &self.enabled_providers {
-            validate_provider(provider)?;
-        }
-        for selection in &self.fallback_models {
-            validate_provider(&selection.provider)?;
-        }
+        self.runtime.validate()?;
         match &self.auth {
             AuthConfig::LocalOnly => {
                 if !self.is_loopback_host() {
@@ -462,45 +408,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removed_provider_and_legacy_settings_decode_as_unknown_and_are_ignored() {
-        let selection: ModelSelection =
-            serde_json::from_str(r#"{"provider":"antigravity","model":"legacy-model"}"#).unwrap();
-        assert_eq!(
-            selection.provider,
-            ProviderId::Unknown("antigravity".into())
-        );
-        assert_eq!(selection.provider.as_str(), "antigravity");
-
-        let patch: RuntimeSettingsPatch = serde_json::from_str(
-            r#"{"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,
-        )
-        .unwrap();
-        assert_eq!(patch, RuntimeSettingsPatch::default());
-    }
-
-    #[test]
-    fn config_rejects_unknown_providers_but_accepts_legacy_antigravity() {
-        let config = ServerConfig {
-            enabled_providers: vec![ProviderId::Unknown("future-provider".into())],
-            ..ServerConfig::default()
-        };
+    fn removed_provider_and_unknown_patch_fields_are_rejected() {
         assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("unknown provider")
+            serde_json::from_str::<ModelSelection>(
+                r#"{"provider":"antigravity","model":"legacy-model"}"#,
+            )
+            .is_err()
         );
-
-        let legacy_config = ServerConfig {
-            enabled_providers: vec![ProviderId::Unknown("antigravity".into())],
-            default_model: ModelSelection {
-                provider: ProviderId::Unknown("antigravity".into()),
-                ..ModelSelection::default()
-            },
-            ..ServerConfig::default()
-        };
-        assert!(legacy_config.validate().is_ok());
+        assert!(
+            serde_json::from_str::<RuntimeSettingsPatch>(
+                r#"{"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -578,14 +498,14 @@ mod tests {
         obj.remove("verify_max_auto_fixes");
 
         let parsed: ServerConfig = serde_json::from_value(json).unwrap();
-        assert!(parsed.fallback_models.is_empty());
-        assert_eq!(parsed.verify_max_auto_fixes, 2);
+        assert!(parsed.runtime.fallback_models.is_empty());
+        assert_eq!(parsed.runtime.verify_max_auto_fixes, 2);
 
         let defaults = ServerConfig::default();
-        assert!(defaults.fallback_models.is_empty());
-        assert_eq!(defaults.verify_max_auto_fixes, 2);
-        assert!(!defaults.auto_compact_enabled);
-        assert!(!parsed.auto_compact_enabled);
+        assert!(defaults.runtime.fallback_models.is_empty());
+        assert_eq!(defaults.runtime.verify_max_auto_fixes, 2);
+        assert!(!defaults.runtime.auto_compact_enabled);
+        assert!(!parsed.runtime.auto_compact_enabled);
     }
 
     #[test]
