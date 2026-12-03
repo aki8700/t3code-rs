@@ -12,11 +12,10 @@ pub enum ProviderId {
     Antigravity,
     GeminiApp,
     Mock,
-    Unknown(String),
 }
 
 impl ProviderId {
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -24,11 +23,10 @@ impl ProviderId {
             Self::Antigravity => "antigravity",
             Self::GeminiApp => "gemini-app",
             Self::Mock => "mock",
-            Self::Unknown(value) => value,
         }
     }
 
-    pub fn display_name(&self) -> &'static str {
+    pub const fn display_name(&self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
@@ -36,7 +34,30 @@ impl ProviderId {
             Self::Antigravity => "Antigravity",
             Self::GeminiApp => "Gemini for Mac",
             Self::Mock => "Mock (Test)",
-            Self::Unknown(_) => "Unknown provider",
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ProviderId {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "opencode" => Ok(Self::OpenCode),
+            "antigravity" => Ok(Self::Antigravity),
+            "gemini-app" => Ok(Self::GeminiApp),
+            "mock" => Ok(Self::Mock),
+            _ => Err(crate::CoreError::InvalidArgument(format!(
+                "unknown provider '{s}'"
+            ))),
         }
     }
 }
@@ -46,10 +67,7 @@ impl Serialize for ProviderId {
     where
         S: Serializer,
     {
-        serializer.serialize_str(match self {
-            Self::OpenCode => "open-code",
-            _ => self.as_str(),
-        })
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -59,57 +77,9 @@ impl<'de> Deserialize<'de> for ProviderId {
         D: Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        Ok(match value.as_str() {
-            "claude" => Self::Claude,
-            "codex" => Self::Codex,
-            "opencode" => Self::OpenCode,
-            "open-code" => Self::OpenCode,
-            "antigravity" => Self::Antigravity,
-            "gemini-app" => Self::GeminiApp,
-            "mock" => Self::Mock,
-            _ => Self::Unknown(value),
-        })
-    }
-}
-
-/// Provider identifier accepted from new external inputs. Persisted [`ProviderId`] values stay
-/// permissive so data written by removed or newer versions can still be read and saved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct ProviderInput(ProviderId);
-
-impl ProviderInput {
-    pub fn into_provider_id(self) -> ProviderId {
-        self.0
-    }
-}
-
-impl From<ProviderInput> for ProviderId {
-    fn from(value: ProviderInput) -> Self {
-        value.into_provider_id()
-    }
-}
-
-impl<'de> Deserialize<'de> for ProviderInput {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        let provider = match value.as_str() {
-            "claude" => ProviderId::Claude,
-            "codex" => ProviderId::Codex,
-            "opencode" | "open-code" => ProviderId::OpenCode,
-            "antigravity" => ProviderId::Antigravity,
-            "gemini-app" => ProviderId::GeminiApp,
-            "mock" => ProviderId::Mock,
-            _ => {
-                return Err(serde::de::Error::custom(format!(
-                    "unknown provider '{value}'"
-                )));
-            }
-        };
-        Ok(Self(provider))
+        value
+            .parse::<Self>()
+            .map_err(|_| serde::de::Error::custom(format!("unknown provider '{value}'")))
     }
 }
 
@@ -144,43 +114,6 @@ pub struct ModelSelection {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelSelectionInput {
-    pub provider: ProviderInput,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-}
-
-impl From<ModelSelectionInput> for ModelSelection {
-    fn from(value: ModelSelectionInput) -> Self {
-        Self {
-            provider: value.provider.into(),
-            model: value.model,
-            effort: value.effort,
-            agent: value.agent,
-        }
-    }
-}
-
-pub fn deserialize_model_selection_input<'de, D>(
-    deserializer: D,
-) -> Result<Option<ModelSelection>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<ModelSelectionInput>::deserialize(deserializer).map(|value| value.map(Into::into))
-}
-
-pub fn deserialize_provider_input<'de, D>(deserializer: D) -> Result<ProviderId, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    ProviderInput::deserialize(deserializer).map(Into::into)
 }
 
 impl Default for ModelSelection {
@@ -283,6 +216,175 @@ pub enum RunStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+/// Token usage metrics collected for a single run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+/// Terminal outcome for a finished run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum RunOutcome {
+    Completed,
+    Failed { message: String },
+    Cancelled,
+}
+
+/// Unified lifecycle phase for a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "kebab-case")]
+pub enum RunPhase {
+    Queued,
+    Running,
+    WaitingApproval,
+    RateLimited,
+    Terminal(RunOutcome),
+}
+
+impl RunPhase {
+    pub fn from_status(status: RunStatus, error_message: Option<String>) -> Self {
+        match status {
+            RunStatus::Queued => Self::Queued,
+            RunStatus::Running => Self::Running,
+            RunStatus::RateLimited => Self::RateLimited,
+            RunStatus::Completed => Self::Terminal(RunOutcome::Completed),
+            RunStatus::Failed => Self::Terminal(RunOutcome::Failed {
+                message: error_message.unwrap_or_default(),
+            }),
+            RunStatus::Cancelled => Self::Terminal(RunOutcome::Cancelled),
+        }
+    }
+
+    pub fn to_status(&self) -> RunStatus {
+        match self {
+            Self::Queued => RunStatus::Queued,
+            Self::Running | Self::WaitingApproval => RunStatus::Running,
+            Self::RateLimited => RunStatus::RateLimited,
+            Self::Terminal(RunOutcome::Completed) => RunStatus::Completed,
+            Self::Terminal(RunOutcome::Failed { .. }) => RunStatus::Failed,
+            Self::Terminal(RunOutcome::Cancelled) => RunStatus::Cancelled,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal(_))
+    }
+
+    pub fn can_transition(&self, next: &Self) -> bool {
+        matches!(
+            (self, next),
+            (
+                Self::Queued,
+                Self::Running | Self::Terminal(RunOutcome::Cancelled | RunOutcome::Failed { .. }),
+            ) | (
+                Self::Running,
+                Self::WaitingApproval | Self::RateLimited | Self::Terminal(_),
+            ) | (
+                Self::WaitingApproval,
+                Self::Running | Self::Terminal(RunOutcome::Cancelled | RunOutcome::Failed { .. }),
+            ) | (
+                Self::RateLimited,
+                Self::Queued | Self::Running | Self::Terminal(_),
+            )
+        )
+    }
+}
+
+/// What initiated a queued or active run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTrigger {
+    #[default]
+    UserMessage,
+    Steer,
+    SwarmWake,
+    QuotaResume,
+    VerifyAutoFix,
+    Routine,
+    Delegated,
+    Compact,
+}
+
+impl RunTrigger {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserMessage => "user_message",
+            Self::Steer => "steer",
+            Self::SwarmWake => "swarm_wake",
+            Self::QuotaResume => "quota_resume",
+            Self::VerifyAutoFix => "verify_auto_fix",
+            Self::Routine => "routine",
+            Self::Delegated => "delegated",
+            Self::Compact => "compact",
+        }
+    }
+}
+
+impl std::fmt::Display for RunTrigger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RunTrigger {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "user_message" => Ok(Self::UserMessage),
+            "steer" => Ok(Self::Steer),
+            "swarm_wake" => Ok(Self::SwarmWake),
+            "quota_resume" => Ok(Self::QuotaResume),
+            "verify_auto_fix" => Ok(Self::VerifyAutoFix),
+            "routine" => Ok(Self::Routine),
+            "delegated" => Ok(Self::Delegated),
+            "compact" => Ok(Self::Compact),
+            _ => Err(crate::CoreError::InvalidArgument(format!(
+                "unknown run trigger '{s}'"
+            ))),
+        }
+    }
+}
+
+/// Persisted provider/model rate-limit hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHold {
+    pub scope_key: String,
+    pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub until: DateTime<Utc>,
+    pub reason: String,
+}
+
+/// Persisted execution record for a scheduled or manually triggered routine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineRunRecord {
+    pub id: Uuid,
+    pub routine_id: String,
+    pub trigger_source: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -944,7 +1046,6 @@ pub enum McpToolProfile {
     #[default]
     Base,
     Worker,
-    #[serde(alias = "full")]
     Orchestrator,
 }
 
@@ -1057,52 +1158,62 @@ mod tests {
     }
 
     #[test]
-    fn provider_id_serialization() {
+    fn provider_id_serialization_is_canonical_and_strict() {
         assert_eq!(
             serde_json::to_string(&ProviderId::OpenCode).unwrap(),
-            "\"open-code\""
+            "\"opencode\""
         );
         assert_eq!(ProviderId::OpenCode.as_str(), "opencode");
+        assert_eq!(
+            serde_json::from_str::<ProviderId>("\"opencode\"").unwrap(),
+            ProviderId::OpenCode
+        );
         assert_eq!(
             serde_json::to_string(&ProviderId::Antigravity).unwrap(),
             "\"antigravity\""
         );
-    }
-
-    #[test]
-    fn unknown_provider_roundtrip_preserves_original_value() {
-        let provider: ProviderId = serde_json::from_str("\"future-provider\"").unwrap();
         assert_eq!(
-            serde_json::to_string(&provider).unwrap(),
-            "\"future-provider\""
-        );
-    }
-
-    #[test]
-    fn provider_input_accepts_supported_values_and_rejects_unknown_values() {
-        assert_eq!(
-            serde_json::from_str::<ProviderInput>("\"open-code\"")
-                .unwrap()
-                .into_provider_id(),
-            ProviderId::OpenCode
-        );
-        assert_eq!(
-            serde_json::from_str::<ProviderInput>("\"antigravity\"")
-                .unwrap()
-                .into_provider_id(),
+            serde_json::from_str::<ProviderId>("\"antigravity\"").unwrap(),
             ProviderId::Antigravity
         );
-        let error = serde_json::from_str::<ProviderInput>("\"future-provider\"")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("unknown provider 'future-provider'"));
+        for rejected in ["\"open-code\"", "\"future-provider\""] {
+            let err = serde_json::from_str::<ProviderId>(rejected)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unknown provider"),
+                "unexpected error for {rejected}: {err}"
+            );
+        }
     }
 
     #[test]
-    fn model_selection_input_rejects_unknown_provider_without_changing_stored_type() {
-        let json = r#"{"provider":"future-provider","model":"future-model"}"#;
-        assert!(serde_json::from_str::<ModelSelectionInput>(json).is_err());
-        assert!(serde_json::from_str::<ModelSelection>(json).is_ok());
+    fn run_phase_transitions_and_run_trigger_roundtrip() {
+        assert!(RunPhase::Queued.can_transition(&RunPhase::Running));
+        assert!(RunPhase::Queued.can_transition(&RunPhase::Terminal(RunOutcome::Cancelled)));
+        assert!(!RunPhase::Queued.can_transition(&RunPhase::Terminal(RunOutcome::Completed)));
+        assert!(RunPhase::Running.can_transition(&RunPhase::WaitingApproval));
+        assert!(RunPhase::Running.can_transition(&RunPhase::RateLimited));
+        assert!(RunPhase::Running.can_transition(&RunPhase::Terminal(RunOutcome::Completed)));
+        assert!(RunPhase::WaitingApproval.can_transition(&RunPhase::Running));
+        assert!(RunPhase::RateLimited.can_transition(&RunPhase::Queued));
+        assert!(!RunPhase::Terminal(RunOutcome::Completed).can_transition(&RunPhase::Running));
+        assert!(RunPhase::Terminal(RunOutcome::Completed).is_terminal());
+
+        for trigger in [
+            RunTrigger::UserMessage,
+            RunTrigger::Steer,
+            RunTrigger::SwarmWake,
+            RunTrigger::QuotaResume,
+            RunTrigger::VerifyAutoFix,
+            RunTrigger::Routine,
+            RunTrigger::Delegated,
+            RunTrigger::Compact,
+        ] {
+            let json = serde_json::to_string(&trigger).unwrap();
+            assert_eq!(serde_json::from_str::<RunTrigger>(&json).unwrap(), trigger);
+            assert_eq!(trigger.as_str().parse::<RunTrigger>().unwrap(), trigger);
+        }
     }
 
     #[test]
@@ -1191,10 +1302,7 @@ mod tests {
         assert!(McpToolProfile::Base.allows_tool("code_grep"));
         assert!(McpToolProfile::Orchestrator.allows_tool("compaction_econ"));
 
-        assert_eq!(
-            serde_json::from_str::<McpToolProfile>("\"full\"").unwrap(),
-            McpToolProfile::Orchestrator
-        );
+        assert!(serde_json::from_str::<McpToolProfile>("\"full\"").is_err());
         assert_eq!(
             serde_json::to_string(&McpToolProfile::Orchestrator).unwrap(),
             "\"orchestrator\""
@@ -1503,7 +1611,7 @@ impl SwarmWorkerRole {
 pub struct SwarmWorkerSpec {
     pub name: String,
     pub brief: String,
-    pub provider: Option<ProviderInput>,
+    pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub effort: Option<String>,
     #[serde(default)]
