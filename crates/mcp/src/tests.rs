@@ -68,6 +68,7 @@ impl OrchestratorBackend for StubBackend {
         }
         Ok(DiffSummary {
             workspace_path: PathBuf::from(format!("/tmp/{caller_id}")),
+            git_managed: true,
             branch: Some(format!("t3rs/{child_thread_id}")),
             clean: false,
             total_additions: 3,

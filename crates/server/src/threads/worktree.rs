@@ -58,7 +58,20 @@ impl RunCoordinator {
 
     pub async fn diff(&self, id: Uuid, ignore_whitespace: bool) -> CoreResult<DiffSummary> {
         let thread = self.0.store.get_thread(id).await?;
-        GitManager::diff_summary(&self.workspace(&thread).await?, ignore_whitespace).await
+        let workspace = self.workspace(&thread).await?;
+        if !GitManager::has_git_metadata(&workspace).await {
+            return Ok(DiffSummary {
+                workspace_path: workspace,
+                git_managed: false,
+                branch: None,
+                clean: true,
+                total_additions: 0,
+                total_deletions: 0,
+                files: Vec::new(),
+                risk: None,
+            });
+        }
+        GitManager::diff_summary(&workspace, ignore_whitespace).await
     }
 
     pub async fn child_worktree_diff(
