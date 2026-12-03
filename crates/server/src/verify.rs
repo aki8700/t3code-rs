@@ -167,14 +167,13 @@ fn pick_headline(text: &str) -> Option<String> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    if non_empty.is_empty() {
-        return None;
-    }
     let priority = non_empty
         .iter()
         .find(|line| is_diagnostic_anchor_line(line));
-    let chosen = priority.copied().or_else(|| non_empty.last().copied())?;
-    Some(chosen.to_owned())
+    priority
+        .or_else(|| non_empty.last())
+        .copied()
+        .map(str::to_owned)
 }
 
 fn is_diagnostic_anchor_line(line: &str) -> bool {
@@ -344,29 +343,18 @@ pub(crate) fn record_dead_end(
     dead_ends
 }
 
-pub(crate) struct FixPromptContext<'a> {
-    pub(crate) command: &'a str,
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) timed_out: bool,
-    pub(crate) summary: &'a str,
-    pub(crate) redacted_tail: &'a str,
-    pub(crate) next_attempt: u8,
-    pub(crate) max_attempts: u8,
-    pub(crate) dead_ends: &'a [VerifyDeadEnd],
-}
-
 /// Builds a structured `EXPECTED vs SAW` + `DEAD ENDS` repair prompt for the next loop attempt.
-pub(crate) fn build_fix_prompt(ctx: &FixPromptContext<'_>) -> String {
-    let FixPromptContext {
-        command,
-        exit_code,
-        timed_out,
-        summary,
-        redacted_tail,
-        next_attempt,
-        max_attempts,
-        dead_ends,
-    } = *ctx;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_fix_prompt(
+    command: &str,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    summary: &str,
+    redacted_tail: &str,
+    next_attempt: u8,
+    max_attempts: u8,
+    dead_ends: &[VerifyDeadEnd],
+) -> String {
     let mut prompt = format!(
         "The project verify command (`{command}`) failed. Fix the root cause so the verify command exits 0 cleanly.\n\n\
 ATTEMPT   {next_attempt}/{max_attempts}\n\
@@ -466,16 +454,16 @@ mod tests {
             timed_out: false,
             summary: "exit 1: assertion failed".into(),
         }];
-        let prompt = build_fix_prompt(&FixPromptContext {
-            command: "cargo test",
-            exit_code: Some(101),
-            timed_out: false,
-            summary: "exit 101: error[E0308]: mismatched types",
-            redacted_tail: "error[E0308]: mismatched types",
-            next_attempt: 2,
-            max_attempts: 3,
-            dead_ends: &dead_ends,
-        });
+        let prompt = build_fix_prompt(
+            "cargo test",
+            Some(101),
+            false,
+            "exit 101: error[E0308]: mismatched types",
+            "error[E0308]: mismatched types",
+            2,
+            3,
+            &dead_ends,
+        );
         assert!(prompt.contains("verify command"));
         assert!(prompt.contains("ATTEMPT   2/3"));
         assert!(prompt.contains("EXPECTED  exit_code=0, timed_out=false"));
