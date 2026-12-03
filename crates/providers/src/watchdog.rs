@@ -1,8 +1,9 @@
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use t3_core::normalize_failure_output;
 use t3_core::types::{McpToolProfile, TurnItemKind};
+use tokio::time::Instant;
 
 const WINDOW_BYTES: usize = 8 * 1024;
 const MIN_PERIOD: usize = 48;
@@ -34,7 +35,21 @@ const WORKER_HARD_WALL_SECS: u64 = 1_200;
 pub(crate) enum BudgetAction {
     None,
     Warn(String),
+    FinalWarn(String),
     Stop(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarningStage {
+    Pending,
+    Early,
+    Final,
+}
+
+/// Returns the effective tool-call and active wall-clock hard limits for a Worker turn.
+pub fn worker_turn_limits(lookup: impl Fn(&str) -> Option<String>) -> (usize, Duration) {
+    let watchdog = TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, lookup);
+    (watchdog.hard_tool_calls, watchdog.hard_wall)
 }
 
 /// Per-turn tool, uncached-token, and active wall-clock budget guard.
@@ -43,14 +58,15 @@ pub(crate) enum BudgetAction {
 /// a spend cap. A single large response can overshoot before stopping, and providers that
 /// do not emit `usage` events rely on the tool-call and wall-clock limits plus loop/failure
 /// watchdogs. Wall-clock tracking excludes time spent waiting on user approvals.
-/// Soft limits emit one warning and let the turn continue; hard limits stop the turn
-/// without discarding worktree changes so the worker can resume with a narrower brief or
-/// raised `T3_WORKER_HARD_*` environment overrides.
+/// Soft limits warn once per resource. Tool and wall budgets can warn again near their
+/// hard limits. A hard stop preserves worktree changes for a later turn.
 #[derive(Debug, Clone)]
 pub(crate) struct TurnBudgetWatchdog {
     tool_calls: usize,
     total_tokens: u64,
-    warned: bool,
+    tool_warning: WarningStage,
+    wall_warning: WarningStage,
+    warned_tokens: bool,
     soft_tool_calls: usize,
     hard_tool_calls: usize,
     soft_tokens: u64,
@@ -143,7 +159,9 @@ impl TurnBudgetWatchdog {
         Self {
             tool_calls: 0,
             total_tokens: 0,
-            warned: false,
+            tool_warning: WarningStage::Pending,
+            wall_warning: WarningStage::Pending,
+            warned_tokens: false,
             soft_tool_calls,
             hard_tool_calls,
             soft_tokens,
@@ -166,7 +184,9 @@ impl TurnBudgetWatchdog {
         Self {
             tool_calls: 0,
             total_tokens: 0,
-            warned: false,
+            tool_warning: WarningStage::Pending,
+            wall_warning: WarningStage::Pending,
+            warned_tokens: false,
             soft_tool_calls,
             hard_tool_calls,
             soft_tokens,
@@ -188,7 +208,9 @@ impl TurnBudgetWatchdog {
         Self {
             tool_calls: 0,
             total_tokens: 0,
-            warned: false,
+            tool_warning: WarningStage::Pending,
+            wall_warning: WarningStage::Pending,
+            warned_tokens: false,
             soft_tool_calls: DEFAULT_SOFT_TOOL_BUDGET,
             hard_tool_calls: DEFAULT_HARD_TOOL_BUDGET,
             soft_tokens: DEFAULT_SOFT_TOKEN_BUDGET,
@@ -240,8 +262,16 @@ impl TurnBudgetWatchdog {
                 self.hard_wall.as_secs()
             ));
         }
-        if elapsed >= self.soft_wall && !self.warned {
-            self.warned = true;
+        if self.wall_warning != WarningStage::Final && elapsed >= self.final_wall_threshold() {
+            self.wall_warning = WarningStage::Final;
+            return BudgetAction::FinalWarn(format!(
+                "[automatic notice] Turn budget final warning: {}s of {}s active wall-clock budget used. Report your current progress and end this turn now.",
+                elapsed.as_secs(),
+                self.hard_wall.as_secs()
+            ));
+        }
+        if self.wall_warning == WarningStage::Pending && elapsed >= self.soft_wall {
+            self.wall_warning = WarningStage::Early;
             return BudgetAction::Warn(format!(
                 "[automatic notice] Turn budget warning: {}s of {}s soft wall-clock budget used (hard stop at {}s; approval wait excluded). Report intermediate progress and wrap up or switch strategy before the hard stop.",
                 elapsed.as_secs(),
@@ -252,6 +282,20 @@ impl TurnBudgetWatchdog {
         BudgetAction::None
     }
 
+    fn final_wall_threshold(&self) -> Duration {
+        let lead = (self.hard_wall / 10).min(Duration::from_secs(60));
+        (self.hard_wall - lead).max(self.soft_wall.saturating_add(Duration::from_secs(1)))
+    }
+
+    pub(crate) fn next_wall_check_in(&self) -> Duration {
+        let threshold = match self.wall_warning {
+            WarningStage::Pending => self.soft_wall,
+            WarningStage::Early => self.final_wall_threshold().min(self.hard_wall),
+            WarningStage::Final => self.hard_wall,
+        };
+        threshold.saturating_sub(self.active_elapsed_at(Instant::now()))
+    }
+
     pub(crate) fn on_tool_call(&mut self) -> BudgetAction {
         self.tool_calls = self.tool_calls.saturating_add(1);
         if self.tool_calls >= self.hard_tool_calls {
@@ -260,8 +304,17 @@ impl TurnBudgetWatchdog {
                 self.tool_calls, self.hard_tool_calls
             ));
         }
-        if self.tool_calls >= self.soft_tool_calls && !self.warned {
-            self.warned = true;
+        // Leave one call for the report before the next call can hit the hard limit.
+        let final_threshold = self.hard_tool_calls.saturating_sub(2);
+        if self.tool_warning == WarningStage::Early && self.tool_calls == final_threshold {
+            self.tool_warning = WarningStage::Final;
+            return BudgetAction::FinalWarn(format!(
+                "[automatic notice] Turn budget final warning: {} tool calls used (hard stop at {}). Use your next call to report current progress, then end this turn.",
+                self.tool_calls, self.hard_tool_calls
+            ));
+        }
+        if self.tool_warning == WarningStage::Pending && self.tool_calls >= self.soft_tool_calls {
+            self.tool_warning = WarningStage::Early;
             return BudgetAction::Warn(format!(
                 "[automatic notice] Turn budget warning: {} of {} soft tool calls used (hard stop at {}). Post an intermediate status update, narrow scope, or change strategy instead of repeating tool calls.",
                 self.tool_calls, self.soft_tool_calls, self.hard_tool_calls
@@ -295,8 +348,8 @@ impl TurnBudgetWatchdog {
                 self.total_tokens, self.hard_tokens
             ));
         }
-        if self.total_tokens >= self.soft_tokens && !self.warned {
-            self.warned = true;
+        if self.total_tokens >= self.soft_tokens && !self.warned_tokens {
+            self.warned_tokens = true;
             return BudgetAction::Warn(format!(
                 "[automatic notice] Turn budget warning: {} of {} soft token budget used (hard stop at {}; post-hoc limit, not a spend cap). Report intermediate progress and wrap up or switch strategy before the hard stop.",
                 self.total_tokens, self.soft_tokens, self.hard_tokens
@@ -1026,11 +1079,15 @@ mod tests {
     }
 
     #[test]
-    fn tool_budget_warns_once_and_stops_at_hard_limit() {
-        let mut watchdog = TurnBudgetWatchdog::with_limits(3, 5, 10_000, 20_000);
+    fn tool_budget_warns_early_and_finally_then_stops_at_hard_limit() {
+        let mut watchdog = TurnBudgetWatchdog::with_limits(3, 6, 10_000, 20_000);
         assert_eq!(watchdog.on_tool_call(), BudgetAction::None);
         assert_eq!(watchdog.on_tool_call(), BudgetAction::None);
         assert!(matches!(watchdog.on_tool_call(), BudgetAction::Warn(_)));
+        assert!(matches!(
+            watchdog.on_tool_call(),
+            BudgetAction::FinalWarn(_)
+        ));
         assert_eq!(watchdog.on_tool_call(), BudgetAction::None);
         assert!(matches!(watchdog.on_tool_call(), BudgetAction::Stop(_)));
     }
@@ -1067,15 +1124,33 @@ mod tests {
     }
 
     #[test]
-    fn soft_warning_only_fires_once_across_tools_and_tokens() {
-        let mut watchdog = TurnBudgetWatchdog::with_limits(2, 10, 500, 5_000);
-        assert_eq!(watchdog.on_tool_call(), BudgetAction::None);
-        assert!(matches!(watchdog.on_tool_call(), BudgetAction::Warn(_)));
-        assert_eq!(watchdog.on_usage(400, 200, 0), BudgetAction::None);
+    fn worker_budget_warnings_are_independent_and_final_tool_warning_fires_once() {
+        let mut watchdog =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        let wall = watchdog.started_at + Duration::from_secs(600);
         assert!(matches!(
-            watchdog.on_usage(4_000, 1_000, 0),
-            BudgetAction::Stop(_)
+            watchdog.check_wall_clock_at(wall),
+            BudgetAction::Warn(_)
         ));
+        assert_eq!(watchdog.check_wall_clock_at(wall), BudgetAction::None);
+        assert!(matches!(
+            watchdog.on_usage(500_000, 0, 0),
+            BudgetAction::Warn(_)
+        ));
+        assert_eq!(watchdog.on_usage(500_000, 0, 0), BudgetAction::None);
+        for call in 1..30 {
+            let action = watchdog.on_tool_call();
+            match call {
+                15 => assert!(
+                    matches!(action, BudgetAction::Warn(ref msg) if msg.contains("soft tool calls"))
+                ),
+                28 => assert!(
+                    matches!(action, BudgetAction::FinalWarn(ref msg) if msg.contains("final warning"))
+                ),
+                _ => assert_eq!(action, BudgetAction::None, "tool call {call}"),
+            }
+        }
+        assert!(matches!(watchdog.on_tool_call(), BudgetAction::Stop(_)));
     }
 
     #[test]
@@ -1132,10 +1207,14 @@ mod tests {
             default_worker.on_tool_call(),
             BudgetAction::Warn(_)
         ));
-        // Soft warning allows the turn to continue until the hard limit.
-        for _ in 16..30 {
+        for _ in 16..28 {
             assert_eq!(default_worker.on_tool_call(), BudgetAction::None);
         }
+        assert!(matches!(
+            default_worker.on_tool_call(),
+            BudgetAction::FinalWarn(_)
+        ));
+        assert_eq!(default_worker.on_tool_call(), BudgetAction::None);
         let stop = default_worker.on_tool_call();
         assert!(matches!(
             stop,
@@ -1170,9 +1249,11 @@ mod tests {
             assert_eq!(worker.on_tool_call(), BudgetAction::None);
         }
         assert!(matches!(worker.on_tool_call(), BudgetAction::Warn(_)));
-        for _ in (WORKER_SOFT_TOOL_BUDGET + 1)..WORKER_HARD_TOOL_BUDGET {
+        for _ in (WORKER_SOFT_TOOL_BUDGET + 1)..(WORKER_HARD_TOOL_BUDGET - 2) {
             assert_eq!(worker.on_tool_call(), BudgetAction::None);
         }
+        assert!(matches!(worker.on_tool_call(), BudgetAction::FinalWarn(_)));
+        assert_eq!(worker.on_tool_call(), BudgetAction::None);
         assert!(matches!(worker.on_tool_call(), BudgetAction::Stop(_)));
         assert_eq!(worker.total_tokens, 0);
     }
@@ -1230,6 +1311,14 @@ mod tests {
             BudgetAction::None
         );
 
+        assert!(matches!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(608)),
+            BudgetAction::FinalWarn(_)
+        ));
+        assert_eq!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(609)),
+            BudgetAction::None
+        );
         // 60s more active time (120s active total) hits hard stop.
         assert!(matches!(
             watchdog.check_wall_clock_at(start + Duration::from_secs(620)),

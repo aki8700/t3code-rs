@@ -322,6 +322,45 @@ fn detect_fatal_stderr_limit_matches_opencode_case_insensitively() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn worker_wall_budget_steers_and_stops_during_silent_stdout() {
+    use tokio::io::AsyncReadExt;
+
+    let (_writer, silent) = tokio::io::duplex(64);
+    let first_event = b"{\"type\":\"system\",\"session_id\":\"test-session\"}\n";
+    let stdout = first_event.as_slice().chain(silent);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+    let (close, _) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let outcome = read_events(
+        stdout,
+        StreamReadContext {
+            provider: ProviderId::Claude,
+            secret: None,
+            tx: &tx,
+            steer: Some(&steer_tx),
+            control_requests: &ControlRequests::default(),
+            close_stdin: close,
+            stop_process: stop,
+            idle_timeout: Duration::from_secs(1300),
+            tool_profile: t3_core::McpToolProfile::Worker,
+            harness_kind: t3_core::HarnessKind::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(steer_rx.try_recv(), Ok(StdinMsg::Steer(msg)) if msg.contains("soft wall-clock"))
+    );
+    assert!(
+        matches!(steer_rx.try_recv(), Ok(StdinMsg::Steer(msg)) if msg.contains("final warning"))
+    );
+    assert!(steer_rx.try_recv().is_err());
+    assert!(matches!(outcome, ReadOutcome::Stopped(msg) if msg.contains("active wall-clock")));
+    stopped.await.unwrap();
+}
+
 #[tokio::test]
 async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
     let mut lines = String::new();

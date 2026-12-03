@@ -2,7 +2,7 @@ use super::{
     ENDED_ERROR_CHARS, MAX_MESSAGE_BYTES, MAX_WAKE_DEPTH, board::can_dispatch, live_member,
     mentions_in, validate_text,
 };
-use crate::coordinator::{Message, RunCoordinator, ThreadGuard};
+use crate::coordinator::{Message, RunCoordinator, ThreadGuard, text_value};
 use std::{collections::HashMap, fmt::Write};
 use t3_core::*;
 use t3_mcp::SwarmPostResult;
@@ -663,27 +663,24 @@ impl RunCoordinator {
         {
             return Ok(());
         }
-        let partial = if matches!(
+        let budget_stopped = budget_stop_reason(status, error).is_some();
+        let (partial, file_changes_recorded) = if matches!(
             status,
             RunStatus::Cancelled | RunStatus::RateLimited | RunStatus::Failed
         ) {
-            self.recent_items(thread_id, 6)
+            self.silent_run_progress(thread_id, run_id, budget_stopped)
                 .await
-                .ok()
-                .and_then(|items| {
-                    items.into_iter().rev().find_map(|item| {
-                        item.summary.filter(|s| !s.trim().is_empty()).or_else(|| {
-                            item.payload
-                                .get("text")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_owned)
-                        })
-                    })
-                })
         } else {
-            None
+            (None, false)
         };
-        let text = silent_end_text_with_context(member, run_id, status, error, partial.as_deref());
+        let text = silent_end_text_with_context(
+            member,
+            run_id,
+            status,
+            error,
+            partial.as_deref(),
+            file_changes_recorded,
+        );
         // The ended run is still registered, so a coordinator that keeps re-waking a
         // silent worker accumulates depth even though it is idle between its turns.
         let coordinator = board.coordinator_thread_id;
@@ -699,6 +696,50 @@ impl RunCoordinator {
         )
         .await?;
         Ok(())
+    }
+
+    async fn silent_run_progress(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+        check_file_changes: bool,
+    ) -> (Option<String>, bool) {
+        let mut partial = None;
+        let mut file_changes_recorded = false;
+        let mut before = None;
+        while let Ok((items, has_more, _)) = self
+            .0
+            .store
+            .list_turn_items_page(thread_id, 32, before)
+            .await
+        {
+            // Queued turns can already have items. Only the ended run provides resume context.
+            for item in items.iter().rev().filter(|item| item.run_id == run_id) {
+                match item.kind {
+                    TurnItemKind::UserMessage => return (partial, file_changes_recorded),
+                    TurnItemKind::FileChange if check_file_changes => file_changes_recorded = true,
+                    TurnItemKind::AssistantMessage if partial.is_none() => {
+                        partial = text_value(&item.payload)
+                            .filter(|text| !text.trim().is_empty())
+                            .or_else(|| {
+                                item.summary
+                                    .as_deref()
+                                    .filter(|text| !text.trim().is_empty())
+                            })
+                            .map(str::to_owned);
+                    }
+                    _ => {}
+                }
+                if partial.is_some() && (!check_file_changes || file_changes_recorded) {
+                    return (partial, file_changes_recorded);
+                }
+            }
+            before = items.first().map(|item| item.ordinal);
+            if !has_more || before.is_none() {
+                break;
+            }
+        }
+        (partial, file_changes_recorded)
     }
 }
 
@@ -780,6 +821,10 @@ pub(super) fn next_wake_depth(depth: u8) -> u8 {
     depth.saturating_add(1)
 }
 
+fn budget_stop_reason(status: RunStatus, error: Option<&str>) -> Option<&str> {
+    error.filter(|error| status == RunStatus::Failed && error.contains("turn budget exceeded"))
+}
+
 /// The notice names the worker without an `@` so that posting it does not wake the ended worker.
 pub(super) fn silent_end_text(
     member: &SwarmMember,
@@ -788,9 +833,7 @@ pub(super) fn silent_end_text(
 ) -> String {
     let name = &member.name;
     let error = error.map(str::trim).filter(|error| !error.is_empty());
-    if status == RunStatus::Failed
-        && let Some(error) = error.filter(|error| error.contains("turn budget exceeded"))
-    {
+    if let Some(error) = budget_stop_reason(status, error) {
         let reason: String = error
             .replace('@', "(at)")
             .chars()
@@ -840,20 +883,23 @@ pub(super) fn sanitize_partial_summary(raw: &str) -> Option<String> {
     Some(format!("{}...", &sanitized[..end_byte]))
 }
 
-pub(crate) fn silent_end_text_with_context(
+pub(super) fn silent_end_text_with_context(
     member: &SwarmMember,
     run_id: Uuid,
     status: RunStatus,
     error: Option<&str>,
     partial_summary: Option<&str>,
+    file_changes_recorded: bool,
 ) -> String {
-    let base = format!(
+    let mut text = format!(
         "{} [run_id: {run_id}]",
         silent_end_text(member, status, error)
     );
-    let Some(partial) = partial_summary.and_then(sanitize_partial_summary) else {
-        return t3_maki::cap_section_utf8(&base, MAX_MESSAGE_BYTES).0;
-    };
-    let combined = format!("{base} partial: {partial}");
-    t3_maki::cap_section_utf8(&combined, MAX_MESSAGE_BYTES).0
+    if file_changes_recorded {
+        text.push_str("\nFile changes recorded: yes.");
+    }
+    if let Some(partial) = partial_summary.and_then(sanitize_partial_summary) {
+        let _ = write!(text, "\npartial: {partial}");
+    }
+    t3_maki::cap_section_utf8(&text, MAX_MESSAGE_BYTES).0
 }

@@ -28,6 +28,7 @@ pub use mock::MockDriver;
 #[cfg(unix)]
 pub use process::startup::with_spawn_hook;
 pub use retry::{MAX_CAPACITY_RETRIES, MAX_RETRY_AFTER_SECS, run_turn_with_retry};
+pub use watchdog::worker_turn_limits;
 
 use std::{collections::HashMap, sync::Arc};
 use t3_core::{

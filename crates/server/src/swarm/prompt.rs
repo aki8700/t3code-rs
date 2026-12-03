@@ -229,6 +229,19 @@ impl SwarmTurn {
         resumed: bool,
         options: SwarmPromptOptions,
     ) -> CoreResult<(Self, SwarmPromptSections)> {
+        Self::prepare_sections_with_lookup(board, thread_id, provider, resumed, options, |key| {
+            std::env::var(key).ok()
+        })
+    }
+
+    pub(super) fn prepare_sections_with_lookup(
+        board: &SwarmBoardSnapshot,
+        thread_id: Uuid,
+        provider: ProviderId,
+        resumed: bool,
+        options: SwarmPromptOptions,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> CoreResult<(Self, SwarmPromptSections)> {
         let member = live_member(board, thread_id)?;
         let marker = (!matches!(provider, ProviderId::Mock | ProviderId::GeminiApp))
             .then(|| format!("T3_SWARM_ACTION {}", board.board_id));
@@ -242,8 +255,29 @@ impl SwarmTurn {
         if provider == ProviderId::GeminiApp {
             return Ok((turn, SwarmPromptSections::default()));
         }
+        let mut suffix = if resumed {
+            format!("Swarm board {} ({}).\n", board.board_id, member.name)
+        } else {
+            String::new()
+        };
+        // These CLI providers use the Worker watchdog for both worker and reviewer turns.
+        if matches!(member.role, SwarmRole::Worker | SwarmRole::Reviewer)
+            && matches!(
+                provider,
+                ProviderId::Claude
+                    | ProviderId::Codex
+                    | ProviderId::OpenCode
+                    | ProviderId::Antigravity
+            )
+        {
+            let (tool_calls, wall) = t3_providers::worker_turn_limits(lookup);
+            let seconds = wall.as_secs();
+            let _ = writeln!(
+                suffix,
+                "Turn budget resets each turn. The watchdog stops at {tool_calls} tool calls or {seconds} seconds of active time (excluding approval waits). Before either limit, post partial progress to @coordinator if work remains, then end your turn. Reserve a tool call for the report."
+            );
+        }
         if resumed {
-            let mut suffix = format!("Swarm board {} ({}).\n", board.board_id, member.name);
             let sent_roster_hash = if turn.marker.is_some() {
                 let roster = resumed_roster_text(board, thread_id);
                 let hash = swarm_roster_hash(&roster);
@@ -283,7 +317,6 @@ impl SwarmTurn {
             report
         };
         let mut static_prefix = format!("Swarm board {}.\n{instructions}\n", board.board_id);
-        let mut dynamic_suffix = None;
         if let Some(marker) = &turn.marker {
             if !options.omit_mcp_fallback {
                 let examples = if coordinator {
@@ -300,16 +333,14 @@ impl SwarmTurn {
                     let _ = writeln!(static_prefix, "{marker} {example}");
                 }
             }
-            let mut roster = String::new();
-            append_live_members(&mut roster, board);
-            dynamic_suffix = Some(roster);
+            append_live_members(&mut suffix, board);
         }
         Ok((
             turn,
             SwarmPromptSections {
                 static_prefix: Some(static_prefix),
                 identity_header: Some(format!("You are {}.", member.name)),
-                dynamic_suffix,
+                dynamic_suffix: (!suffix.is_empty()).then_some(suffix),
                 sent_roster_hash: None,
             },
         ))
