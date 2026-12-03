@@ -249,6 +249,13 @@ async fn resume_queued_runs_after_orphan_cleanup(
         .await
 }
 
+/// Probes health for all configured CLI providers without starting the HTTP server.
+pub async fn provider_health(config: &ServerConfig) -> Vec<t3_core::ProviderHealth> {
+    t3_providers::ProviderRegistry::from_config(config)
+        .health_all()
+        .await
+}
+
 #[cfg(all(test, unix))]
 mod startup_tests {
     use super::*;
