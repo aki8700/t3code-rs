@@ -292,14 +292,19 @@ fn tool_argument_fields_match_the_declared_schemas() {
         ("swarm_status", fields!(SwarmStatus { thread_id })),
         (
             "swarm_add_worker",
-            swarm(fields!(SwarmWorkerSpec {
-                name,
-                brief,
-                provider,
-                model,
-                effort,
-                isolation
-            })),
+            [
+                swarm(fields!(SwarmWorkerSpec {
+                    name,
+                    brief,
+                    provider,
+                    model,
+                    effort,
+                    isolation,
+                    role
+                })),
+                vec!["idempotency_key"],
+            ]
+            .concat(),
         ),
         ("swarm_post_message", swarm(fields!(SwarmPost { text }))),
         (
