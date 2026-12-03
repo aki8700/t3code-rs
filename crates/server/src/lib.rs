@@ -1,10 +1,6 @@
 //! HTTP, WebSocket, and MCP services for t3code-rs.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "pre-existing unwrap/expect; cleanup tracked outside T3-63"
-)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod assets;
 pub mod auth;

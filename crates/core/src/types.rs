@@ -354,6 +354,96 @@ pub struct ContextHandoff {
     pub created_at: DateTime<Utc>,
 }
 
+/// Structured handoff payload for compact inter-agent reporting (`swarm_post_message`, `thread_fork`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredHandoff {
+    pub status: String,
+    #[serde(default)]
+    pub facts: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub uncertainties: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    pub next_action: String,
+}
+
+impl StructuredHandoff {
+    pub fn validate(&self) -> crate::CoreResult<()> {
+        if self.status.trim().is_empty() {
+            return Err(crate::CoreError::InvalidArgument(
+                "handoff.status is required".into(),
+            ));
+        }
+        if self.next_action.trim().is_empty() {
+            return Err(crate::CoreError::InvalidArgument(
+                "handoff.next_action is required".into(),
+            ));
+        }
+        if self.facts.is_empty() && self.evidence.is_empty() {
+            return Err(crate::CoreError::InvalidArgument(
+                "handoff must include at least one fact or evidence entry".into(),
+            ));
+        }
+        for (field, items) in [
+            ("facts", &self.facts),
+            ("evidence", &self.evidence),
+            ("uncertainties", &self.uncertainties),
+            ("files", &self.files),
+        ] {
+            if items.iter().any(|item| item.trim().is_empty()) {
+                return Err(crate::CoreError::InvalidArgument(format!(
+                    "handoff.{field} entries must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn format_compact(&self) -> String {
+        let mut lines = vec![format!("status: {}", self.status.trim())];
+        if !self.facts.is_empty() {
+            let joined = self
+                .facts
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(format!("facts: {joined}"));
+        }
+        if !self.evidence.is_empty() {
+            let joined = self
+                .evidence
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(format!("evidence: {joined}"));
+        }
+        if !self.uncertainties.is_empty() {
+            let joined = self
+                .uncertainties
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(format!("uncertainties: {joined}"));
+        }
+        if !self.files.is_empty() {
+            let joined = self
+                .files
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("files: {joined}"));
+        }
+        lines.push(format!("next_action: {}", self.next_action.trim()));
+        lines.join("\n")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegationSpec {
     pub parent_thread_id: Uuid,
@@ -1049,6 +1139,60 @@ mod tests {
             assert_eq!(serde_json::from_str::<HarnessKind>(wire).unwrap(), kind);
         }
     }
+
+    #[test]
+    fn structured_handoff_validates_and_formats_compactly() {
+        let valid = StructuredHandoff {
+            status: "done".into(),
+            facts: vec!["Added annotations".into(), "Wired cache".into()],
+            evidence: vec!["cargo test -p t3-mcp passed".into()],
+            uncertainties: vec!["None".into()],
+            files: vec!["crates/mcp/src/lib.rs".into()],
+            next_action: "Request review".into(),
+        };
+        valid.validate().unwrap();
+        let compact = valid.format_compact();
+        assert!(compact.contains("status: done"));
+        assert!(compact.contains("facts: Added annotations; Wired cache"));
+        assert!(compact.contains("evidence: cargo test -p t3-mcp passed"));
+        assert!(compact.contains("uncertainties: None"));
+        assert!(compact.contains("files: crates/mcp/src/lib.rs"));
+        assert!(compact.contains("next_action: Request review"));
+
+        let missing_evidence = StructuredHandoff {
+            status: "done".into(),
+            facts: vec![],
+            evidence: vec![],
+            uncertainties: vec![],
+            files: vec![],
+            next_action: "merge".into(),
+        };
+        assert!(missing_evidence.validate().is_err());
+
+        let empty_status = StructuredHandoff {
+            status: "   ".into(),
+            facts: vec!["fact".into()],
+            evidence: vec![],
+            uncertainties: vec![],
+            files: vec![],
+            next_action: "merge".into(),
+        };
+        assert!(empty_status.validate().is_err());
+    }
+
+    #[test]
+    fn swarm_worker_role_defaults_to_worker_and_roundtrips() {
+        assert_eq!(SwarmWorkerRole::default(), SwarmWorkerRole::Worker);
+        assert_eq!(SwarmWorkerRole::Worker.as_str(), "worker");
+        assert_eq!(SwarmWorkerRole::Reviewer.as_str(), "reviewer");
+        let spec: SwarmWorkerSpec =
+            serde_json::from_str(r#"{"name":"coder","brief":"implement"}"#).unwrap();
+        assert_eq!(spec.role, SwarmWorkerRole::Worker);
+        let rev: SwarmWorkerSpec =
+            serde_json::from_str(r#"{"name":"auditor","brief":"review","role":"reviewer"}"#)
+                .unwrap();
+        assert_eq!(rev.role, SwarmWorkerRole::Reviewer);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1086,6 +1230,23 @@ pub struct SwarmBoardSnapshot {
     pub head_seq: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmWorkerRole {
+    #[default]
+    Worker,
+    Reviewer,
+}
+
+impl SwarmWorkerRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SwarmWorkerSpec {
     pub name: String,
@@ -1095,4 +1256,6 @@ pub struct SwarmWorkerSpec {
     pub effort: Option<String>,
     #[serde(default)]
     pub isolation: IsolationMode,
+    #[serde(default)]
+    pub role: SwarmWorkerRole,
 }

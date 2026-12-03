@@ -160,11 +160,11 @@ pub(super) async fn spawn(mut cmd: Command) -> CoreResult<io::Result<Child>> {
     .map_err(|err| CoreError::Provider(format!("CLI start-time probe task failed: {err}")))?
     .ok_or_else(|| CoreError::Provider(format!("could not identify starting CLI process {pid}")))?;
     record(pid, start).await?;
-    #[expect(
-        clippy::expect_used,
-        reason = "permit holds Some until written or dropped"
-    )]
-    if let Err(err) = permit.0.take().expect("pending gate").write_all(&[1]) {
+    let mut gate = permit
+        .0
+        .take()
+        .ok_or_else(|| CoreError::Provider("CLI spawn gate already consumed".into()))?;
+    if let Err(err) = gate.write_all(&[1]) {
         return Ok(Err(err));
     }
     Ok(launched(child_rx).await)

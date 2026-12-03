@@ -1,9 +1,13 @@
 //! Transport-independent MCP orchestration tools.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod code_tools;
+mod idempotency;
 mod tool_catalog;
 
 use async_trait::async_trait;
+use idempotency::{IdempotencyCache, IdempotencyKey, canonical_fingerprint};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -126,6 +130,8 @@ pub struct ForkOptions {
     )]
     pub target_model: Option<ModelSelection>,
     pub handoff_summary: Option<String>,
+    #[serde(default)]
+    pub handoff: Option<StructuredHandoff>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,6 +340,7 @@ fn swarm_unsupported<T>() -> CoreResult<T> {
 
 pub struct McpServer<B> {
     backend: B,
+    idempotency: IdempotencyCache,
 }
 
 #[derive(Clone, Copy)]
@@ -342,9 +349,48 @@ struct CallContext<'a> {
     caller: Option<&'a Thread>,
 }
 
+fn supports_idempotency(id: ToolId) -> bool {
+    matches!(
+        id,
+        ToolId::SwarmAddWorker
+            | ToolId::SwarmPostMessage
+            | ToolId::DelegateTask
+            | ToolId::TaskMerge
+            | ToolId::ThreadSend
+            | ToolId::ThreadFork
+    )
+}
+
+fn extract_idempotency_key(args: &mut Value) -> CoreResult<Option<String>> {
+    let Some(obj) = args.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(raw) = obj.remove("idempotency_key") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(key) = raw.as_str() else {
+        return Err(CoreError::InvalidArgument(
+            "idempotency_key must be a string".into(),
+        ));
+    };
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "idempotency_key must not be empty".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 impl<B: OrchestratorBackend> McpServer<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            idempotency: IdempotencyCache::default(),
+        }
     }
 
     pub async fn handle_bytes(&self, request: &[u8], thread_id: Option<Uuid>) -> Option<Value> {
@@ -446,7 +492,12 @@ impl<B: OrchestratorBackend> McpServer<B> {
         }
     }
 
-    async fn call(&self, name: &str, args: Value, context: CallContext<'_>) -> CoreResult<Value> {
+    async fn call(
+        &self,
+        name: &str,
+        mut args: Value,
+        context: CallContext<'_>,
+    ) -> CoreResult<Value> {
         let registration = tool_catalog::lookup(name)
             .ok_or_else(|| CoreError::InvalidArgument(format!("unknown tool: {name}")))?;
         let profile = self.caller_profile(context).await;
@@ -457,9 +508,40 @@ impl<B: OrchestratorBackend> McpServer<B> {
             )));
         }
         registration.validate_arguments(&args)?;
+
+        let idempotency = if supports_idempotency(registration.id) {
+            extract_idempotency_key(&mut args)?.map(|key| {
+                let cache_key = IdempotencyKey::new(name, context.thread_id, key);
+                let fingerprint = canonical_fingerprint(&args);
+                (cache_key, fingerprint)
+            })
+        } else {
+            None
+        };
+
+        if let Some((ref cache_key, ref fingerprint)) = idempotency
+            && let Some(cached) = self.idempotency.check(cache_key, fingerprint)?
+        {
+            return Ok(cached);
+        }
+
+        let result = self.execute_tool(registration.id, args, context).await;
+        if let (Ok(response), Some((cache_key, fingerprint))) = (&result, idempotency) {
+            self.idempotency
+                .insert(cache_key, fingerprint, response.clone());
+        }
+        result
+    }
+
+    async fn execute_tool(
+        &self,
+        tool_id: ToolId,
+        args: Value,
+        context: CallContext<'_>,
+    ) -> CoreResult<Value> {
         let backend = &self.backend;
         let CallContext { thread_id, caller } = context;
-        match registration.id {
+        match tool_id {
             ToolId::OrchestratorCapabilities => encode(backend.capabilities().await?),
             ToolId::PauseAll => {
                 let args: PauseAllInput = decode(args)?;
@@ -483,9 +565,10 @@ impl<B: OrchestratorBackend> McpServer<B> {
             }
             ToolId::SwarmPostMessage => {
                 let args: SwarmArgs<SwarmPost> = decode(args)?;
+                let text = compose_swarm_post_text(args.input)?;
                 encode(
                     backend
-                        .swarm_post_message(swarm_thread(args.thread_id, context)?, args.input.text)
+                        .swarm_post_message(swarm_thread(args.thread_id, context)?, text)
                         .await?,
                 )
             }
@@ -551,7 +634,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
             ToolId::TaskStatus | ToolId::TaskCancel => {
                 let id = decode::<TaskArgs>(args)?.task_id;
                 self.scoped_thread(id, caller).await?;
-                if matches!(registration.id, ToolId::TaskStatus) {
+                if matches!(tool_id, ToolId::TaskStatus) {
                     encode(backend.task_status(id).await?)
                 } else {
                     encode(backend.task_cancel(id).await?)
@@ -638,6 +721,16 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 let id = resolve_thread(args.thread_id, thread_id)?;
                 self.check_target_permissions(id, caller).await?;
                 let mut options = args.options;
+                if let Some(handoff) = options.handoff.as_ref() {
+                    handoff.validate()?;
+                    let compact = handoff.format_compact();
+                    options.handoff_summary = match options.handoff_summary.take() {
+                        Some(existing) if !existing.trim().is_empty() => {
+                            Some(format!("{}\n\n{compact}", existing.trim_end()))
+                        }
+                        _ => Some(compact),
+                    };
+                }
                 if let Some(provider) = args.provider {
                     let model = args.model.ok_or_else(|| {
                         CoreError::InvalidArgument("model is required with provider".into())
@@ -666,8 +759,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 let mut project = None;
                 let workspace = if let Some(mut thread) = thread {
                     let workspace = backend.workspace_root(&thread).await?;
-                    if matches!(registration.id, ToolId::CodeDiff)
-                        && thread.worktree_path.take().is_some()
+                    if matches!(tool_id, ToolId::CodeDiff) && thread.worktree_path.take().is_some()
                     {
                         // A linked checkout can use the registered project's Git metadata.
                         match backend.workspace_root(&thread).await {
@@ -680,7 +772,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 } else {
                     None
                 };
-                code_tools::call(registration.id, args, workspace, project).await
+                code_tools::call(tool_id, args, workspace, project).await
             }
         }
     }
@@ -707,6 +799,29 @@ impl<B: OrchestratorBackend> McpServer<B> {
             ));
         }
         Ok(())
+    }
+}
+
+fn compose_swarm_post_text(post: SwarmPost) -> CoreResult<String> {
+    let text = post
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let compact = match post.handoff {
+        Some(handoff) => {
+            handoff.validate()?;
+            Some(handoff.format_compact())
+        }
+        None => None,
+    };
+    match (text, compact) {
+        (Some(text), Some(compact)) => Ok(format!("{text}\n{compact}")),
+        (Some(text), None) => Ok(text.to_owned()),
+        (None, Some(compact)) => Ok(compact),
+        (None, None) => Err(CoreError::InvalidArgument(
+            "text or handoff is required".into(),
+        )),
     }
 }
 
@@ -780,7 +895,10 @@ struct SwarmArgs<T> {
 
 #[derive(Deserialize)]
 struct SwarmPost {
-    text: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    handoff: Option<StructuredHandoff>,
 }
 
 #[derive(Deserialize)]

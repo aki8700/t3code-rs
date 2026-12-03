@@ -4,8 +4,8 @@ use super::{
     ActiveProcess, ActiveRunMap, ControlRequests, DEFAULT_IDLE_STDOUT_TIMEOUT, Input, StdinMsg,
     TOOL_FAILURE_LOOP_NOTICE, command,
     lifecycle::{
-        GroupCleanup, RunGuard, classify_group_signal_error, parse_idle_timeout,
-        send_control_response, signal_group, wait_for_exit,
+        GroupCleanup, RunGuard, classify_group_signal_error, interrupt, parse_idle_timeout,
+        send_control_response, send_steer, signal_group, wait_for_exit,
     },
     run::{TurnProcessConfig, run_turn_with_idle_timeout},
     stream::{
@@ -281,6 +281,84 @@ fi
 
     let answer = fs::read_to_string(fixture.0.join("answer.json")).unwrap();
     serde_json::from_str(&answer).unwrap()
+}
+
+#[tokio::test]
+async fn poisoned_active_run_map_and_failing_process_continue_without_panicking() {
+    let active = ActiveRunMap::default();
+    let poison_target = Arc::clone(&active);
+    let _ = std::thread::spawn(move || {
+        let _guard = poison_target.lock().unwrap();
+        panic!("simulate mutex poison");
+    })
+    .join();
+    assert!(active.is_poisoned());
+
+    // Control operations on a poisoned ActiveRunMap must not panic.
+    let missing = Uuid::new_v4();
+    assert!(!send_steer(&active, missing, "hello".into()));
+    assert!(!send_control_response(
+        &active,
+        missing,
+        &PendingResponse {
+            request_id: Uuid::new_v4(),
+            approved: true,
+            payload: Value::Null,
+        },
+    ));
+    interrupt(&active, missing).await.unwrap();
+
+    // A process exiting immediately with a failure status must report Failed without panicking.
+    let failing = Fixture::new("exit 1");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run_turn_with_idle_timeout(
+        &active,
+        Uuid::new_v4(),
+        TurnProcessConfig::new(
+            ProviderId::Claude,
+            command(&failing.binary()),
+            Input::None,
+            None,
+            t3_core::McpToolProfile::Orchestrator,
+        ),
+        tx,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let mut saw_failed = false;
+    while let Some(event) = receive(&mut rx).await {
+        if matches!(event, StreamEvent::Failed { .. }) {
+            saw_failed = true;
+        }
+    }
+    assert!(saw_failed, "expected Failed event from exiting CLI");
+
+    // Subsequent turns continue normally on the recovered ActiveRunMap.
+    let succeeding = Fixture::new(r#"printf '{"type":"result","result":"recovered"}\n'"#);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    run_turn_with_idle_timeout(
+        &active,
+        Uuid::new_v4(),
+        TurnProcessConfig::new(
+            ProviderId::Claude,
+            command(&succeeding.binary()),
+            Input::None,
+            None,
+            t3_core::McpToolProfile::Orchestrator,
+        ),
+        tx,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let mut completed = None;
+    while let Some(event) = receive(&mut rx).await {
+        if let StreamEvent::Completed { final_text } = event {
+            completed = final_text;
+        }
+    }
+    assert_eq!(completed.as_deref(), Some("recovered"));
 }
 
 #[path = "idle_timeout_tests.rs"]

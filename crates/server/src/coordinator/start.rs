@@ -168,17 +168,17 @@ impl RunCoordinator {
         } else {
             (None, None)
         };
-        let prompt = crate::swarm::assemble_turn_prompt(
+        let assembled_prompt = crate::swarm::assemble_turn_prompt(
             project_instructions,
             swarm_sections.as_ref(),
             handoff.as_deref(),
             &request_prompt,
             claude_slash,
         );
-        let (prompt, claude_slash_context) = if claude_slash {
-            (request_prompt, Some(prompt.trim().to_owned()))
+        let prompt = if claude_slash {
+            PromptPayload::claude_slash(request_prompt, Some(assembled_prompt.trim().to_owned()))
         } else {
-            (prompt, None)
+            PromptPayload::text(assembled_prompt)
         };
         let pre_turn_compact = if !restarted
             && !claude_slash
@@ -198,7 +198,6 @@ impl RunCoordinator {
             run_id,
             workspace_dir: workspace_dir.clone(),
             prompt,
-            claude_slash_context,
             model_selection: selection.clone(),
             runtime_mode: thread.runtime_mode,
             interaction_mode: thread.interaction_mode,

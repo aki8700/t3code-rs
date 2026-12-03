@@ -35,14 +35,64 @@ pub enum CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+/// Structured prompt payload passed to a provider driver for a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptPayload {
+    /// Standard single-block user prompt.
+    Text(String),
+    /// Claude slash invocation paired with optional preceding context kept in
+    /// its own text block so Claude resolves the slash command cleanly.
+    ClaudeSlash {
+        command: String,
+        context: Option<String>,
+    },
+}
+
+impl PromptPayload {
+    pub fn text(prompt: impl Into<String>) -> Self {
+        Self::Text(prompt.into())
+    }
+
+    pub fn claude_slash(command: impl Into<String>, context: Option<String>) -> Self {
+        Self::ClaudeSlash {
+            command: command.into(),
+            context,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::ClaudeSlash { command, .. } => command,
+        }
+    }
+
+    pub fn claude_slash_context(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => None,
+            Self::ClaudeSlash { context, .. } => context.as_deref(),
+        }
+    }
+}
+
+impl From<String> for PromptPayload {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<&str> for PromptPayload {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_owned())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
     pub thread_id: Uuid,
     pub run_id: Uuid,
     pub workspace_dir: PathBuf,
-    pub prompt: String,
-    /// When set, keep the Claude slash invocation in `prompt` as its own text block.
-    pub claude_slash_context: Option<String>,
+    pub prompt: PromptPayload,
     pub model_selection: ModelSelection,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,

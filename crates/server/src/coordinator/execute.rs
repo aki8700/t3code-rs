@@ -837,8 +837,7 @@ impl RunCoordinator {
                         thread_id,
                         run_id: compact_run_id,
                         workspace_dir: workspace_dir.to_path_buf(),
-                        prompt: "/compact".into(),
-                        claude_slash_context: None,
+                        prompt: PromptPayload::text("/compact"),
                         model_selection: request.model_selection.clone(),
                         runtime_mode: request.runtime_mode,
                         interaction_mode: request.interaction_mode,
@@ -937,10 +936,10 @@ impl RunCoordinator {
                                 })
                                 .await;
                             request.resume_session_id = None;
-                            request.prompt = format!(
+                            request.prompt = PromptPayload::text(format!(
                                 "Context from the previous run:\n{summary}\n\nCurrent request:\n{}",
-                                request.prompt
-                            );
+                                request.prompt.as_str()
+                            ));
                             Ok(())
                         }
                         Err(error) => Err(error),

@@ -99,6 +99,11 @@ impl RunCoordinator {
         if spec.brief.trim().is_empty() {
             return Err(CoreError::InvalidArgument("swarm brief is required".into()));
         }
+        if spec.role == SwarmWorkerRole::Reviewer && spec.isolation == IsolationMode::Worktree {
+            return Err(CoreError::InvalidArgument(
+                "a reviewer cannot run in a worktree".into(),
+            ));
+        }
 
         let store = &self.0.store;
         let board = self.require_board(caller_id).await?;
@@ -159,6 +164,11 @@ impl RunCoordinator {
                 &hold.reason,
             )));
         }
+        let interaction_mode = if spec.role == SwarmWorkerRole::Reviewer {
+            InteractionMode::Plan
+        } else {
+            parent.interaction_mode
+        };
         let worker_guard = self.lock_thread(Uuid::new_v4()).await;
         let worker = self
             .new_thread_locked(
@@ -168,7 +178,7 @@ impl RunCoordinator {
                     title: spec.name.clone(),
                     model_selection: Some(model_selection.clone()),
                     runtime_mode: parent.runtime_mode,
-                    interaction_mode: parent.interaction_mode,
+                    interaction_mode,
                     isolation,
                     base_ref: None,
                 },
@@ -183,7 +193,7 @@ impl RunCoordinator {
             model: model_selection.model,
             effort: model_selection.effort,
             state: "working".into(),
-            role: "worker".into(),
+            role: spec.role.as_str().into(),
             last_read_seq: board.head_seq,
             created_at: Utc::now(),
         };
@@ -312,7 +322,7 @@ impl RunCoordinator {
         let member = board
             .members
             .iter()
-            .find(|member| member.name == name && member.role == "worker")
+            .find(|member| member.name == name && member.role != "coordinator")
             .ok_or_else(|| CoreError::NotFound("swarm worker".into()))?;
         if from_agent {
             let caller = live_member(&board, caller_id)?;
