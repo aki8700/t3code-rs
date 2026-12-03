@@ -128,6 +128,9 @@ fn merge_patch(target: &mut RuntimeSettingsPatch, update: RuntimeSettingsPatch) 
     if update.auto_compact_enabled.is_some() {
         target.auto_compact_enabled = update.auto_compact_enabled;
     }
+    if update.harness_policy.is_some() {
+        target.harness_policy = update.harness_policy;
+    }
 }
 
 fn validate_patch_providers(
@@ -294,7 +297,7 @@ fn persist_atomic(path: &Path, overrides: &RuntimeSettingsPatch) -> CoreResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use t3_core::FollowUpBehavior;
+    use t3_core::{FollowUpBehavior, HarnessPolicy};
 
     struct TempDir(PathBuf);
 
@@ -496,6 +499,7 @@ mod tests {
                     }]),
                     verify_max_auto_fixes: Some(7),
                     auto_compact_enabled: Some(true),
+                    harness_policy: Some(HarnessPolicy::Freehand),
                 },
                 &cfg.enabled_providers,
             )
