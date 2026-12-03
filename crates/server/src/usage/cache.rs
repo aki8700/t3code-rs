@@ -3,11 +3,13 @@ use std::{
     fs::{self, File},
     io::{self, BufReader},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration as StdDuration, Instant, SystemTime},
 };
 
 use chrono::{DateTime, Duration, Utc};
-use t3_core::{CoreResult, ProviderId};
+use t3_core::{CoreError, CoreResult, ProviderId};
+use tokio::sync::Notify;
 
 #[cfg(unix)]
 use super::transcript_open_flags;
@@ -36,11 +38,88 @@ enum CachedSessionContext {
     },
 }
 
+struct InFlightScan {
+    notify: Notify,
+    outcome: Mutex<Option<Result<(), String>>>,
+}
+
+impl InFlightScan {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn finish(&self, res: Result<(), String>) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(res);
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) -> Result<(), String> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let guard = self
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(res) = guard.as_ref() {
+                    return res.clone();
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct InFlightScanGuard {
+    cache: Arc<Mutex<UsageScanCache>>,
+    flight: Arc<InFlightScan>,
+    settled: bool,
+}
+
+impl Drop for InFlightScanGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .inflight
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+        {
+            guard.inflight = None;
+        }
+        drop(guard);
+        self.flight.finish(Err("usage scan cancelled".into()));
+    }
+}
+
+pub(super) struct ScanOutput {
+    pub(super) seen: HashSet<PathBuf>,
+    pub(super) updated_files: HashMap<PathBuf, CachedFile>,
+    pub(super) scanned_at: DateTime<Utc>,
+    pub(super) runs: Vec<LocalRun>,
+}
+
 #[derive(Default)]
 pub(crate) struct UsageScanCache {
     files: HashMap<PathBuf, CachedFile>,
     snapshot: Option<UsageSnapshot>,
     session_ctx: HashMap<(ProviderId, String), CachedSessionContext>,
+    inflight: Option<Arc<InFlightScan>>,
 }
 
 impl UsageScanCache {
@@ -128,130 +207,309 @@ struct UsageSnapshot {
     reports: HashMap<(u32, i32), UsageResponse>,
 }
 
+enum FlightRole {
+    Hit(UsageResponse),
+    Leader {
+        flight: Arc<InFlightScan>,
+        known_files: HashMap<PathBuf, (Option<SystemTime>, u64)>,
+    },
+    Follower(Arc<InFlightScan>),
+}
+
 impl UsageScanCache {
-    pub(super) fn report(
-        &mut self,
+    fn snapshot_report(&mut self, days: u32, offset: i32) -> Option<UsageResponse> {
+        let snapshot = self.snapshot.as_mut()?;
+        Some(
+            snapshot
+                .reports
+                .entry((days, offset))
+                .or_insert_with(|| {
+                    aggregate(
+                        days,
+                        offset,
+                        snapshot.scanned_at,
+                        self.files.values(),
+                        &snapshot.runs,
+                    )
+                })
+                .clone(),
+        )
+    }
+
+    pub(super) async fn report_singleflight(
+        cache: &Arc<Mutex<UsageScanCache>>,
         home: Option<&Path>,
         db: &Path,
         days: u32,
         offset: i32,
         refresh: bool,
     ) -> CoreResult<UsageResponse> {
-        let needs_refresh = refresh
-            || self
-                .snapshot
-                .as_ref()
-                .is_none_or(|snapshot| snapshot.stamp.elapsed() >= SNAPSHOT_TTL);
-        if needs_refresh {
-            let mut seen = HashSet::new();
-            if let Some(home) = home {
-                self.scan(home, ".claude", "projects", ProviderId::Claude, &mut seen);
-                self.scan(home, ".codex", "sessions", ProviderId::Codex, &mut seen);
-            }
-            self.files.retain(|path, _| seen.contains(path));
-            let scanned_at = Utc::now();
-            self.snapshot = Some(UsageSnapshot {
-                scanned_at,
-                runs: read_local_runs(db, scanned_at - Duration::days(90))?,
-                stamp: Instant::now(),
-                reports: HashMap::new(),
-            });
-        }
-        let snapshot = self.snapshot.as_mut().ok_or_else(|| {
-            t3_core::CoreError::Internal("usage snapshot missing after refresh".into())
-        })?;
-        Ok(snapshot
-            .reports
-            .entry((days, offset))
-            .or_insert_with(|| {
-                aggregate(
-                    days,
-                    offset,
-                    snapshot.scanned_at,
-                    self.files.values(),
-                    &snapshot.runs,
-                )
-            })
-            .clone())
+        let home = home.map(Path::to_path_buf);
+        let db = db.to_path_buf();
+        Self::report_singleflight_with(cache, days, offset, refresh, move |known_files| {
+            scan_usage_sources(home.as_deref(), &db, &known_files)
+        })
+        .await
     }
 
-    fn scan(
-        &mut self,
-        home: &Path,
-        config: &str,
-        transcripts: &str,
-        provider: ProviderId,
-        seen: &mut HashSet<PathBuf>,
-    ) {
-        let config = home.join(config);
-        if fs::symlink_metadata(&config).is_ok_and(|metadata| metadata.is_dir()) {
-            self.scan_directory(config.join(transcripts), provider, seen);
-        }
-    }
-
-    fn scan_directory(&mut self, root: PathBuf, provider: ProviderId, seen: &mut HashSet<PathBuf>) {
-        let mut directories = vec![root];
-        while let Some(path) = directories.pop() {
-            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-                continue;
+    pub(super) async fn report_singleflight_with<F>(
+        cache: &Arc<Mutex<UsageScanCache>>,
+        days: u32,
+        offset: i32,
+        refresh: bool,
+        scan_fn: F,
+    ) -> CoreResult<UsageResponse>
+    where
+        F: FnOnce(HashMap<PathBuf, (Option<SystemTime>, u64)>) -> CoreResult<ScanOutput>
+            + Send
+            + 'static,
+    {
+        let role = {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !refresh
+                && guard
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.stamp.elapsed() < SNAPSHOT_TTL)
+                && let Some(report) = guard.snapshot_report(days, offset)
+            {
+                FlightRole::Hit(report)
+            } else if let Some(flight) = guard.inflight.as_ref() {
+                FlightRole::Follower(Arc::clone(flight))
+            } else {
+                let flight = Arc::new(InFlightScan::new());
+                guard.inflight = Some(Arc::clone(&flight));
+                let known_files = guard
+                    .files
+                    .iter()
+                    .map(|(path, cached)| (path.clone(), (cached.modified, cached.len)))
+                    .collect();
+                FlightRole::Leader {
+                    flight,
+                    known_files,
+                }
             }
-            let Ok(entries) = fs::read_dir(path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let Ok(kind) = entry.file_type() else {
-                    continue;
+        };
+
+        match role {
+            FlightRole::Hit(report) => Ok(report),
+            FlightRole::Follower(flight) => {
+                flight.wait().await.map_err(CoreError::Internal)?;
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.snapshot_report(days, offset).ok_or_else(|| {
+                    CoreError::Internal("usage snapshot missing after single-flight scan".into())
+                })
+            }
+            FlightRole::Leader {
+                flight,
+                known_files,
+            } => {
+                let mut inflight_guard = InFlightScanGuard {
+                    cache: Arc::clone(cache),
+                    flight: Arc::clone(&flight),
+                    settled: false,
                 };
-                let path = entry.path();
-                if kind.is_dir() {
-                    directories.push(path);
-                } else if kind.is_file()
-                    && path
-                        .extension()
-                        .is_some_and(|extension| extension == "jsonl")
-                    && self.scan_file(&path, provider.clone()).is_ok()
-                {
-                    seen.insert(path);
+                let joined = tokio::task::spawn_blocking(move || scan_fn(known_files)).await;
+                let scan_res = match joined {
+                    Ok(res) => res,
+                    Err(join_err) => Err(CoreError::Internal(join_err.to_string())),
+                };
+                match scan_res {
+                    Ok(output) => {
+                        let response = {
+                            let mut guard = cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.files.retain(|path, _| output.seen.contains(path));
+                            guard.files.extend(output.updated_files);
+                            guard.snapshot = Some(UsageSnapshot {
+                                scanned_at: output.scanned_at,
+                                runs: output.runs,
+                                stamp: Instant::now(),
+                                reports: HashMap::new(),
+                            });
+                            if guard
+                                .inflight
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                            {
+                                guard.inflight = None;
+                            }
+                            guard.snapshot_report(days, offset).ok_or_else(|| {
+                                CoreError::Internal("usage snapshot missing after refresh".into())
+                            })
+                        };
+                        match response {
+                            Ok(report) => {
+                                flight.finish(Ok(()));
+                                inflight_guard.settled = true;
+                                Ok(report)
+                            }
+                            Err(err) => {
+                                flight.finish(Err(err.to_string()));
+                                inflight_guard.settled = true;
+                                Err(err)
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let mut guard = cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard
+                            .inflight
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                        {
+                            guard.inflight = None;
+                        }
+                        drop(guard);
+                        flight.finish(Err(err.to_string()));
+                        inflight_guard.settled = true;
+                        Err(err)
+                    }
                 }
             }
         }
     }
+}
 
-    fn scan_file(&mut self, path: &Path, provider: ProviderId) -> io::Result<()> {
-        let mut options = File::options();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(transcript_open_flags()?);
-        }
-        let file = options.open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not a regular transcript",
-            ));
-        }
-        let modified = metadata.modified().ok();
-        let len = metadata.len();
-        if self
-            .files
-            .get(path)
-            .is_some_and(|cached| cached.modified == modified && cached.len == len)
-        {
-            return Ok(());
-        }
-        let samples = parse_transcript(BufReader::new(file), provider.clone())?;
-        self.files.insert(
-            path.to_owned(),
-            CachedFile {
-                modified,
-                len,
-                provider,
-                samples,
-            },
+pub(super) fn scan_usage_sources(
+    home: Option<&Path>,
+    db: &Path,
+    known_files: &HashMap<PathBuf, (Option<SystemTime>, u64)>,
+) -> CoreResult<ScanOutput> {
+    let mut seen = HashSet::new();
+    let mut updated_files = HashMap::new();
+    if let Some(home) = home {
+        scan(
+            home,
+            ".claude",
+            "projects",
+            ProviderId::Claude,
+            known_files,
+            &mut seen,
+            &mut updated_files,
         );
-        Ok(())
+        scan(
+            home,
+            ".codex",
+            "sessions",
+            ProviderId::Codex,
+            known_files,
+            &mut seen,
+            &mut updated_files,
+        );
     }
+    let scanned_at = Utc::now();
+    let runs = read_local_runs(db, scanned_at - Duration::days(90))?;
+    Ok(ScanOutput {
+        seen,
+        updated_files,
+        scanned_at,
+        runs,
+    })
+}
+
+fn scan(
+    home: &Path,
+    config: &str,
+    transcripts: &str,
+    provider: ProviderId,
+    known_files: &HashMap<PathBuf, (Option<SystemTime>, u64)>,
+    seen: &mut HashSet<PathBuf>,
+    updated_files: &mut HashMap<PathBuf, CachedFile>,
+) {
+    let config = home.join(config);
+    if fs::symlink_metadata(&config).is_ok_and(|metadata| metadata.is_dir()) {
+        scan_directory(
+            config.join(transcripts),
+            provider,
+            known_files,
+            seen,
+            updated_files,
+        );
+    }
+}
+
+fn scan_directory(
+    root: PathBuf,
+    provider: ProviderId,
+    known_files: &HashMap<PathBuf, (Option<SystemTime>, u64)>,
+    seen: &mut HashSet<PathBuf>,
+    updated_files: &mut HashMap<PathBuf, CachedFile>,
+) {
+    let mut directories = vec![root];
+    while let Some(path) = directories.pop() {
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
+                && scan_file(&path, provider.clone(), known_files, updated_files).is_ok()
+            {
+                seen.insert(path);
+            }
+        }
+    }
+}
+
+fn scan_file(
+    path: &Path,
+    provider: ProviderId,
+    known_files: &HashMap<PathBuf, (Option<SystemTime>, u64)>,
+    updated_files: &mut HashMap<PathBuf, CachedFile>,
+) -> io::Result<()> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(transcript_open_flags()?);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular transcript",
+        ));
+    }
+    let modified = metadata.modified().ok();
+    let len = metadata.len();
+    if known_files
+        .get(path)
+        .is_some_and(|&(cached_modified, cached_len)| {
+            cached_modified == modified && cached_len == len
+        })
+    {
+        return Ok(());
+    }
+    let samples = parse_transcript(BufReader::new(file), provider.clone())?;
+    updated_files.insert(
+        path.to_owned(),
+        CachedFile {
+            modified,
+            len,
+            provider,
+            samples,
+        },
+    );
+    Ok(())
 }
