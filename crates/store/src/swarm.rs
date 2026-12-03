@@ -1,20 +1,7 @@
 use super::*;
-use t3_core::{
-    InteractionMode, RuntimeMode, SwarmBoardSnapshot, SwarmMember, SwarmMemberState, SwarmMessage,
-};
+use t3_core::{SwarmBoardSnapshot, SwarmMember, SwarmMemberState, SwarmMessage};
 
 const SNAPSHOT_MESSAGES: usize = 50;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SwarmWakeDeliveryRow {
-    pub thread_id: Uuid,
-    pub run_id: Uuid,
-    pub from_seq: i64,
-    pub to_seq: i64,
-    pub redeliveries: u8,
-    pub wake_depth: u8,
-    pub mode_ceiling: Option<(RuntimeMode, InteractionMode)>,
-}
 
 impl SqliteStore {
     pub async fn ensure_swarm_board(&self, coordinator: Thread) -> CoreResult<SwarmBoardSnapshot> {
@@ -255,149 +242,57 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn upsert_swarm_wake_delivery(&self, row: SwarmWakeDeliveryRow) -> CoreResult<()> {
+    /// Idempotently inserts a run-scoped system notice using the v2 partial unique index
+    /// `(board_id, sender_run_id, notice_kind)`. Returns `Ok(None)` if already posted.
+    pub async fn append_swarm_notice_once(
+        &self,
+        board_id: Uuid,
+        sender: String,
+        text: String,
+        mentions: Vec<String>,
+        sender_run_id: Uuid,
+        notice_kind: String,
+    ) -> CoreResult<Option<SwarmMessage>> {
         self.with_writer(move |connection| {
-            let mode_ceiling_json = row
-                .mode_ceiling
-                .as_ref()
-                .map(encode)
-                .transpose()?;
-            connection
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            let created_at = Utc::now();
+            let changed = tx
                 .execute(
-                    "INSERT INTO swarm_wake_deliveries (
-                        thread_id, run_id, from_seq, to_seq, redeliveries, wake_depth, mode_ceiling_json, created_at
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                    ON CONFLICT(thread_id, run_id, from_seq, to_seq) DO UPDATE SET
-                        redeliveries = excluded.redeliveries,
-                        wake_depth = excluded.wake_depth,
-                        mode_ceiling_json = excluded.mode_ceiling_json",
+                    "INSERT OR IGNORE INTO swarm_messages (
+                        board_id, sender, sender_run_id, notice_kind, text, mentions_json, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
-                        row.thread_id.to_string(),
-                        row.run_id.to_string(),
-                        row.from_seq,
-                        row.to_seq,
-                        i64::from(row.redeliveries),
-                        i64::from(row.wake_depth),
-                        mode_ceiling_json,
-                        timestamp(Utc::now()),
+                        board_id.to_string(),
+                        sender,
+                        sender_run_id.to_string(),
+                        notice_kind,
+                        text,
+                        encode(&mentions)?,
+                        timestamp(created_at)
                     ],
                 )
                 .map_err(storage_error)?;
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn list_swarm_wake_deliveries(
-        &self,
-        thread_id: Uuid,
-    ) -> CoreResult<Vec<SwarmWakeDeliveryRow>> {
-        self.with_reader(move |connection| {
-            query_all(
-                connection,
-                "SELECT thread_id, run_id, from_seq, to_seq, redeliveries, wake_depth, mode_ceiling_json
-                 FROM swarm_wake_deliveries
-                 WHERE thread_id = ?1
-                 ORDER BY rowid ASC",
-                [thread_id.to_string()],
-                |row| {
-                    let redeliveries: i64 = row.get(4)?;
-                    let wake_depth: i64 = row.get(5)?;
-                    let mode_ceiling_json: Option<String> = row.get(6)?;
-                    let mode_ceiling = mode_ceiling_json
-                        .as_deref()
-                        .map(|raw| {
-                            serde_json::from_str(raw).map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    6,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })
-                        })
-                        .transpose()?;
-                    Ok(SwarmWakeDeliveryRow {
-                        thread_id: parse(row, 0)?,
-                        run_id: parse(row, 1)?,
-                        from_seq: row.get(2)?,
-                        to_seq: row.get(3)?,
-                        redeliveries: u8::try_from(redeliveries).unwrap_or(u8::MAX),
-                        wake_depth: u8::try_from(wake_depth).unwrap_or(u8::MAX),
-                        mode_ceiling,
-                    })
-                },
-            )
-        })
-        .await
-    }
-
-    pub async fn replace_swarm_wake_deliveries(
-        &self,
-        thread_id: Uuid,
-        rows: Vec<SwarmWakeDeliveryRow>,
-    ) -> CoreResult<()> {
-        self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            tx.execute(
-                "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1",
-                [thread_id.to_string()],
-            )
-            .map_err(storage_error)?;
-            let now = timestamp(Utc::now());
-            for row in rows {
-                let mode_ceiling_json = row
-                    .mode_ceiling
-                    .as_ref()
-                    .map(encode)
-                    .transpose()?;
-                tx.execute(
-                    "INSERT INTO swarm_wake_deliveries (
-                        thread_id, run_id, from_seq, to_seq, redeliveries, wake_depth, mode_ceiling_json, created_at
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        row.thread_id.to_string(),
-                        row.run_id.to_string(),
-                        row.from_seq,
-                        row.to_seq,
-                        i64::from(row.redeliveries),
-                        i64::from(row.wake_depth),
-                        mode_ceiling_json,
-                        &now,
-                    ],
-                )
-                .map_err(storage_error)?;
+            if changed == 0 {
+                tx.commit().map_err(storage_error)?;
+                return Ok(None);
             }
-            tx.commit().map_err(storage_error)?;
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn delete_swarm_wake_deliveries(
-        &self,
-        thread_id: Uuid,
-        run_ids: &[Uuid],
-    ) -> CoreResult<()> {
-        if run_ids.is_empty() {
-            return Ok(());
-        }
-        let run_ids: Vec<String> = run_ids.iter().map(Uuid::to_string).collect();
-        self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
+            let seq = tx.last_insert_rowid();
             tx.execute(
-                "DELETE FROM swarm_wake_deliveries
-                 WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
-                params![thread_id.to_string(), encode(&run_ids)?],
+                "UPDATE swarm_boards SET updated_at = ?2 WHERE id = ?1",
+                params![board_id.to_string(), timestamp(created_at)],
             )
             .map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
-            Ok(())
+            Ok(Some(SwarmMessage {
+                seq,
+                board_id,
+                sender,
+                text,
+                mentions,
+                created_at,
+            }))
         })
         .await
     }
@@ -540,50 +435,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wake_delivery_persistence_roundtrip_and_replace() {
+    async fn append_swarm_notice_once_deduplicates_by_board_run_and_kind() {
         let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
-        let thread_id = Uuid::new_v4();
-        let run1 = Uuid::new_v4();
-        let run2 = Uuid::new_v4();
-
-        let row1 = SwarmWakeDeliveryRow {
-            thread_id,
-            run_id: run1,
-            from_seq: 1,
-            to_seq: 3,
-            redeliveries: 0,
-            wake_depth: 1,
-            mode_ceiling: Some((RuntimeMode::FullAccess, InteractionMode::Default)),
-        };
-        let row2 = SwarmWakeDeliveryRow {
-            thread_id,
-            run_id: run2,
-            from_seq: 4,
-            to_seq: 5,
-            redeliveries: 1,
-            wake_depth: 2,
-            mode_ceiling: None,
-        };
-
-        store
-            .upsert_swarm_wake_delivery(row1.clone())
+        let project = store
+            .create_project("p".into(), PathBuf::from("/tmp/p"))
             .await
             .unwrap();
-        store
-            .upsert_swarm_wake_delivery(row2.clone())
-            .await
-            .unwrap();
-        let listed = store.list_swarm_wake_deliveries(thread_id).await.unwrap();
-        assert_eq!(listed, vec![row1, row2.clone()]);
+        let coord = test_thread(project.id, "coordinator");
+        store.create_thread(coord.clone()).await.unwrap();
+        let board = store.ensure_swarm_board(coord).await.unwrap();
+        let run_id = Uuid::new_v4();
 
-        let mut updated = row2;
-        updated.redeliveries = 2;
-        store
-            .replace_swarm_wake_deliveries(thread_id, vec![updated.clone()])
+        let first = store
+            .append_swarm_notice_once(
+                board.board_id,
+                "system".into(),
+                "worker ended without posting".into(),
+                vec![],
+                run_id,
+                "silent_finish".into(),
+            )
             .await
             .unwrap();
-        let after_replace = store.list_swarm_wake_deliveries(thread_id).await.unwrap();
-        assert_eq!(after_replace, vec![updated]);
+        assert!(first.is_some());
+
+        let dup = store
+            .append_swarm_notice_once(
+                board.board_id,
+                "system".into(),
+                "duplicate notice".into(),
+                vec![],
+                run_id,
+                "silent_finish".into(),
+            )
+            .await
+            .unwrap();
+        assert!(dup.is_none());
+
+        let other_kind = store
+            .append_swarm_notice_once(
+                board.board_id,
+                "system".into(),
+                "quota notice".into(),
+                vec![],
+                run_id,
+                "quota_hold".into(),
+            )
+            .await
+            .unwrap();
+        assert!(other_kind.is_some());
+        assert_eq!(store.count_swarm_messages(board.board_id).await.unwrap(), 2);
     }
 
     #[tokio::test]

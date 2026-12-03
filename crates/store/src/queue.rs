@@ -75,43 +75,163 @@ impl SqliteStore {
     ) -> CoreResult<(Run, TurnItem)> {
         let cfg = self.storage_cfg.clone();
         self.with_writer(move |connection| {
-            immediate_tx(connection, |tx| {
-                run.ordinal = tx
-                    .query_row(
-                        "SELECT coalesce(max(ordinal), 0) + 1 FROM runs WHERE thread_id = ?1",
-                        [run.thread_id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .map_err(storage_error)?;
-                insert_run(tx, &run)?;
-                tx.execute(
-                    "INSERT INTO queued_run_inputs (run_id, input_json) VALUES (?1, ?2)",
-                    params![run.id.to_string(), encode(&input)?],
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            run.ordinal = tx
+                .query_row(
+                    "SELECT coalesce(max(ordinal), 0) + 1 FROM runs WHERE thread_id = ?1",
+                    [run.thread_id.to_string()],
+                    |row| row.get(0),
                 )
                 .map_err(storage_error)?;
-                let item = insert_item(
-                    tx,
-                    item,
-                    &cfg,
-                    ItemPosition {
-                        id: Uuid::new_v4(),
-                        ordinal: None,
-                        created_at: Utc::now(),
-                    },
-                    true,
-                )?;
-                Ok((run, item))
-            })
+            insert_run(&tx, &run)?;
+            tx.execute(
+                "INSERT INTO queued_run_inputs (run_id, input_json) VALUES (?1, ?2)",
+                params![run.id.to_string(), encode(&input)?],
+            )
+            .map_err(storage_error)?;
+            let item = insert_item(
+                &tx,
+                item,
+                &cfg,
+                ItemPosition {
+                    id: Uuid::new_v4(),
+                    ordinal: None,
+                    created_at: Utc::now(),
+                },
+                true,
+            )?;
+            tx.commit().map_err(storage_error)?;
+            Ok((run, item))
+        })
+        .await
+    }
+
+    pub async fn enqueue_scheduled_run(
+        &self,
+        mut run: Run,
+        item: NewTurnItem,
+        input: QueuedRunInput,
+        trigger: RunTrigger,
+        not_before: Option<DateTime<Utc>>,
+        dedupe_key: Option<String>,
+    ) -> CoreResult<(Run, Option<TurnItem>)> {
+        let cfg = self.storage_cfg.clone();
+        self.with_writer(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            let not_before_str = not_before.map(timestamp);
+            if let Some(ref key) = dedupe_key {
+                let existing_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM runs WHERE thread_id = ?1 AND status = ?2 AND dedupe_key = ?3 LIMIT 1",
+                        params![run.thread_id.to_string(), encode(&RunStatus::Queued)?, key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                if let Some(existing_id) = existing_id {
+                    tx.execute(
+                        "UPDATE runs SET prompt = ?2, trigger = ?3, not_before = ?4 WHERE id = ?1",
+                        params![&existing_id, &run.prompt, trigger.as_str(), not_before_str],
+                    )
+                    .map_err(storage_error)?;
+                    tx.execute(
+                        "UPDATE queued_run_inputs SET input_json = ?2 WHERE run_id = ?1",
+                        params![&existing_id, encode(&input)?],
+                    )
+                    .map_err(storage_error)?;
+                    let updated = tx
+                        .query_row(
+                            "SELECT id, thread_id, ordinal, provider, model, effort, status, prompt,
+                                provider_session_id, input_tokens, output_tokens, cache_read_tokens,
+                                cache_creation_tokens, reasoning_tokens, duration_ms, error_message,
+                                started_at, completed_at
+                             FROM runs WHERE id = ?1",
+                            [&existing_id],
+                            run_row,
+                        )
+                        .map_err(storage_error)?;
+                    tx.commit().map_err(storage_error)?;
+                    return Ok((updated, None));
+                }
+            }
+            run.ordinal = tx
+                .query_row(
+                    "SELECT coalesce(max(ordinal), 0) + 1 FROM runs WHERE thread_id = ?1",
+                    [run.thread_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            insert_run(&tx, &run)?;
+            tx.execute(
+                "UPDATE runs SET trigger = ?2, not_before = ?3, dedupe_key = ?4 WHERE id = ?1",
+                params![run.id.to_string(), trigger.as_str(), not_before_str, dedupe_key],
+            )
+            .map_err(storage_error)?;
+            tx.execute(
+                "INSERT INTO queued_run_inputs (run_id, input_json) VALUES (?1, ?2)",
+                params![run.id.to_string(), encode(&input)?],
+            )
+            .map_err(storage_error)?;
+            let item = insert_item(
+                &tx,
+                item,
+                &cfg,
+                ItemPosition {
+                    id: Uuid::new_v4(),
+                    ordinal: None,
+                    created_at: Utc::now(),
+                },
+                true,
+            )?;
+            tx.commit().map_err(storage_error)?;
+            Ok((run, Some(item)))
+        })
+        .await
+    }
+
+    pub async fn next_scheduled_wakeup(&self) -> CoreResult<Option<DateTime<Utc>>> {
+        self.with_reader(|connection| {
+            let run_due: Option<String> = connection
+                .query_row(
+                    "SELECT MIN(not_before) FROM runs WHERE status = ?1 AND not_before IS NOT NULL",
+                    [encode(&RunStatus::Queued)?],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            let hold_due: Option<String> = connection
+                .query_row("SELECT MIN(until) FROM provider_holds", [], |row| {
+                    row.get(0)
+                })
+                .map_err(storage_error)?;
+            let parse_dt = |raw: Option<String>| -> CoreResult<Option<DateTime<Utc>>> {
+                raw.map(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .map_err(storage_error)
+                })
+                .transpose()
+            };
+            let next = match (parse_dt(run_due)?, parse_dt(hold_due)?) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            Ok(next)
         })
         .await
     }
 
     pub async fn queued_threads(&self) -> CoreResult<Vec<Uuid>> {
-        self.with_reader(|connection| {
+        let now = timestamp(Utc::now());
+        self.with_reader(move |connection| {
             query_all(
                 connection,
-                "SELECT DISTINCT thread_id FROM runs WHERE status = ?1",
-                [encode(&RunStatus::Queued)?],
+                "SELECT DISTINCT thread_id FROM runs
+                 WHERE status = ?1 AND (not_before IS NULL OR julianday(not_before) <= julianday(?2))",
+                params![encode(&RunStatus::Queued)?, now],
                 |row| parse(row, 0),
             )
         })
@@ -119,14 +239,17 @@ impl SqliteStore {
     }
 
     pub async fn next_queued_run(&self, thread_id: Uuid) -> CoreResult<Option<QueuedRun>> {
+        let now = timestamp(Utc::now());
         self.with_reader(move |connection| {
             connection
                 .query_row(
                     "SELECT runs.id, runs.prompt, inputs.input_json,
                 CASE WHEN runs.restart_resumes > 0 THEN runs.provider_session_id END
              FROM runs JOIN queued_run_inputs AS inputs ON inputs.run_id = runs.id
-             WHERE runs.thread_id = ?1 AND runs.status = ?2 ORDER BY runs.ordinal LIMIT 1",
-                    params![thread_id.to_string(), encode(&RunStatus::Queued)?],
+             WHERE runs.thread_id = ?1 AND runs.status = ?2
+               AND (runs.not_before IS NULL OR julianday(runs.not_before) <= julianday(?3))
+             ORDER BY runs.ordinal LIMIT 1",
+                    params![thread_id.to_string(), encode(&RunStatus::Queued)?, now],
                     |row| {
                         Ok(QueuedRun {
                             id: parse(row, 0)?,
@@ -180,7 +303,9 @@ impl SqliteStore {
     ) -> CoreResult<bool> {
         let cfg = self.storage_cfg.clone();
         self.with_writer(move |connection| {
-            immediate_tx(connection, |tx| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let changed = tx
                 .execute(
                     "UPDATE runs SET prompt = ?3 WHERE id = ?1 AND thread_id = ?2 AND status = ?4",
@@ -205,7 +330,7 @@ impl SqliteStore {
                     (_, text) = prune::prune_payload(payload, text, cfg.max_payload_bytes)?;
                 }
                 let (blob_hash, compressed_bytes) =
-                    store_item_blob(tx, &text, raw_bytes, &cfg)?;
+                    store_item_blob(&tx, &text, raw_bytes, &cfg)?;
                 let item_id: Option<String> = tx
                     .query_row(
                         "SELECT id FROM turn_items WHERE run_id = ?1 AND thread_id = ?2 AND kind = ?3
@@ -280,8 +405,8 @@ impl SqliteStore {
                     }
                 }
             }
-                Ok(changed != 0)
-            })
+            tx.commit().map_err(storage_error)?;
+            Ok(changed != 0)
         })
         .await
     }
@@ -304,35 +429,32 @@ impl SqliteStore {
 
     pub async fn cancel_queued_run(&self, thread_id: Uuid, run_id: Uuid) -> CoreResult<bool> {
         self.with_writer(move |connection| {
-            immediate_tx(connection, |tx| {
-                let changed = tx
-                    .execute(
-                        "UPDATE runs SET status = ?3, completed_at = ?4, error_message = 'Interrupted'
-                     WHERE id = ?1 AND thread_id = ?2 AND status = ?5",
-                        params![
-                            run_id.to_string(),
-                            thread_id.to_string(),
-                            encode(&RunStatus::Cancelled)?,
-                            timestamp(Utc::now()),
-                            encode(&RunStatus::Queued)?
-                        ],
-                    )
-                    .map_err(storage_error)?
-                    != 0;
-                if changed {
-                    tx.execute(
-                        "DELETE FROM queued_run_inputs WHERE run_id = ?1",
-                        [run_id.to_string()],
-                    )
-                    .map_err(storage_error)?;
-                    tx.execute(
-                        "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id = ?2",
-                        params![thread_id.to_string(), run_id.to_string()],
-                    )
-                    .map_err(storage_error)?;
-                }
-                Ok(changed)
-            })
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            let changed = tx
+                .execute(
+                    "UPDATE runs SET status = ?3, completed_at = ?4, error_message = 'Interrupted'
+                 WHERE id = ?1 AND thread_id = ?2 AND status = ?5",
+                    params![
+                        run_id.to_string(),
+                        thread_id.to_string(),
+                        encode(&RunStatus::Cancelled)?,
+                        timestamp(Utc::now()),
+                        encode(&RunStatus::Queued)?
+                    ],
+                )
+                .map_err(storage_error)?
+                != 0;
+            if changed {
+                tx.execute(
+                    "DELETE FROM queued_run_inputs WHERE run_id = ?1",
+                    [run_id.to_string()],
+                )
+                .map_err(storage_error)?;
+            }
+            tx.commit().map_err(storage_error)?;
+            Ok(changed)
         })
         .await
     }
@@ -347,26 +469,30 @@ impl SqliteStore {
         pre_tree: String,
     ) -> CoreResult<String> {
         self.with_writer(move |connection| {
-            immediate_tx(connection, |tx| {
-                tx.execute(
-                    "INSERT INTO run_checkpoints (run_id, thread_id, pre_tree, created_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(run_id) DO NOTHING",
-                    params![
-                        run_id.to_string(),
-                        thread_id.to_string(),
-                        pre_tree,
-                        timestamp(Utc::now())
-                    ],
-                )
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage_error)?;
-                tx.query_row(
+            tx.execute(
+                "INSERT INTO run_checkpoints (run_id, thread_id, pre_tree, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(run_id) DO NOTHING",
+                params![
+                    run_id.to_string(),
+                    thread_id.to_string(),
+                    pre_tree,
+                    timestamp(Utc::now())
+                ],
+            )
+            .map_err(storage_error)?;
+            let saved = tx
+                .query_row(
                     "SELECT pre_tree FROM run_checkpoints WHERE run_id = ?1",
                     [run_id.to_string()],
                     |row| row.get(0),
                 )
-                .map_err(storage_error)
-            })
+                .map_err(storage_error)?;
+            tx.commit().map_err(storage_error)?;
+            Ok(saved)
         })
         .await
     }
@@ -422,77 +548,76 @@ impl SqliteStore {
         session: Option<String>,
     ) -> CoreResult<Run> {
         self.with_writer(move |connection| {
-            immediate_tx(connection, |tx| {
-                let now = timestamp(Utc::now());
-                let run = tx
-                    .query_row(
-                        "UPDATE runs SET status = ?2, provider_session_id = ?3,
-                        started_at = CASE WHEN restart_resumes > 0 THEN started_at ELSE ?4 END
-                     WHERE id = ?1 AND status = ?5
-                     RETURNING id, thread_id, ordinal, provider, model, effort, status, prompt,
-                        provider_session_id, input_tokens, output_tokens, cache_read_tokens,
-                        cache_creation_tokens, reasoning_tokens, duration_ms, error_message,
-                        started_at, completed_at",
-                        params![
-                            id.to_string(),
-                            encode(&RunStatus::Running)?,
-                            session,
-                            now,
-                            encode(&RunStatus::Queued)?
-                        ],
-                        run_row,
-                    )
-                    .map_err(storage_error)?;
-                tx.execute(
-                    "UPDATE threads SET status = ?2, model_selection = ?3, provider_session_id = ?4,
-                        updated_at = ?5 WHERE id = ?1",
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            let now = timestamp(Utc::now());
+            let run = tx
+                .query_row(
+                    "UPDATE runs SET status = ?2, provider_session_id = ?3,
+                    started_at = CASE WHEN restart_resumes > 0 THEN started_at ELSE ?4 END
+                 WHERE id = ?1 AND status = ?5
+                 RETURNING id, thread_id, ordinal, provider, model, effort, status, prompt,
+                    provider_session_id, input_tokens, output_tokens, cache_read_tokens,
+                    cache_creation_tokens, reasoning_tokens, duration_ms, error_message,
+                    started_at, completed_at",
                     params![
-                        run.thread_id.to_string(),
-                        encode(&ThreadStatus::Running)?,
-                        encode(&selection)?,
+                        id.to_string(),
+                        encode(&RunStatus::Running)?,
                         session,
-                        now
+                        now,
+                        encode(&RunStatus::Queued)?
                     ],
+                    run_row,
                 )
                 .map_err(storage_error)?;
-                // The inputs stay until the run finishes so a restart can queue the run again.
-                Ok(run)
-            })
+            tx.execute(
+                "UPDATE threads SET status = ?2, model_selection = ?3, provider_session_id = ?4,
+                    updated_at = ?5 WHERE id = ?1",
+                params![
+                    run.thread_id.to_string(),
+                    encode(&ThreadStatus::Running)?,
+                    encode(&selection)?,
+                    session,
+                    now
+                ],
+            )
+            .map_err(storage_error)?;
+            // The inputs stay until the run finishes so a restart can queue the run again.
+            tx.commit().map_err(storage_error)?;
+            Ok(run)
         })
         .await
     }
 
     pub async fn cancel_queued_runs(&self, thread_id: Uuid) -> CoreResult<Vec<Uuid>> {
         self.with_writer(move |connection| {
-            immediate_tx(connection, |tx| {
-                let ids: Vec<Uuid> = query_all(
-                    tx,
-                    "UPDATE runs SET status = ?2, completed_at = ?3, error_message = 'Interrupted'
-                     WHERE thread_id = ?1 AND status = ?4 RETURNING id",
-                    params![
-                        thread_id.to_string(),
-                        encode(&RunStatus::Cancelled)?,
-                        timestamp(Utc::now()),
-                        encode(&RunStatus::Queued)?
-                    ],
-                    |row| parse(row, 0),
-                )?;
-                if !ids.is_empty() {
-                    let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
-                    let encoded_ids = encode(&id_strings)?;
-                    tx.execute(
-                        "DELETE FROM queued_run_inputs WHERE run_id IN (SELECT value FROM json_each(?1))",
-                        [&encoded_ids],
-                    )
-                    .map_err(storage_error)?;
-                    tx.execute(
-                        "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
-                        params![thread_id.to_string(), &encoded_ids],
-                    )
-                    .map_err(storage_error)?;
-                }
-                Ok(ids)
-            })
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            let ids: Vec<Uuid> = query_all(
+                &tx,
+                "UPDATE runs SET status = ?2, completed_at = ?3, error_message = 'Interrupted'
+                 WHERE thread_id = ?1 AND status = ?4 RETURNING id",
+                params![
+                    thread_id.to_string(),
+                    encode(&RunStatus::Cancelled)?,
+                    timestamp(Utc::now()),
+                    encode(&RunStatus::Queued)?
+                ],
+                |row| parse(row, 0),
+            )?;
+            if !ids.is_empty() {
+                let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+                let encoded_ids = encode(&id_strings)?;
+                tx.execute(
+                    "DELETE FROM queued_run_inputs WHERE run_id IN (SELECT value FROM json_each(?1))",
+                    [&encoded_ids],
+                )
+                .map_err(storage_error)?;
+            }
+            tx.commit().map_err(storage_error)?;
+            Ok(ids)
         })
         .await
     }
@@ -504,7 +629,9 @@ impl SqliteStore {
     ) -> CoreResult<FinishedRunOutcome> {
         let cfg = self.storage_cfg.clone();
         self.with_writer(move |connection| {
-            immediate_tx(connection, |tx| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let now = timestamp(Utc::now());
             require_change(
                 tx.execute(
@@ -554,14 +681,14 @@ impl SqliteStore {
                         |row| row.get(0),
                     )
                     .map_err(storage_error)?;
-                insert_run(tx, &followup.run)?;
+                insert_run(&tx, &followup.run)?;
                 tx.execute(
                     "INSERT INTO queued_run_inputs (run_id, input_json) VALUES (?1, ?2)",
                     params![followup.run.id.to_string(), encode(&followup.input)?],
                 )
                 .map_err(storage_error)?;
                 let item = insert_item(
-                    tx,
+                    &tx,
                     followup.item,
                     &cfg,
                     ItemPosition {
@@ -582,10 +709,10 @@ impl SqliteStore {
                     |row| row.get(0),
                 )
                 .map_err(storage_error)?;
-                Ok(FinishedRunOutcome {
-                    followup: enqueued,
-                    has_queued_runs,
-                })
+            tx.commit().map_err(storage_error)?;
+            Ok(FinishedRunOutcome {
+                followup: enqueued,
+                has_queued_runs,
             })
         })
         .await
@@ -687,64 +814,6 @@ mod tests {
             })
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn coalescing_legacy_queued_run_preserves_raw_provider() {
-        let (store, thread_id) = fixture().await;
-        let run = queued_run(thread_id);
-        let item = NewTurnItem {
-            thread_id,
-            run_id: run.id,
-            kind: t3_core::TurnItemKind::UserMessage,
-            summary: None,
-            payload: serde_json::json!({"text": "queued"}),
-            searchable_text: None,
-        };
-        let mut raw_input = serde_json::to_value(QueuedRunInput {
-            model_selection: mock_selection(),
-            attachment_ids: Vec::new(),
-            notify_parent: true,
-            wake_depth: 0,
-            mode_ceiling: None,
-            verify_fix_depth: 0,
-            last_verify_signature: None,
-            verify_dead_ends: Vec::new(),
-            fallback_attempts: 0,
-        })
-        .unwrap();
-        raw_input["model_selection"]["provider"] = serde_json::json!("antigravity");
-        let (run, _) = store
-            .enqueue_run(run, item, serde_json::from_value(raw_input).unwrap())
-            .await
-            .unwrap();
-
-        let queued = store.queued_run(thread_id, run.id).await.unwrap().unwrap();
-        assert_eq!(
-            queued.input.model_selection.provider.as_str(),
-            "antigravity"
-        );
-        assert!(
-            store
-                .update_queued_run(thread_id, run.id, "coalesced wake".into(), queued.input)
-                .await
-                .unwrap()
-        );
-
-        let provider: String = store
-            .with_reader(move |connection| {
-                connection
-                    .query_row(
-                        "SELECT json_extract(input_json, '$.model_selection.provider')
-                         FROM queued_run_inputs WHERE run_id = ?1",
-                        [run.id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .map_err(storage_error)
-            })
-            .await
-            .unwrap();
-        assert_eq!(provider, "antigravity");
     }
 
     #[tokio::test]
@@ -1473,102 +1542,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_or_recovering_runs_deletes_swarm_wake_deliveries() {
+    async fn scheduled_run_respects_not_before_and_coalesces_by_dedupe_key() {
         let (store, thread_id) = fixture().await;
         let input = QueuedRunInput {
             model_selection: mock_selection(),
             attachment_ids: Vec::new(),
             notify_parent: false,
-            wake_depth: 8,
+            wake_depth: 0,
             mode_ceiling: None,
             verify_fix_depth: 0,
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
         };
-        let run_a = queued_run(thread_id);
-        let item_a = NewTurnItem {
+        let future = Utc::now() + chrono::Duration::seconds(60);
+        let run1 = queued_run(thread_id);
+        let item1 = NewTurnItem {
             thread_id,
-            run_id: run_a.id,
+            run_id: run1.id,
             kind: t3_core::TurnItemKind::UserMessage,
             summary: None,
-            payload: serde_json::json!({"text": "wake a"}),
+            payload: serde_json::json!({"text": "first"}),
             searchable_text: None,
         };
-        let (run_a, _) = store
-            .enqueue_run(run_a, item_a, input.clone())
+        let (saved1, created_item) = store
+            .enqueue_scheduled_run(
+                run1,
+                item1,
+                input.clone(),
+                RunTrigger::SwarmWake,
+                Some(future),
+                Some("swarm-wake".into()),
+            )
             .await
             .unwrap();
-        let run_b = queued_run(thread_id);
-        let item_b = NewTurnItem {
+        assert!(created_item.is_some());
+        // Not due yet.
+        assert!(store.queued_threads().await.unwrap().is_empty());
+        assert!(store.next_queued_run(thread_id).await.unwrap().is_none());
+        assert!(store.next_scheduled_wakeup().await.unwrap().is_some());
+
+        // Coalesce with same dedupe_key and move not_before to the past.
+        let mut run2 = queued_run(thread_id);
+        run2.prompt = "coalesced wake".into();
+        let item2 = NewTurnItem {
             thread_id,
-            run_id: run_b.id,
+            run_id: run2.id,
             kind: t3_core::TurnItemKind::UserMessage,
             summary: None,
-            payload: serde_json::json!({"text": "wake b"}),
+            payload: serde_json::json!({"text": "coalesced wake"}),
             searchable_text: None,
         };
-        let (run_b, _) = store.enqueue_run(run_b, item_b, input).await.unwrap();
-
-        for (idx, run_id) in [run_a.id, run_b.id].into_iter().enumerate() {
-            store
-                .upsert_swarm_wake_delivery(SwarmWakeDeliveryRow {
-                    thread_id,
-                    run_id,
-                    from_seq: idx as i64,
-                    to_seq: (idx + 1) as i64,
-                    redeliveries: 0,
-                    wake_depth: 8,
-                    mode_ceiling: None,
-                })
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            store
-                .list_swarm_wake_deliveries(thread_id)
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
-
-        assert!(store.cancel_queued_run(thread_id, run_a.id).await.unwrap());
-        let after_single = store.list_swarm_wake_deliveries(thread_id).await.unwrap();
-        assert_eq!(after_single.len(), 1);
-        assert_eq!(after_single[0].run_id, run_b.id);
-
-        let cancelled = store.cancel_queued_runs(thread_id).await.unwrap();
-        assert_eq!(cancelled, vec![run_b.id]);
-        assert!(
-            store
-                .list_swarm_wake_deliveries(thread_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        let interrupted_id = running_run(&store, thread_id, None).await;
-        store
-            .upsert_swarm_wake_delivery(SwarmWakeDeliveryRow {
-                thread_id,
-                run_id: interrupted_id,
-                from_seq: 2,
-                to_seq: 3,
-                redeliveries: 0,
-                wake_depth: 8,
-                mode_ceiling: None,
-            })
+        let (saved2, second_item) = store
+            .enqueue_scheduled_run(
+                run2,
+                item2,
+                input,
+                RunTrigger::SwarmWake,
+                Some(Utc::now() - chrono::Duration::seconds(1)),
+                Some("swarm-wake".into()),
+            )
             .await
             .unwrap();
-        let recovered = store.recover_interrupted_runs().unwrap();
-        assert_eq!(recovered.cancelled, vec![interrupted_id]);
-        assert!(
-            store
-                .list_swarm_wake_deliveries(thread_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(saved2.id, saved1.id);
+        assert!(second_item.is_none());
+        assert_eq!(store.list_queued_runs(thread_id).await.unwrap().len(), 1);
+        let due = store.next_queued_run(thread_id).await.unwrap().unwrap();
+        assert_eq!(due.id, saved1.id);
+        assert_eq!(due.prompt, "coalesced wake");
     }
 }

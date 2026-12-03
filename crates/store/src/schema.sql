@@ -46,7 +46,10 @@ CREATE TABLE IF NOT EXISTS runs (
     model TEXT NOT NULL,
     effort TEXT,
     status TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'user_message',
     prompt TEXT NOT NULL,
+    not_before TEXT,
+    dedupe_key TEXT,
     provider_session_id TEXT,
     input_tokens INTEGER,
     output_tokens INTEGER,
@@ -61,11 +64,20 @@ CREATE TABLE IF NOT EXISTS runs (
     UNIQUE (id, thread_id)
 );
 CREATE INDEX IF NOT EXISTS runs_thread_ordinal ON runs(thread_id, ordinal);
+CREATE INDEX IF NOT EXISTS runs_status_thread_ordinal ON runs(status, thread_id, ordinal);
+CREATE INDEX IF NOT EXISTS runs_queued_not_before ON runs(status, not_before, ordinal);
+CREATE UNIQUE INDEX IF NOT EXISTS runs_queued_dedupe
+    ON runs(thread_id, dedupe_key)
+    WHERE status = '"queued"' AND dedupe_key IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS provider_hold_releases (
-    provider TEXT PRIMARY KEY NOT NULL,
-    released_at TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS provider_holds (
+    scope_key TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT,
+    until TEXT NOT NULL,
+    reason TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS provider_holds_until ON provider_holds(until);
 
 CREATE TABLE IF NOT EXISTS run_orphan_processes (
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -146,7 +158,6 @@ CREATE TABLE IF NOT EXISTS queued_run_inputs (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     input_json TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS runs_status_thread_ordinal ON runs(status, thread_id, ordinal);
 
 CREATE TABLE IF NOT EXISTS run_checkpoints (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -185,24 +196,31 @@ CREATE TABLE IF NOT EXISTS swarm_messages (
     board_id TEXT NOT NULL REFERENCES swarm_boards(id) ON DELETE CASCADE,
     sender TEXT NOT NULL,
     sender_run_id TEXT,
+    notice_kind TEXT,
     text TEXT NOT NULL,
     mentions_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS swarm_messages_board_seq ON swarm_messages(board_id, seq);
+CREATE INDEX IF NOT EXISTS swarm_messages_board_sender_run
+    ON swarm_messages(board_id, sender, sender_run_id);
+CREATE UNIQUE INDEX IF NOT EXISTS swarm_messages_unique_run_notice
+    ON swarm_messages(board_id, sender_run_id, notice_kind)
+    WHERE sender_run_id IS NOT NULL AND notice_kind IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS swarm_wake_deliveries (
-    thread_id TEXT NOT NULL,
-    run_id TEXT NOT NULL,
-    from_seq INTEGER NOT NULL,
-    to_seq INTEGER NOT NULL,
-    redeliveries INTEGER NOT NULL DEFAULT 0,
-    wake_depth INTEGER NOT NULL DEFAULT 0,
-    mode_ceiling_json TEXT,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (thread_id, run_id, from_seq, to_seq)
+CREATE TABLE IF NOT EXISTS routine_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    routine_id TEXT NOT NULL,
+    trigger_source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    summary TEXT,
+    error TEXT,
+    started_at TEXT NOT NULL,
+    completed_at TEXT
 );
-CREATE INDEX IF NOT EXISTS swarm_wake_deliveries_thread ON swarm_wake_deliveries(thread_id);
+CREATE INDEX IF NOT EXISTS routine_runs_routine_started
+    ON routine_runs(routine_id, started_at DESC);
 
 CREATE TABLE IF NOT EXISTS thread_context (
     thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
