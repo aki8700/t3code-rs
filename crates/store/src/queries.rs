@@ -304,6 +304,42 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn find_turn_item_ordinal_offset(
+        &self,
+        thread_id: Uuid,
+        target_ordinal: i64,
+    ) -> CoreResult<(Option<usize>, usize)> {
+        self.with_reader(move |connection| {
+            let total: usize = connection
+                .query_row(
+                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
+                    [thread_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            let exists: Option<i64> = connection
+                .query_row(
+                    "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND ordinal = ?2",
+                    params![thread_id.to_string(), target_ordinal],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(storage_error)?;
+            if exists.is_none() {
+                return Ok((None, total));
+            }
+            let offset: usize = connection
+                .query_row(
+                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
+                    params![thread_id.to_string(), target_ordinal],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            Ok((Some(offset), total))
+        })
+        .await
+    }
+
     pub async fn clear_thread_worktree(&self, child_id: Uuid) -> CoreResult<()> {
         self.with_writer(move |connection| {
             connection
