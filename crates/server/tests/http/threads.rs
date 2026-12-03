@@ -14,6 +14,66 @@ use t3_server::{ServerState, router};
 use uuid::Uuid;
 
 #[tokio::test]
+async fn thread_diff_handles_unmanaged_and_broken_workspaces() {
+    let tmp = TempDir::new();
+    let state = tmp.state(AuthConfig::LocalOnly);
+    let app = router(state);
+    let unmanaged = tmp.0.join("unmanaged");
+    std::fs::create_dir(&unmanaged).unwrap();
+    let unmanaged_id = create_parent(&app, &unmanaged).await;
+    let (status, body) = json_response(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{unmanaged_id}/diff"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(summary["git_managed"], false);
+    assert_eq!(summary["files"], json!([]));
+
+    std::fs::remove_dir(&unmanaged).unwrap();
+    let (status, _) = json_response(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{unmanaged_id}/diff"),
+        Value::Null,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+
+    let broken = tmp.0.join("broken");
+    std::fs::create_dir(&broken).unwrap();
+    std::fs::write(broken.join(".git"), "not a gitdir").unwrap();
+    let broken_id = create_parent(&app, &broken).await;
+    let (status, _) = json_response(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{broken_id}/diff"),
+        Value::Null,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+
+    let repo = tmp.0.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let repo_id = create_parent(&app, &repo).await;
+    let (status, body) = json_response(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{repo_id}/diff"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(summary["git_managed"], true);
+    assert_eq!(summary["clean"], true);
+}
+
+#[tokio::test]
 async fn rest_delegation_respects_runtime_and_plan_permissions() {
     let tmp = TempDir::new();
     let state = tmp.state(AuthConfig::LocalOnly);

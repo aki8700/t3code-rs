@@ -34,6 +34,8 @@ export function createDiffPanel({
   const fetchDiff = (id) => api(`/api/threads/${id}/diff?ignore_whitespace=${state.ignoreWs}`);
 
   function noteDiffStat(threadId, d) {
+    const thread = threadById(threadId) || (curThread()?.id === threadId ? curThread() : null);
+    if (d.git_managed === false && thread?.project_id) nonGitProjects.add(thread.project_id);
     state.diffStat = { threadId, add: d.total_additions, del: d.total_deletions, files: d.clean ? 0 : d.files.length };
     state.diffData = { threadId, data: d };
     state.diffError = null;
@@ -50,9 +52,7 @@ export function createDiffPanel({
       const d = await fetchDiff(id);
       if (id === state.threadId) noteDiffStat(id, d);
     } catch (e) {
-      if (project && /not a git repository/i.test(e.message)) {
-        nonGitProjects.add(project); // no badge, and no repeat requests
-      } else if (id === state.threadId) {
+      if (id === state.threadId) {
         state.diffError = { threadId: id, message: e.message || String(e) };
       }
       if (shownRail() === 'context' && id === state.threadId) onContextChanged?.();
@@ -138,6 +138,12 @@ export function createDiffPanel({
     const t = curThread();
     const body = $('#diff-body'); const sum = $('#diff-sum'); const branch = $('#diff-branch');
     syncDiffScopeButtons();
+    if (d.git_managed === false) {
+      branch.textContent = '';
+      sum.replaceChildren();
+      body.replaceChildren(h('div', { class: 'dp-empty' }, iconEl('fork'), h('span', { text: 'このプロジェクトは Git リポジトリではありません' })));
+      return;
+    }
     branch.textContent = d.branch ? `⎇ ${d.branch}` : '';
     const pd = state.parentDiff && state.parentDiff.data === d ? state.parentDiff : null;
     const banner = pd ? h('div', { class: 'dp-parent-banner' }, iconEl('fork'),
@@ -213,9 +219,7 @@ export function createDiffPanel({
       if (!uiFence.isCurrent('diff', token)) return;
       diffShownFor = null; state.diffStat = null; renderDiffBadge();
       sum.replaceChildren(); branch.textContent = '';
-      body.replaceChildren(/not a git repository/i.test(e.message)
-        ? h('div', { class: 'dp-empty' }, iconEl('fork'), h('span', { text: 'このプロジェクトは Git リポジトリではありません' }))
-        : h('div', { class: 'dp-empty errtxt', text: `差分を取得できません: ${e.message}` }));
+      body.replaceChildren(h('div', { class: 'dp-empty errtxt', text: `差分を取得できません: ${e.message}` }));
     }
   }
 

@@ -847,6 +847,7 @@ impl DiffFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffSummary {
     pub workspace_path: PathBuf,
+    pub git_managed: bool,
     pub branch: Option<String>,
     pub clean: bool,
     pub total_additions: usize,

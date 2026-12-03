@@ -16,6 +16,25 @@ impl GitManager {
             .is_ok_and(|output| output == b"true\n")
     }
 
+    /// False only when `dir` is readable and neither it nor any parent has a `.git` entry.
+    /// A missing or unreadable directory counts as managed so that Git reports the real error.
+    pub async fn has_git_metadata(dir: &Path) -> bool {
+        if !tokio::fs::metadata(dir)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return true;
+        }
+        for ancestor in dir.ancestors() {
+            match tokio::fs::symlink_metadata(ancestor.join(".git")).await {
+                Ok(_) => return true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
     pub async fn current_branch(dir: &Path) -> CoreResult<Option<String>> {
         let dir = &worktree_repo(dir).await?;
         let output = git_output(dir, &["branch", "--show-current"]).await?;
