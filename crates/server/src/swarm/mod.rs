@@ -12,7 +12,7 @@ pub(crate) use prompt::{
 };
 pub(crate) use wake::WakeDeliveries;
 
-use t3_core::{CoreError, CoreResult, SwarmBoardSnapshot, SwarmMember};
+use t3_core::{CoreError, CoreResult, SwarmBoardSnapshot, SwarmMember, SwarmMemberState};
 use uuid::Uuid;
 
 pub(super) const MAX_WAKE_DEPTH: u8 = 8;
@@ -25,7 +25,7 @@ pub(super) fn live_member(board: &SwarmBoardSnapshot, thread_id: Uuid) -> CoreRe
         .iter()
         .find(|member| member.thread_id == thread_id)
         .ok_or_else(|| CoreError::NotFound("swarm member".into()))?;
-    if member.state == "killed" {
+    if member.state == SwarmMemberState::Killed {
         return Err(CoreError::InvalidArgument("swarm worker is killed".into()));
     }
     Ok(member)

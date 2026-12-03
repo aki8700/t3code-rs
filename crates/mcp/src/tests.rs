@@ -891,7 +891,7 @@ fn default_routing_hints_cover_all_core_roles_and_roundtrip() {
     let hints = default_routing_hints();
     assert_eq!(hints.len(), 4);
     assert_eq!(hints[0].task_type, "explore/read");
-    assert_eq!(hints[1].recommended_provider, "/gemini");
+    assert_eq!(hints[1].recommended_provider, "t3d gemini");
     assert_eq!(hints[3].recommended_provider, "muse-handoff");
 
     let caps = Capabilities {

@@ -101,7 +101,7 @@ fn worker_effort_prioritizes_explicit_user_value_over_role_defaults() {
 
 #[test]
 fn budget_stop_notice_reports_reason_and_continuation_without_waking_worker() {
-    let worker = member("coder", "worker", "working");
+    let worker = member("coder", SwarmRole::Worker, SwarmMemberState::Working);
     let text = silent_end_text(
         &worker,
         RunStatus::Failed,
@@ -138,8 +138,8 @@ fn preserves_user_prompt_prefix_and_uses_stable_board_marker() {
             provider: ProviderId::Codex,
             model: "test".into(),
             effort: None,
-            state: "working".into(),
-            role: "coordinator".into(),
+            state: SwarmMemberState::Working,
+            role: SwarmRole::Coordinator,
             last_read_seq: 0,
             created_at: Utc::now(),
         }],
@@ -183,11 +183,19 @@ fn preserves_user_prompt_prefix_and_uses_stable_board_marker() {
 
 #[test]
 fn resumed_roster_shrinks_repeated_waiting_members_and_keeps_changed_targets() {
-    let mut coordinator = member("coordinator", "coordinator", "working");
+    let mut coordinator = member(
+        "coordinator",
+        SwarmRole::Coordinator,
+        SwarmMemberState::Working,
+    );
     coordinator.thread_id = Uuid::from_u128(1);
     let workers = (0..18)
         .map(|i| {
-            let mut worker = member(&format!("worker-{i:02}"), "worker", "waiting");
+            let mut worker = member(
+                &format!("worker-{i:02}"),
+                SwarmRole::Worker,
+                SwarmMemberState::Waiting,
+            );
             worker.thread_id = Uuid::from_u128(i + 2);
             worker
         })
@@ -242,7 +250,7 @@ fn resumed_roster_shrinks_repeated_waiting_members_and_keeps_changed_targets() {
     assert!(compact.contains("18 workers are waiting"), "{compact}");
     assert!(!compact.contains("worker-00"), "{compact}");
 
-    board.members[8].state = "working".into();
+    board.members[8].state = SwarmMemberState::Working;
     let (changed_before, changed_after) = fixture_bytes(&board);
     eprintln!(
         "T3-73 one changed member fixture: 10 turns, before={changed_before} bytes, after={changed_after} bytes"
@@ -274,8 +282,12 @@ fn resumed_roster_shrinks_repeated_waiting_members_and_keeps_changed_targets() {
 
 #[test]
 fn prompts_state_the_brief_and_report_contract() {
-    let coordinator = member("coordinator", "coordinator", "working");
-    let worker = member("coder", "worker", "working");
+    let coordinator = member(
+        "coordinator",
+        SwarmRole::Coordinator,
+        SwarmMemberState::Working,
+    );
+    let worker = member("coder", SwarmRole::Worker, SwarmMemberState::Working);
     let board = SwarmBoardSnapshot {
         board_id: Uuid::nil(),
         coordinator_thread_id: coordinator.thread_id,
@@ -314,8 +326,12 @@ fn prompts_state_the_brief_and_report_contract() {
 
 #[test]
 fn reviewer_prompt_includes_structured_review_contract() {
-    let coordinator = member("coordinator", "coordinator", "working");
-    let reviewer = member("auditor", "reviewer", "working");
+    let coordinator = member(
+        "coordinator",
+        SwarmRole::Coordinator,
+        SwarmMemberState::Working,
+    );
+    let reviewer = member("auditor", SwarmRole::Reviewer, SwarmMemberState::Working);
     let board = SwarmBoardSnapshot {
         board_id: Uuid::nil(),
         coordinator_thread_id: coordinator.thread_id,
@@ -350,11 +366,21 @@ fn reviewer_prompt_includes_structured_review_contract() {
 fn killed_history_does_not_change_live_only_prompt() {
     let board_id = Uuid::new_v4();
     let coordinator_id = Uuid::new_v4();
-    let mut live = member("coordinator", "coordinator", "working");
+    let mut live = member(
+        "coordinator",
+        SwarmRole::Coordinator,
+        SwarmMemberState::Working,
+    );
     live.thread_id = coordinator_id;
-    let reviewer = member("reviewer", "worker", "working");
+    let reviewer = member("reviewer", SwarmRole::Worker, SwarmMemberState::Working);
     let old_history = (0..64)
-        .map(|i| member(&format!("old{i}"), "worker", "killed"))
+        .map(|i| {
+            member(
+                &format!("old{i}"),
+                SwarmRole::Worker,
+                SwarmMemberState::Killed,
+            )
+        })
         .collect::<Vec<_>>();
     let short_board = SwarmBoardSnapshot {
         board_id,
@@ -399,7 +425,7 @@ fn killed_history_does_not_change_live_only_prompt() {
     assert_eq!(long_board.head_seq, 101);
 }
 
-fn member(name: &str, role: &str, state: &str) -> SwarmMember {
+fn member(name: &str, role: SwarmRole, state: SwarmMemberState) -> SwarmMember {
     SwarmMember {
         board_id: Uuid::nil(),
         name: name.into(),
@@ -407,8 +433,8 @@ fn member(name: &str, role: &str, state: &str) -> SwarmMember {
         provider: ProviderId::Codex,
         model: "test".into(),
         effort: None,
-        state: state.into(),
-        role: role.into(),
+        state,
+        role,
         last_read_seq: 0,
         created_at: Utc::now(),
     }
@@ -448,7 +474,7 @@ fn independent_worker_reports_share_their_coordinator_turn_depth() {
 
 #[test]
 fn silent_end_notice_does_not_mention_the_ended_worker() {
-    let member = member("coder", "worker", "working");
+    let member = member("coder", SwarmRole::Worker, SwarmMemberState::Working);
     let text = silent_end_text(&member, RunStatus::Failed, Some("boom @coder"));
     assert_eq!(
         text,
@@ -472,9 +498,13 @@ fn silent_end_notice_does_not_mention_the_ended_worker() {
 #[test]
 fn prompt_prefix_remains_byte_identical_when_members_change() {
     let board_id = Uuid::new_v4();
-    let coord = member("coordinator", "coordinator", "working");
-    let worker_a = member("worker-a", "worker", "waiting");
-    let worker_b = member("worker-b", "worker", "working");
+    let coord = member(
+        "coordinator",
+        SwarmRole::Coordinator,
+        SwarmMemberState::Working,
+    );
+    let worker_a = member("worker-a", SwarmRole::Worker, SwarmMemberState::Waiting);
+    let worker_b = member("worker-b", SwarmRole::Worker, SwarmMemberState::Working);
     let board_v1 = SwarmBoardSnapshot {
         board_id,
         coordinator_thread_id: coord.thread_id,
@@ -527,8 +557,12 @@ fn prompt_prefix_remains_byte_identical_when_members_change() {
 
 #[test]
 fn worker_initial_prompt_recommends_code_index_and_partial_notice_sanitizes_mentions() {
-    let coord = member("coordinator", "coordinator", "working");
-    let worker = member("worker-1", "worker", "working");
+    let coord = member(
+        "coordinator",
+        SwarmRole::Coordinator,
+        SwarmMemberState::Working,
+    );
+    let worker = member("worker-1", SwarmRole::Worker, SwarmMemberState::Working);
     let board = SwarmBoardSnapshot {
         board_id: Uuid::new_v4(),
         coordinator_thread_id: coord.thread_id,
@@ -665,68 +699,14 @@ async fn setup_swarm_pair(
             provider: selection.provider,
             model: selection.model,
             effort: selection.effort,
-            state: "waiting".into(),
-            role: "worker".into(),
+            state: SwarmMemberState::Waiting,
+            role: SwarmRole::Worker,
             last_read_seq: board.head_seq,
             created_at: now,
         })
         .await
         .unwrap();
     (coordinator, worker, board.board_id)
-}
-
-#[tokio::test]
-async fn reviewer_enforces_plan_mode_worker_profile_and_rejects_worktree() {
-    let dir = SwarmTestDir::new();
-    let config = test_server_config(&dir.0);
-    let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
-    let (coordinator, _worker, _board_id) = setup_swarm_pair(&state, &dir.0).await;
-
-    let rejected = state
-        .coordinator
-        .add_worker(
-            coordinator.id,
-            SwarmWorkerSpec {
-                name: "badrev".into(),
-                brief: "Review changes".into(),
-                provider: None,
-                model: None,
-                effort: None,
-                isolation: IsolationMode::Worktree,
-                role: SwarmWorkerRole::Reviewer,
-            },
-        )
-        .await;
-    assert!(
-        matches!(rejected, Err(CoreError::InvalidArgument(ref msg)) if msg.contains("worktree")),
-        "expected worktree rejection for reviewer, got {rejected:?}"
-    );
-
-    let member = state
-        .coordinator
-        .add_worker(
-            coordinator.id,
-            SwarmWorkerSpec {
-                name: "auditor".into(),
-                brief: "Review changes in read-only mode".into(),
-                provider: None,
-                model: None,
-                effort: None,
-                isolation: IsolationMode::Shared,
-                role: SwarmWorkerRole::Reviewer,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(member.role, "reviewer");
-
-    let reviewer_thread = state.store.get_thread(member.thread_id).await.unwrap();
-    assert_eq!(reviewer_thread.interaction_mode, InteractionMode::Plan);
-    assert_eq!(
-        OrchestratorBackend::tool_profile(&state.coordinator, member.thread_id).await,
-        McpToolProfile::Worker
-    );
-    state.coordinator.interrupt_all().await;
 }
 
 #[tokio::test]
@@ -889,9 +869,13 @@ async fn stale_persisted_max_depth_delivery_is_pruned_on_load_after_restart() {
 #[test]
 fn two_workers_on_same_swarm_share_byte_identical_static_prefix_before_brief() {
     let board_id = Uuid::new_v4();
-    let coord = member("coordinator", "coordinator", "working");
-    let worker_a = member("worker-a", "worker", "working");
-    let worker_b = member("worker-b", "worker", "working");
+    let coord = member(
+        "coordinator",
+        SwarmRole::Coordinator,
+        SwarmMemberState::Working,
+    );
+    let worker_a = member("worker-a", SwarmRole::Worker, SwarmMemberState::Working);
+    let worker_b = member("worker-b", SwarmRole::Worker, SwarmMemberState::Working);
     let board = SwarmBoardSnapshot {
         board_id,
         coordinator_thread_id: coord.thread_id,
@@ -998,7 +982,7 @@ fn mcp_fallback_omitted_only_when_injected_auto_approved_and_healthy() {
     ));
 
     let board_id = Uuid::new_v4();
-    let worker = member("coder", "worker", "working");
+    let worker = member("coder", SwarmRole::Worker, SwarmMemberState::Working);
     let board = SwarmBoardSnapshot {
         board_id,
         coordinator_thread_id: worker.thread_id,
@@ -1118,4 +1102,58 @@ async fn resumed_roster_suppression_persists_session_and_hash_across_restart() {
     )
     .unwrap();
     assert!(with_roster.contains("1 workers are waiting"));
+}
+
+#[tokio::test]
+async fn reviewer_enforces_plan_mode_worker_profile_and_rejects_worktree() {
+    let dir = SwarmTestDir::new();
+    let config = test_server_config(&dir.0);
+    let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+    let (coordinator, _worker, _board_id) = setup_swarm_pair(&state, &dir.0).await;
+
+    let rejected = state
+        .coordinator
+        .add_worker(
+            coordinator.id,
+            SwarmWorkerSpec {
+                name: "badrev".into(),
+                brief: "Review changes".into(),
+                provider: None,
+                model: None,
+                effort: None,
+                isolation: IsolationMode::Worktree,
+                role: SwarmWorkerRole::Reviewer,
+            },
+        )
+        .await;
+    assert!(
+        matches!(rejected, Err(CoreError::InvalidArgument(ref msg)) if msg.contains("worktree")),
+        "expected worktree rejection for reviewer, got {rejected:?}"
+    );
+
+    let member = state
+        .coordinator
+        .add_worker(
+            coordinator.id,
+            SwarmWorkerSpec {
+                name: "auditor".into(),
+                brief: "Review changes in read-only mode".into(),
+                provider: None,
+                model: None,
+                effort: None,
+                isolation: IsolationMode::Shared,
+                role: SwarmWorkerRole::Reviewer,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(member.role, SwarmRole::Reviewer);
+
+    let reviewer_thread = state.store.get_thread(member.thread_id).await.unwrap();
+    assert_eq!(reviewer_thread.interaction_mode, InteractionMode::Plan);
+    assert_eq!(
+        OrchestratorBackend::tool_profile(&state.coordinator, member.thread_id).await,
+        McpToolProfile::Worker
+    );
+    state.coordinator.interrupt_all().await;
 }

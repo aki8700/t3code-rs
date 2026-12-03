@@ -8,7 +8,7 @@ use axum::{
     routing::post,
 };
 use bytes::Bytes;
-use t3_core::{AuthIdentity, CoreError, InteractionMode, Store};
+use t3_core::{AuthIdentity, AuthMethod, CoreError, InteractionMode, Store};
 
 pub(super) fn router() -> Router<ServerState> {
     Router::new().route("/mcp", post(mcp))
@@ -20,7 +20,7 @@ async fn mcp(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let response = if identity.method == "internal-mcp" {
+    let response = if identity.method == AuthMethod::InternalMcp {
         let run = state
             .auth
             .active_run(&headers)

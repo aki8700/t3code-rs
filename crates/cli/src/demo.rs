@@ -7,7 +7,8 @@ use std::{
 };
 use t3_core::{
     InteractionMode, ModelSelection, NewTurnItem, ProviderId, Run, RunStatus, RuntimeMode,
-    ServerConfig, Store, SwarmMember, Thread, ThreadStatus, TurnItemKind,
+    ServerConfig, Store, SwarmMember, SwarmMemberState, SwarmRole, Thread, ThreadStatus,
+    TurnItemKind,
 };
 use t3_store::SqliteStore;
 use uuid::Uuid;
@@ -199,8 +200,8 @@ pub(crate) async fn create_demo_sandbox(keep_dir: bool) -> CliResult<DemoSandbox
             provider: ProviderId::Mock,
             model: "mock".into(),
             effort: None,
-            state: "waiting".into(),
-            role: "worker".into(),
+            state: SwarmMemberState::Waiting,
+            role: SwarmRole::Worker,
             last_read_seq: 0,
             created_at: now,
         })

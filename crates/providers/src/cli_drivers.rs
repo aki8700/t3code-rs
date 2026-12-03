@@ -138,17 +138,6 @@ fn claude_args(cmd: &mut Command, req: &TurnRequest) -> Input {
                 "env": { "T3_MCP_TOKEN": "${T3_MCP_TOKEN}" },
             }),
         );
-        if should_inject_swiftcua(req, spec)
-            && let Some(cua_bin) = &spec.cua_binary_path
-        {
-            servers.insert(
-                "swiftcua".into(),
-                json!({
-                    "command": cua_bin.to_string_lossy(),
-                    "args": ["mcp"],
-                }),
-            );
-        }
         cmd.arg("--mcp-config")
             .arg(json!({ "mcpServers": servers }).to_string());
     }
@@ -172,13 +161,6 @@ fn claude_args(cmd: &mut Command, req: &TurnRequest) -> Input {
         )),
     };
     Input::StreamJson(content)
-}
-
-fn should_inject_swiftcua(req: &TurnRequest, spec: &McpInjectionSpec) -> bool {
-    spec.computer_use_enabled
-        && spec.cua_binary_path.is_some()
-        && req.interaction_mode != InteractionMode::Plan
-        && spec.tool_profile != McpToolProfile::Worker
 }
 
 /// Internal tools that run without a prompt when approvals are relayed. The server caps
@@ -234,19 +216,6 @@ fn codex_args(cmd: &mut Command, req: &TurnRequest) -> Input {
             "-c",
             r#"mcp_servers.t3rs.env_vars=["T3_MCP_TOKEN"]"#,
         ]);
-        if should_inject_swiftcua(req, spec)
-            && let Some(cua_bin) = &spec.cua_binary_path
-        {
-            cmd.args([
-                "-c",
-                &format!(
-                    "mcp_servers.swiftcua.command={}",
-                    json!(cua_bin.to_string_lossy())
-                ),
-                "-c",
-                r#"mcp_servers.swiftcua.args=["mcp"]"#,
-            ]);
-        }
     }
     cmd.arg("-");
     Input::Text(prompt_with_paths(
@@ -303,17 +272,6 @@ fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
                 },
             }),
         );
-        if should_inject_swiftcua(req, spec)
-            && let Some(cua_bin) = &spec.cua_binary_path
-        {
-            mcp.insert(
-                "swiftcua".into(),
-                json!({
-                    "type": "local",
-                    "command": [cua_bin.to_string_lossy(), "mcp"],
-                }),
-            );
-        }
         cmd.env("OPENCODE_CONFIG_CONTENT", json!({ "mcp": mcp }).to_string());
     }
     cmd.args(["--", req.prompt.as_str()]);
@@ -812,77 +770,16 @@ mod tests {
     }
 
     #[test]
-    fn swiftcua_mcp_is_injected_when_cua_binary_path_is_set() {
-        let mut req = request(ProviderId::Claude);
-        let spec = req.mcp_injection.as_mut().unwrap();
-        spec.cua_binary_path = Some(PathBuf::from(
-            "/Applications/SwiftCUA.app/Contents/MacOS/cua",
-        ));
-        // Without explicit per-thread opt-in, SwiftCUA must stay omitted even when binary is set.
-        let mut default_cmd = Command::new("claude");
-        claude_args(&mut default_cmd, &req);
-        let default_args = args(&default_cmd);
-        let idx = default_args
-            .iter()
-            .position(|a| a == "--mcp-config")
-            .unwrap();
-        let default_mcp: serde_json::Value = serde_json::from_str(&default_args[idx + 1]).unwrap();
-        assert!(default_mcp["mcpServers"].get("swiftcua").is_none());
-
-        req.mcp_injection.as_mut().unwrap().computer_use_enabled = true;
-
-        let mut claude_cmd = Command::new("claude");
-        claude_args(&mut claude_cmd, &req);
-        let claude_args_vec = args(&claude_cmd);
-        let idx = claude_args_vec
-            .iter()
-            .position(|a| a == "--mcp-config")
-            .unwrap();
-        let mcp: serde_json::Value = serde_json::from_str(&claude_args_vec[idx + 1]).unwrap();
-        assert_eq!(
-            mcp["mcpServers"]["swiftcua"],
-            json!({
-                "command": "/Applications/SwiftCUA.app/Contents/MacOS/cua",
-                "args": ["mcp"],
-            })
-        );
-
-        let mut codex_cmd = Command::new("codex");
-        codex_args(&mut codex_cmd, &req);
-        let codex_args_vec = args(&codex_cmd);
-        assert!(
-            codex_args_vec.contains(
-                &r#"mcp_servers.swiftcua.command="/Applications/SwiftCUA.app/Contents/MacOS/cua""#
-                    .to_owned()
-            )
-        );
-        assert!(codex_args_vec.contains(&r#"mcp_servers.swiftcua.args=["mcp"]"#.to_owned()));
-
-        let mut opencode_cmd = Command::new("opencode");
-        opencode_args(&mut opencode_cmd, &req);
-        let oc_env = opencode_cmd
-            .as_std()
-            .get_envs()
-            .find(|(k, _)| *k == "OPENCODE_CONFIG_CONTENT")
-            .and_then(|(_, v)| v)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let oc_json: serde_json::Value = serde_json::from_str(&oc_env).unwrap();
-        assert_eq!(
-            oc_json["mcp"]["swiftcua"],
-            json!({
-                "type": "local",
-                "command": ["/Applications/SwiftCUA.app/Contents/MacOS/cua", "mcp"],
-            })
-        );
-    }
-
-    #[test]
-    fn swiftcua_mcp_is_omitted_in_plan_mode_and_worker_profile() {
-        for (interaction_mode, profile) in [
-            (InteractionMode::Plan, McpToolProfile::Orchestrator),
-            (InteractionMode::Default, McpToolProfile::Worker),
+    fn swiftcua_mcp_is_never_injected_into_llm_clis() {
+        for (interaction_mode, profile, computer_use_enabled) in [
+            (
+                InteractionMode::Default,
+                McpToolProfile::Orchestrator,
+                false,
+            ),
+            (InteractionMode::Default, McpToolProfile::Orchestrator, true),
+            (InteractionMode::Plan, McpToolProfile::Orchestrator, true),
+            (InteractionMode::Default, McpToolProfile::Worker, true),
         ] {
             let mut req = request(ProviderId::Claude);
             req.interaction_mode = interaction_mode;
@@ -890,7 +787,7 @@ mod tests {
             spec.cua_binary_path = Some(PathBuf::from(
                 "/Applications/SwiftCUA.app/Contents/MacOS/cua",
             ));
-            spec.computer_use_enabled = true;
+            spec.computer_use_enabled = computer_use_enabled;
             spec.tool_profile = profile;
 
             let mut claude_cmd = Command::new("claude");

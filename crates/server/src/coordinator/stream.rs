@@ -1,5 +1,4 @@
 use super::*;
-use rusqlite::OptionalExtension;
 
 impl RunCoordinator {
     /// Stores the reasoning and reply text still buffered when a turn ends.
@@ -95,7 +94,7 @@ impl RunCoordinator {
                 self.emit(WsServerMessage::Delta {
                     thread_id,
                     run_id,
-                    channel: "assistant".into(),
+                    channel: DeltaChannel::Assistant,
                     text,
                 });
             }
@@ -106,7 +105,7 @@ impl RunCoordinator {
                 self.emit(WsServerMessage::Delta {
                     thread_id,
                     run_id,
-                    channel: "reasoning".into(),
+                    channel: DeltaChannel::Reasoning,
                     text,
                 });
             }
@@ -424,17 +423,11 @@ impl RunCoordinator {
 
     /// Releases a provider hold early, e.g. after its quota was reset by a credit.
     pub(crate) async fn release_provider_hold(&self, provider: ProviderId) {
-        let provider_key = json!(provider).to_string();
-        let released_at = Utc::now().to_rfc3339();
+        let released_at = Utc::now();
         if let Err(error) = self
-            .sql(move |db| {
-                db.execute(
-                    "INSERT INTO provider_hold_releases (provider, released_at) VALUES (?1, ?2)
-                     ON CONFLICT(provider) DO UPDATE SET released_at=excluded.released_at",
-                    rusqlite::params![provider_key, released_at],
-                )?;
-                Ok(())
-            })
+            .0
+            .store
+            .record_provider_hold_release(&provider, released_at)
             .await
         {
             tracing::warn!(%error, provider = provider.as_str(), "Could not persist provider hold release");
@@ -451,31 +444,13 @@ impl RunCoordinator {
             |model| format!("{}/{model}", hold.provider.as_str()),
         );
         let until = hold.until.to_rfc3339();
-        let notice_exists = self
-            .sql(move |db| {
-                let present: Option<i64> = db
-                    .query_row(
-                        "SELECT 1 FROM turn_items WHERE run_id=?1 AND kind=?2
-                         AND json_extract(payload_text,'$.held_until')=?3 LIMIT 1",
-                        rusqlite::params![
-                            run_id.to_string(),
-                            json!(TurnItemKind::SystemNotice).to_string(),
-                            until
-                        ],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                Ok(present.is_some())
-            })
-            .await;
-        match notice_exists {
+        match self.0.store.has_provider_hold_notice(run_id, &until).await {
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!(%error, %run_id, "Could not check for an existing provider hold notice")
             }
         }
-        let until = hold.until.to_rfc3339();
         let notice =
             format!("{target} の利用上限が {until} に解除されるまで、この run は待機します");
         self.announce_queued_reason(

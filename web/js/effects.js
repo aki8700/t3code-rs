@@ -31,6 +31,7 @@ import { createReconnectReconciler } from './reconnect-reconcile.js';
 import { focusReturnTarget } from './focus-return.js';
 import { createTaskBoard } from './task-board.js';
 import { createMobileNav } from './mobile-nav.js';
+import { buildWorkModePresets, syncWorkModePresetButtons } from './work-mode-presets.js';
 
 const PAGE_SIZE = 150;
 
@@ -736,18 +737,22 @@ export function createEffects({ store }) {
         }, monogram(p, 'sm'), h('span', { text: p.title }))),
         h('button', { type: 'button', class: 'proj-chip add', onclick: projectDialog }, iconEl('plus'), h('span', { text: '追加' }))),
     ]);
-    const base = h('input', {
-      class: 'inp sm', placeholder: 'ベース ref（空欄で現在のブランチ）', value: S.compose.baseRef, hidden: S.compose.isolation !== 'worktree',
-      spellcheck: false, autocapitalize: 'off', 'aria-label': 'ベース ref',
-      oninput: (e) => { dispatch({ type: 'SET_COMPOSE', compose: { baseRef: e.target.value } }); },
+    const { presetsEl, baseRowEl } = buildWorkModePresets({
+      h,
+      iconEl,
+      getCompose: () => S.compose,
+      getPromptValue: () => ta()?.value || '',
+      setPromptValue: (val) => {
+        const input = ta();
+        if (!input) return;
+        input.value = val;
+        autosize();
+        syncSendEnabled();
+      },
+      dispatch,
+      insertSwarmCommand,
     });
-    extra.replaceChildren(
-      h('div', { class: 'iso-row' }, h('span', { class: 'muted', text: '作業ツリー' }),
-        segmented([['shared', '共有', '現在の作業ディレクトリをそのまま使う'], ['worktree', 'git worktree', '別ブランチの作業ツリーを作る']], S.compose.isolation,
-          (v) => { dispatch({ type: 'SET_COMPOSE', compose: { isolation: v } }); base.hidden = v !== 'worktree'; }, { label: '作業ツリー', cls: 'mini' }), base),
-      h('button', { type: 'button', class: 'swarm-cta', id: 'btn-swarm-cta', title: '入力欄の先頭に /swarm を挿入', onclick: insertSwarmCommand },
-        iconEl('swarm'), h('code', { text: '/swarm' }), h('span', { text: 'で複数エージェントの協調を始める' })),
-      h('div', { id: 'hero-recent' }));
+    extra.replaceChildren(presetsEl, baseRowEl, h('div', { id: 'hero-recent' }));
     renderHeroRecent();
   }
   function renderHeroRecent() {
@@ -1650,6 +1655,9 @@ export function createEffects({ store }) {
 
     $('#swarm-hint').after(h('div', { id: 'limit-alert', class: 'limit-alert', role: 'status' }));
     wireComposer();
+    ta()?.addEventListener('input', () => {
+      if (!S.threadId) syncWorkModePresetButtons($('#hero-extra'), S.compose, ta()?.value || '');
+    });
 
     document.addEventListener('click', async (e) => {
       const chip = e.target.closest?.('.md .thread-chip, .md .path-chip');

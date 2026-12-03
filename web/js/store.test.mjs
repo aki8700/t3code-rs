@@ -78,3 +78,16 @@ test('createStore validates reducer, listener, and action shape', () => {
   assert.throws(() => store.dispatch(null), TypeError);
   assert.throws(() => store.dispatch({}), TypeError);
 });
+
+test('createStore preserves direct state mutations across subsequent dispatches', () => {
+  const store = createStore(reduce, createInitialState());
+  store.dispatch({ type: 'SET_COMPOSE', compose: { mode: 'approval-required' } });
+  const state = store.getState();
+  state.projects = [{ id: 'p1', title: 'Demo' }];
+  state.threads = [{ id: 't1', title: 'Thread 1' }];
+
+  store.dispatch({ type: 'SET_COMPOSE', compose: { mode: 'full-access' } });
+  assert.deepEqual(store.getState().projects, [{ id: 'p1', title: 'Demo' }]);
+  assert.deepEqual(store.getState().threads, [{ id: 't1', title: 'Thread 1' }]);
+  assert.equal(store.getState().compose.mode, 'full-access');
+});

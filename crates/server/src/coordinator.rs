@@ -36,6 +36,16 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct RunCoordinator(pub(crate) Arc<Coordinator>);
 
+/// The token columns of one `runs` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RunTokens {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_creation: Option<u64>,
+    pub reasoning: Option<u64>,
+}
+
 pub(crate) struct Coordinator {
     pub(crate) cfg: ServerConfig,
     pub(crate) settings: crate::settings::SettingsStore,

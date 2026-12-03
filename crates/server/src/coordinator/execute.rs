@@ -484,7 +484,7 @@ impl RunCoordinator {
                 outcome.reset_at.as_deref(),
             ));
         }
-        let reported = crate::database::RunTokens {
+        let reported = crate::coordinator::RunTokens {
             input: outcome.input,
             output: outcome.output,
             cache_read: outcome.cache_read,
@@ -508,7 +508,7 @@ impl RunCoordinator {
                 .await
                 .ok()
                 .flatten()
-                .map_or(reported, |usage| crate::database::RunTokens {
+                .map_or(reported, |usage| crate::coordinator::RunTokens {
                     input: Some(usage.input_tokens),
                     output: Some(usage.output_tokens),
                     cache_read: Some(usage.cache_read_tokens),
@@ -663,7 +663,7 @@ impl RunCoordinator {
         }
         if !defer_completion
             && (swarm.is_some() || thread.relationship.as_deref() == Some("swarm-worker"))
-            && let Err(error) = self.swarm_state(thread_id, "waiting").await
+            && let Err(error) = self.swarm_state(thread_id, SwarmMemberState::Waiting).await
         {
             tracing::error!(%error, %run_id, "Could not persist swarm member state");
         }
@@ -683,7 +683,7 @@ impl RunCoordinator {
                     if let Some(member) = board
                         .members
                         .iter()
-                        .find(|m| m.thread_id == thread_id && m.state != "killed")
+                        .find(|m| m.thread_id == thread_id && m.state != SwarmMemberState::Killed)
                     {
                         if let Err(error) = self
                             .ensure_quota_notice(

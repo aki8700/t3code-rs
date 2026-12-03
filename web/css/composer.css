@@ -72,7 +72,16 @@
 
 .hero-extra { display: flex; flex-direction: column; gap: 14px; margin-top: 12px; }
 #hero-recent { display: flex; flex-direction: column; gap: 18px; }
+.work-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.preset-card { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); text-align: left; color: var(--text-muted); transition: border-color .14s ease, background .14s ease, color .14s ease; }
+.preset-card:hover { color: var(--text); border-color: var(--input); background: color-mix(in srgb, var(--surface) 88%, var(--text) 4%); }
+.preset-card.on { color: var(--text); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.preset-head { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--text); }
+.preset-head .ic { width: 14px; height: 14px; flex: none; color: var(--text-muted); }
+.preset-card.on .preset-head .ic { color: var(--accent); }
+.preset-desc { font-size: 11.5px; line-height: 1.4; color: var(--text-muted); }
 .iso-row { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; font-size: 12px; }
+.iso-row[hidden] { display: none; }
 .iso-row .inp { width: 230px; font-family: var(--mono); }
 .recent { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
 .recent-lab { width: 100%; text-align: center; font-size: 11px; color: var(--text-muted); }

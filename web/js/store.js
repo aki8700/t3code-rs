@@ -85,7 +85,6 @@ export function createStore(reducer, initialState) {
   if (typeof reducer !== 'function') {
     throw new TypeError('reducer must be a function');
   }
-  let snapshot = initialState;
   const state = initialState;
   const listeners = new Set();
 
@@ -97,10 +96,9 @@ export function createStore(reducer, initialState) {
     if (!action || typeof action.type !== 'string') {
       throw new TypeError('action must be an object with a string type');
     }
-    const prev = { ...snapshot };
+    const prev = { ...state };
     const next = reducer(prev, action);
     if (next && next !== prev) {
-      snapshot = next;
       Object.assign(state, next);
       for (const listener of [...listeners]) {
         listener(state, action, prev);

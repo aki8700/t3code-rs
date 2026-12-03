@@ -2,8 +2,8 @@ use crate::coordinator::{Message, RunCoordinator};
 use async_trait::async_trait;
 use t3_core::{
     CoreError, CoreResult, DelegationSpec, DiffSummary, FollowUpBehavior, McpToolProfile,
-    OrchModelStat, RunStatus, Store, SwarmWorkerSpec, Thread, ThreadStatus, UndoTier,
-    classify_diff_risk,
+    OrchModelStat, RunStatus, Store, SwarmMemberState, SwarmRole, SwarmWorkerSpec, Thread,
+    ThreadStatus, UndoTier, classify_diff_risk,
 };
 use t3_mcp::{
     Capabilities, DelegateMode, DelegatedTask, ForkOptions, OrchestratorBackend, SwarmMemberResult,
@@ -29,15 +29,14 @@ impl OrchestratorBackend for RunCoordinator {
         if let Ok(Some(board)) = self.get_board(thread_id).await {
             if board.members.iter().any(|member| {
                 member.thread_id == thread_id
-                    && matches!(member.role.as_str(), "worker" | "reviewer")
+                    && matches!(member.role, SwarmRole::Worker | SwarmRole::Reviewer)
             }) {
                 return McpToolProfile::Worker;
             }
             if board.coordinator_thread_id == thread_id
-                || board
-                    .members
-                    .iter()
-                    .any(|member| member.thread_id == thread_id && member.role == "coordinator")
+                || board.members.iter().any(|member| {
+                    member.thread_id == thread_id && member.role == SwarmRole::Coordinator
+                })
             {
                 return McpToolProfile::Orchestrator;
             }
@@ -83,7 +82,7 @@ impl OrchestratorBackend for RunCoordinator {
         let (killed, live): (Vec<_>, Vec<_>) = board
             .members
             .into_iter()
-            .partition(|member| member.state == "killed");
+            .partition(|member| member.state == SwarmMemberState::Killed);
         Ok(Some(SwarmStatusResult {
             board_id: board.board_id,
             members: live.into_iter().map(SwarmMemberSummary::from).collect(),
@@ -332,28 +331,9 @@ impl OrchestratorBackend for RunCoordinator {
 
         if let Some(item_id) = options.item_id {
             let (offset, total_items) = self
-                .sql(move |db| {
-                    let total: usize = db.query_row(
-                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
-                        [thread_id.to_string()],
-                        |row| row.get(0),
-                    )?;
-                    let ordinal: Option<i64> =
-                        rusqlite::OptionalExtension::optional(db.query_row(
-                            "SELECT ordinal FROM turn_items WHERE id = ?1 AND thread_id = ?2",
-                            rusqlite::params![item_id.to_string(), thread_id.to_string()],
-                            |row| row.get(0),
-                        ))?;
-                    let Some(ordinal) = ordinal else {
-                        return Ok((None, total));
-                    };
-                    let offset: usize = db.query_row(
-                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
-                        rusqlite::params![thread_id.to_string(), ordinal],
-                        |row| row.get(0),
-                    )?;
-                    Ok((Some(offset), total))
-                })
+                .0
+                .store
+                .find_turn_item_offset(thread_id, item_id)
                 .await?;
             let Some(offset) = offset else {
                 if options.expected_hash.is_some() {
@@ -393,27 +373,9 @@ impl OrchestratorBackend for RunCoordinator {
 
         if let Some(target_ordinal) = options.around_ordinal {
             let (offset, total_items) = self
-                .sql(move |db| {
-                    let total: usize = db.query_row(
-                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
-                        [thread_id.to_string()],
-                        |row| row.get(0),
-                    )?;
-                    let exists: Option<i64> = rusqlite::OptionalExtension::optional(db.query_row(
-                        "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND ordinal = ?2",
-                        rusqlite::params![thread_id.to_string(), target_ordinal],
-                        |row| row.get(0),
-                    ))?;
-                    if exists.is_none() {
-                        return Ok((None, total));
-                    }
-                    let offset: usize = db.query_row(
-                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
-                        rusqlite::params![thread_id.to_string(), target_ordinal],
-                        |row| row.get(0),
-                    )?;
-                    Ok((Some(offset), total))
-                })
+                .0
+                .store
+                .find_turn_item_ordinal_offset(thread_id, target_ordinal)
                 .await?;
             let Some(offset) = offset else {
                 warnings.push("[missing-item]".to_owned());

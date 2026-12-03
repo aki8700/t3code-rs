@@ -256,7 +256,7 @@ impl RunCoordinator {
             status: ThreadStatus::Running,
         });
         if swarm.is_some()
-            && let Err(error) = self.swarm_state(thread.id, "working").await
+            && let Err(error) = self.swarm_state(thread.id, SwarmMemberState::Working).await
         {
             tracing::error!(%error, %run_id, "Could not persist swarm member state");
         }

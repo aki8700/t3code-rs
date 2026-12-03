@@ -2,7 +2,7 @@ use super::http::{create_parent, json_req};
 use axum::{Router, http::Method};
 use serde_json::{Value, json};
 use std::{future::Future, path::Path, time::Duration};
-use t3_core::{ThreadStatus, WsServerMessage};
+use t3_core::{DeltaChannel, ThreadStatus, WsServerMessage};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -202,7 +202,7 @@ pub async fn wait_for_delta(events: &mut broadcast::Receiver<WsServerMessage>, i
         while !matches!(
             events.recv().await.unwrap(),
             WsServerMessage::Delta { thread_id, channel, .. }
-                if thread_id == id && channel == "assistant"
+                if thread_id == id && channel == DeltaChannel::Assistant
         ) {}
     })
     .await
