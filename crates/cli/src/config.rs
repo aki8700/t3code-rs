@@ -2,7 +2,7 @@ use crate::{
     args::{AuthMode, ServeArgs},
     error::{CliError, CliResult},
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use t3_core::{AuthConfig, ModelSelection, ProviderId, ServerConfig};
 
 impl ServeArgs {
@@ -72,7 +72,7 @@ impl ServeArgs {
         if self.enable_mock && !cfg.enabled_providers.contains(&ProviderId::Mock) {
             cfg.enabled_providers.push(ProviderId::Mock);
             if self.config.is_none() {
-                cfg.default_model = ModelSelection {
+                cfg.runtime.default_model = ModelSelection {
                     provider: ProviderId::Mock,
                     model: "mock".into(),
                     effort: None,
@@ -115,30 +115,20 @@ pub(super) fn merge(base: &mut toml::Value, overlay: toml::Value) {
     }
 }
 
-pub(super) fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub(super) fn legacy_source(from: Option<PathBuf>, destination: &Path) -> CliResult<PathBuf> {
-    let source = from
-        .unwrap_or_else(|| home().join(".t3/userdata/statev2.sqlite"))
-        .canonicalize()?;
-    if let Ok(destination) = destination.canonicalize() {
-        let same_path = source == destination;
-        #[cfg(unix)]
-        let same_path = {
-            use std::os::unix::fs::MetadataExt;
-            let source = std::fs::metadata(&source)?;
-            let destination = std::fs::metadata(&destination)?;
-            same_path || (source.dev(), source.ino()) == (destination.dev(), destination.ino())
-        };
-        if same_path {
-            return Err(CliError::Config(
-                "source and destination databases must differ".into(),
-            ));
-        }
+#[cfg(test)]
+pub(super) fn write_config_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to overwrite non-regular config file",
+        ));
     }
-    Ok(source)
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)
 }

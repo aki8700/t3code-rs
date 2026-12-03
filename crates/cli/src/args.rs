@@ -146,20 +146,6 @@ pub(super) enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Read only project records from a legacy T3 SQLite database.
-    ImportProjects {
-        #[arg(long)]
-        from: Option<PathBuf>,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-    },
-    /// Import history from a read-only legacy T3 SQLite database.
-    ImportHistory {
-        #[arg(long)]
-        from: Option<PathBuf>,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-    },
     /// Print the configured privacy policy and validation result as JSON.
     AuditPrivacy {
         #[arg(long)]
