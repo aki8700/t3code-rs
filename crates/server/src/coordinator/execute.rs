@@ -333,10 +333,13 @@ impl RunCoordinator {
             None
         };
         let mut board_guard = match board_id {
-            Some(id) => Some(self.0.board_locks.get(id).write_owned().await),
+            Some(id) => Some(self.lock_board_by_id(id).await),
             None => None,
         };
-        let guard = self.lock_thread(thread_id).await;
+        let guard = match &board_guard {
+            Some(board) => board.lock_thread(thread_id).await,
+            None => self.lock_thread(thread_id).await,
+        };
         let cancelled = *cancellation.borrow() || verify_cancelled;
         let shutting_down_run = cancelled
             && self

@@ -11,7 +11,7 @@ use crate::provider_hold::{ProviderHold, ProviderHolds, limited_until, model_sco
 use crate::swarm::{SwarmTurn, is_swarm_command};
 use chrono::Utc;
 use locks::KeyedLocks;
-pub(crate) use locks::ThreadGuard;
+pub(crate) use locks::{BoardGuard, ThreadGuard};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -84,7 +84,7 @@ impl ThreadStatusDeduper {
     }
 }
 
-const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
+pub(crate) const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LiveContextUsage {
