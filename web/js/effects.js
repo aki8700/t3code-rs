@@ -30,6 +30,7 @@ import { reconcilePending } from './pending-requests.js';
 import { createReconnectReconciler } from './reconnect-reconcile.js';
 import { focusReturnTarget } from './focus-return.js';
 import { createTaskBoard } from './task-board.js';
+import { createMobileNav } from './mobile-nav.js';
 import { buildWorkModePresets, syncWorkModePresetButtons } from './work-mode-presets.js';
 
 const PAGE_SIZE = 150;
@@ -569,6 +570,7 @@ export function createEffects({ store }) {
     renderSwarm();
     renderContextMeters();
     renderContextPanel();
+    mobileNav.sync();
   }
 
   // ───────────────────────── topbar ─────────────────────────
@@ -1365,6 +1367,20 @@ export function createEffects({ store }) {
   const wireSwarm = () => swarmPanel.wire();
   const tickSwarmTimes = () => swarmPanel.tickTimes();
 
+  const mobileNav = createMobileNav({
+    state: S,
+    isDrawerOpen: () => $('#app')?.dataset.drawer === 'open',
+    closeDrawer,
+    toggleSidebar,
+    shownRail,
+    curBoard,
+    toggleSwarm,
+    toggleContext,
+    closeRail,
+    openBoard,
+    goHome,
+  });
+
   function setThreadStatus(id, status) {
     dispatch({ type: 'SET_THREAD_STATUS', threadId: id, status });
   }
@@ -1702,6 +1718,7 @@ export function createEffects({ store }) {
       else goHome();
     });
     taskBoard.wire();
+    mobileNav.wire();
     addEventListener('hashchange', () => {
       if (boardFromLocation()) {
         if (!S.boardView) openBoard({ push: false });
