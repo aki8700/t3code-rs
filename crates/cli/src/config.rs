@@ -114,21 +114,3 @@ pub(super) fn merge(base: &mut toml::Value, overlay: toml::Value) {
         (base, overlay) => *base = overlay,
     }
 }
-
-#[cfg(test)]
-pub(super) fn write_config_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "refusing to overwrite non-regular config file",
-        ));
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)
-}
