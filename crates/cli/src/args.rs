@@ -5,7 +5,10 @@ use uuid::Uuid;
 pub(super) const DEFAULT_URL: &str = "http://127.0.0.1:3774";
 
 #[derive(Parser)]
-#[command(version, about = "Run and manage a local t3code-rs server")]
+#[command(
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("T3_BUILD_REVISION"), ")"),
+    about = "Run and manage a local t3code-rs server"
+)]
 pub(super) struct Cli {
     #[command(subcommand)]
     pub(super) command: Command,
