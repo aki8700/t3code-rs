@@ -1,8 +1,10 @@
-# t3code-rs の設計と保守
+# AGENTS.md
 
-> You are the owner and long-term maintainer of this codebase, and its design is up to you.
+Start by reading [`docs/repository-map.md`](docs/repository-map.md) for the 9-crate workspace layout, core invariants, and per-crate test commands.
 
-- 長期保守に責任を持つ。責務の境界が曖昧なときは、局所パッチを重ねず、モジュールの分割・統合や依存関係の変更まで設計する。
-- API・設定・内部データ形式の互換性を設計上の制約にしない。より単純で正しい境界を選び、変更後の利用者操作とデータの扱いを検証する。
-- 分割は責務で決める。各機能の登録と処理を近くに置き、契約や規則の定義は一箇所に集約する。ディレクトリ構成と命名は同種の機能で揃える。
-- 作業中の別変更を保全する。実データの移行や本番切り替えがある場合は、コードの受け入れ検証と切り替えの判断を分ける。
+## Working Rules
+
+- **Verify before handoff**: Run `cargo fmt --all -- --check`, targeted `cargo clippy -p <crate> --all-targets -- -D warnings`, and the crate's shortest test command from `docs/repository-map.md` (plus `node scripts/check-web.mjs` and `node --test web/js/*.test.mjs` for `web/` changes). Report any unexecuted checks explicitly.
+- **No non-test panics**: Avoid `.unwrap()` / `.expect()` in production code; propagate `Result` or use safe fallbacks. Annotate required `unsafe` blocks with `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` comment.
+- **Preserve invariants**: Keep zero-telemetry defaults, `ApiError` JSON envelopes, `StartupRecovery`, and lock-free `.await` boundaries intact.
+- **Scoped changes**: Keep edits focused on the task scope without unrelated refactors, compatibility shims, or committed local paths/secrets.
