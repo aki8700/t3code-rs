@@ -10,8 +10,7 @@ use axum::{
 use futures_util::{Sink, SinkExt, StreamExt};
 use std::collections::{HashSet, VecDeque};
 use t3_core::{
-    AuthIdentity, DeltaChannel, SequencedWsServerMessage, ShellStream, TELEMETRY_ENABLED,
-    WsClientMessage, WsServerMessage,
+    AuthIdentity, SequencedWsServerMessage, TELEMETRY_ENABLED, WsClientMessage, WsServerMessage,
 };
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
@@ -252,6 +251,7 @@ async fn send(
 #[cfg(test)]
 mod lane_queue_tests {
     use super::*;
+    use t3_core::{DeltaChannel, ShellStream};
 
     #[tokio::test]
     async fn pending_controls_survive_a_burst_larger_than_the_control_lane() {
