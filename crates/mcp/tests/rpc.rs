@@ -1,10 +1,12 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 use t3_core::*;
 use t3_mcp::*;
@@ -14,6 +16,10 @@ struct Backend {
     id: Uuid,
     caller: Option<Thread>,
     project_root: Option<PathBuf>,
+    send_count: Arc<AtomicUsize>,
+    fail_next_send: Arc<AtomicBool>,
+    last_swarm_post: Arc<Mutex<Option<String>>>,
+    last_fork_summary: Arc<Mutex<Option<String>>>,
 }
 
 impl Backend {
@@ -22,6 +28,10 @@ impl Backend {
             id,
             caller: None,
             project_root: None,
+            send_count: Arc::new(AtomicUsize::new(0)),
+            fail_next_send: Arc::new(AtomicBool::new(false)),
+            last_swarm_post: Arc::new(Mutex::new(None)),
+            last_fork_summary: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -111,18 +121,29 @@ impl OrchestratorBackend for Backend {
         prompt: String,
         behavior: Option<FollowUpBehavior>,
     ) -> CoreResult<Uuid> {
+        self.send_count.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_send.swap(false, Ordering::SeqCst) {
+            return Err(CoreError::Provider("transient failure".into()));
+        }
         assert_eq!(thread_id, self.id);
-        assert_eq!(prompt, "follow up");
-        assert_eq!(behavior, Some(FollowUpBehavior::Queue));
-        Ok(self.id)
+        if prompt == "follow up" {
+            assert_eq!(behavior, Some(FollowUpBehavior::Queue));
+            return Ok(self.id);
+        }
+        Ok(Uuid::new_v4())
     }
 
     async fn thread_fork(&self, thread_id: Uuid, options: ForkOptions) -> CoreResult<Thread> {
         assert_eq!(thread_id, self.id);
+        *self.last_fork_summary.lock().unwrap() = options.handoff_summary.clone();
+        if let Some(ref target) = options.target_model {
+            assert_eq!(target.provider, ProviderId::Codex);
+            assert_eq!(target.model, "codex");
+        }
+        if options.handoff.is_some() {
+            return Ok(caller(None));
+        }
         assert_eq!(options.handoff_summary.as_deref(), Some("handoff"));
-        let target = options.target_model.unwrap();
-        assert_eq!(target.provider, ProviderId::Codex);
-        assert_eq!(target.model, "codex");
         Err(CoreError::NotFound("thread".into()))
     }
 
@@ -133,8 +154,9 @@ impl OrchestratorBackend for Backend {
     async fn swarm_post_message(
         &self,
         _thread_id: Uuid,
-        _text: String,
+        text: String,
     ) -> CoreResult<SwarmPostResult> {
+        *self.last_swarm_post.lock().unwrap() = Some(text);
         let board = large_swarm_board();
         Ok(SwarmPostResult {
             seq: board.head_seq + 1,
@@ -275,6 +297,9 @@ async fn handshake_discovery_batches_and_protocol_errors() {
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert!(tool["name"].is_string());
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean());
+        assert!(tool["annotations"]["destructiveHint"].is_boolean());
+        assert!(tool["annotations"]["idempotentHint"].is_boolean());
     }
     let status = tools
         .iter()
@@ -312,15 +337,131 @@ async fn handshake_discovery_batches_and_protocol_errors() {
 }
 
 #[tokio::test]
+async fn idempotency_key_replays_rejects_mismatch_and_does_not_cache_errors() {
+    let backend = Backend::new(server_id());
+    let send_count = Arc::clone(&backend.send_count);
+    let fail_next = Arc::clone(&backend.fail_next_send);
+    let server = McpServer::new(backend);
+
+    // 1. Failed call is not cached: subsequent retry with the same key executes and succeeds.
+    fail_next.store(true, Ordering::SeqCst);
+    let failed = call(
+        &server,
+        "thread_send",
+        json!({"prompt": "retry me", "idempotency_key": "k-err"}),
+    )
+    .await;
+    assert_eq!(failed["isError"], true);
+    assert_eq!(send_count.load(Ordering::SeqCst), 1);
+
+    let first_ok = payload(
+        call(
+            &server,
+            "thread_send",
+            json!({"prompt": "retry me", "idempotency_key": "k-err"}),
+        )
+        .await,
+    );
+    assert_eq!(send_count.load(Ordering::SeqCst), 2);
+
+    // 2. Identical arguments replay the cached response without calling the backend again.
+    let replayed = payload(
+        call(
+            &server,
+            "thread_send",
+            json!({"prompt": "retry me", "idempotency_key": "k-err"}),
+        )
+        .await,
+    );
+    assert_eq!(replayed, first_ok);
+    assert_eq!(send_count.load(Ordering::SeqCst), 2);
+
+    // 3. Reusing the same key with different arguments is rejected.
+    let mismatch = call(
+        &server,
+        "thread_send",
+        json!({"prompt": "different prompt", "idempotency_key": "k-err"}),
+    )
+    .await;
+    assert_eq!(mismatch["isError"], true);
+    assert!(
+        mismatch["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("different arguments")
+    );
+    assert_eq!(send_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn structured_handoff_works_in_swarm_post_message_and_thread_fork() {
+    let backend = Backend::new(server_id());
+    let last_post = Arc::clone(&backend.last_swarm_post);
+    let last_fork = Arc::clone(&backend.last_fork_summary);
+    let server = McpServer::new(backend);
+
+    let handoff = json!({
+        "status": "done",
+        "facts": ["Implemented tool annotations"],
+        "evidence": ["cargo test -p t3-mcp"],
+        "uncertainties": ["None"],
+        "files": ["crates/mcp/src/lib.rs"],
+        "next_action": "Review PR"
+    });
+    let post_res = payload(
+        call(
+            &server,
+            "swarm_post_message",
+            json!({"text": "@coordinator [done]", "handoff": handoff}),
+        )
+        .await,
+    );
+    assert_eq!(post_res["woken"], json!(["worker-1"]));
+    let posted = last_post.lock().unwrap().clone().unwrap();
+    assert!(posted.contains("@coordinator [done]"));
+    assert!(posted.contains("status: done"));
+    assert!(posted.contains("facts: Implemented tool annotations"));
+    assert!(posted.contains("next_action: Review PR"));
+
+    let invalid_post = call(
+        &server,
+        "swarm_post_message",
+        json!({"handoff": {"status": "done", "next_action": "next"}}),
+    )
+    .await;
+    assert_eq!(invalid_post["isError"], true);
+
+    let fork_res = payload(
+        call(
+            &server,
+            "thread_fork",
+            json!({
+                "provider": "codex",
+                "model": "codex",
+                "handoff": {
+                    "status": "blocked",
+                    "facts": ["Need schema migration"],
+                    "evidence": ["sqlite check failed"],
+                    "next_action": "Escalate"
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(fork_res["title"], "Code tools");
+    let summary = last_fork.lock().unwrap().clone().unwrap();
+    assert!(summary.contains("status: blocked"));
+    assert!(summary.contains("next_action: Escalate"));
+}
+
+#[tokio::test]
 async fn dispatches_tools_with_thread_context_and_validates_arguments() {
     let id = server_id();
     let mut parent = caller(None);
     parent.id = id;
-    let server = McpServer::new(Backend {
-        id,
-        caller: Some(parent),
-        project_root: None,
-    });
+    let mut backend = Backend::new(id);
+    backend.caller = Some(parent);
+    let server = McpServer::new(backend);
     assert_eq!(
         payload(call(&server, "orchestrator_capabilities", json!({})).await)["model_tiers"],
         json!([])
@@ -453,11 +594,10 @@ async fn code_tools_execute_in_the_caller_worktree() {
     )
     .unwrap();
     let caller = caller(Some(root.path()));
-    let server = McpServer::new(Backend {
-        id: caller.id,
-        caller: Some(caller.clone()),
-        project_root: Some(project.path().to_owned()),
-    });
+    let mut backend = Backend::new(caller.id);
+    backend.caller = Some(caller.clone());
+    backend.project_root = Some(project.path().to_owned());
+    let server = McpServer::new(backend);
     let index = payload(call(&server, "code_index", json!({"path": "example.rs"})).await);
     assert_eq!(index["files"][0]["symbols"][0]["name"], "ping");
     let result = payload(
@@ -505,11 +645,10 @@ async fn scoped_code_tools_reject_paths_outside_the_project() {
     let outside = sibling.join("secret.rs");
     fs::write(&outside, "fn secret() {}").unwrap();
     let caller = caller(None);
-    let server = McpServer::new(Backend {
-        id: caller.id,
-        caller: Some(caller.clone()),
-        project_root: Some(root.clone()),
-    });
+    let mut backend = Backend::new(caller.id);
+    backend.caller = Some(caller.clone());
+    backend.project_root = Some(root.clone());
+    let server = McpServer::new(backend);
     assert_eq!(
         payload(call(&server, "code_index", json!({"path": "inside.rs"})).await)["files"][0]["symbols"]
             [0]["name"],
@@ -594,11 +733,9 @@ async fn scoped_diff_blocks_git_discovery_above_the_workspace() {
 async fn plan_thread_cannot_delegate_to_a_worktree() {
     let mut parent = caller(None);
     parent.interaction_mode = InteractionMode::Plan;
-    let server = McpServer::new(Backend {
-        id: parent.id,
-        caller: Some(parent.clone()),
-        project_root: None,
-    });
+    let mut backend = Backend::new(parent.id);
+    backend.caller = Some(parent.clone());
+    let server = McpServer::new(backend);
     let args = json!({
         "title":"child","task":"task","provider":"opencode","model":"local/model",
         "isolation":"worktree","base_ref":"HEAD","mode":"wait","interaction_mode":"plan"
@@ -685,11 +822,10 @@ async fn scoped_diff_accepts_linked_worktree_metadata_from_its_project() {
     );
     fs::write(worktree.join("src/source.txt"), "modified\n").unwrap();
     let thread = caller(Some(&worktree));
-    let server = McpServer::new(Backend {
-        id: thread.id,
-        caller: Some(thread.clone()),
-        project_root: Some(project.path().to_owned()),
-    });
+    let mut backend = Backend::new(thread.id);
+    backend.caller = Some(thread.clone());
+    backend.project_root = Some(project.path().to_owned());
+    let server = McpServer::new(backend);
     let diff = payload(
         scoped_call(
             &server,
