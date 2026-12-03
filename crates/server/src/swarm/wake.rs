@@ -7,7 +7,6 @@ use std::{collections::HashMap, fmt::Write};
 use t3_core::*;
 use t3_mcp::SwarmPostResult;
 use t3_providers::format_delegated_error;
-use t3_store::SwarmWakeDeliveryRow;
 use uuid::Uuid;
 
 const WAKE_BATCH: usize = 16;
@@ -17,7 +16,6 @@ const PARTIAL_SUMMARY_MAX_CHARS: usize = 400;
 /// Board posts `(from, to]` handed to a run that has not finished yet, per member thread.
 /// The member's `last_read_seq` advances only when that run completes, so a failed or
 /// cancelled run leaves its posts unread for the next wake (at-least-once delivery).
-/// Mirrored to SQLite (`swarm_wake_deliveries`) so restarts recover pending deliveries.
 pub(crate) type WakeDeliveries = std::sync::Mutex<HashMap<Uuid, Vec<WakeDelivery>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,31 +26,6 @@ pub(crate) struct WakeDelivery {
     pub(super) redeliveries: u8,
     pub(super) wake_depth: u8,
     pub(super) mode_ceiling: Option<(RuntimeMode, InteractionMode)>,
-}
-
-impl WakeDelivery {
-    fn to_row(self, thread_id: Uuid) -> SwarmWakeDeliveryRow {
-        SwarmWakeDeliveryRow {
-            thread_id,
-            run_id: self.run_id,
-            from_seq: self.from,
-            to_seq: self.to,
-            redeliveries: self.redeliveries,
-            wake_depth: self.wake_depth,
-            mode_ceiling: self.mode_ceiling,
-        }
-    }
-
-    fn from_row(row: SwarmWakeDeliveryRow) -> Self {
-        Self {
-            run_id: row.run_id,
-            from: row.from_seq,
-            to: row.to_seq,
-            redeliveries: row.redeliveries,
-            wake_depth: row.wake_depth,
-            mode_ceiling: row.mode_ceiling,
-        }
-    }
 }
 
 impl RunCoordinator {
@@ -369,77 +342,10 @@ impl RunCoordinator {
     }
 
     pub(crate) async fn discard_wake_delivery(&self, thread_id: Uuid, run_id: Uuid) {
-        let _ = self.ensure_deliveries_loaded(thread_id).await;
-        let remaining_rows = {
-            let mut deliveries = self.deliveries();
-            let Some(list) = deliveries.get_mut(&thread_id) else {
-                return;
-            };
-            let before = list.len();
-            list.retain(|delivery| delivery.run_id != run_id);
-            if list.len() == before {
-                return;
-            }
-            let remaining_rows: Vec<SwarmWakeDeliveryRow> = list
-                .iter()
-                .map(|delivery| delivery.to_row(thread_id))
-                .collect();
-            if list.is_empty() {
-                deliveries.remove(&thread_id);
-            }
-            remaining_rows
-        };
-        if let Err(error) = self
-            .0
-            .store
-            .replace_swarm_wake_deliveries(thread_id, remaining_rows)
-            .await
-        {
-            tracing::warn!(%error, %thread_id, %run_id, "Could not clear swarm wake delivery");
-        }
+        self.clear_wake_delivery_cache(thread_id, run_id);
     }
 
-    pub(super) async fn ensure_deliveries_loaded(&self, thread_id: Uuid) -> CoreResult<()> {
-        let needs_load = {
-            let deliveries = self.deliveries();
-            deliveries.get(&thread_id).is_none_or(Vec::is_empty)
-        };
-        if !needs_load {
-            return Ok(());
-        }
-        let rows = self.0.store.list_swarm_wake_deliveries(thread_id).await?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let active_run_id = self.active().get(&thread_id).map(|run| run.id);
-        let queued_run_ids: std::collections::HashSet<Uuid> = self
-            .0
-            .store
-            .list_queued_runs(thread_id)
-            .await?
-            .into_iter()
-            .map(|run| run.id)
-            .collect();
-        let live_rows: Vec<SwarmWakeDeliveryRow> = rows
-            .iter()
-            .filter(|row| Some(row.run_id) == active_run_id || queued_run_ids.contains(&row.run_id))
-            .cloned()
-            .collect();
-        if live_rows.len() != rows.len() {
-            self.0
-                .store
-                .replace_swarm_wake_deliveries(thread_id, live_rows.clone())
-                .await?;
-        }
-        if live_rows.is_empty() {
-            return Ok(());
-        }
-        let loaded: Vec<WakeDelivery> = live_rows.into_iter().map(WakeDelivery::from_row).collect();
-        let mut deliveries = self.deliveries();
-        let entry = deliveries.entry(thread_id).or_default();
-        if entry.is_empty() {
-            *entry = loaded;
-        }
+    pub(super) async fn ensure_deliveries_loaded(&self, _thread_id: Uuid) -> CoreResult<()> {
         Ok(())
     }
 
@@ -448,22 +354,16 @@ impl RunCoordinator {
         thread_id: Uuid,
         delivery: WakeDelivery,
     ) -> CoreResult<()> {
-        self.ensure_deliveries_loaded(thread_id).await?;
+        let mut deliveries = self.deliveries();
+        let list = deliveries.entry(thread_id).or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|d| d.run_id == delivery.run_id && d.from == delivery.from && d.to == delivery.to)
         {
-            let mut deliveries = self.deliveries();
-            let list = deliveries.entry(thread_id).or_default();
-            if let Some(existing) = list.iter_mut().find(|d| {
-                d.run_id == delivery.run_id && d.from == delivery.from && d.to == delivery.to
-            }) {
-                *existing = delivery;
-            } else {
-                list.push(delivery);
-            }
+            *existing = delivery;
+        } else {
+            list.push(delivery);
         }
-        self.0
-            .store
-            .upsert_swarm_wake_delivery(delivery.to_row(thread_id))
-            .await?;
         Ok(())
     }
 
@@ -476,7 +376,7 @@ impl RunCoordinator {
     ) -> CoreResult<((i64, i64), Vec<WakeDelivery>)> {
         self.ensure_deliveries_loaded(thread_id).await?;
         let running = self.active().get(&thread_id).map(|run| run.id);
-        let (running_range, preserved, remaining_rows) = {
+        let (running_range, preserved) = {
             let mut deliveries = self.deliveries();
             let Some(list) = deliveries.get_mut(&thread_id) else {
                 return Ok(((0, 0), Vec::new()));
@@ -494,23 +394,13 @@ impl RunCoordinator {
                 .map(|delivery| delivery.to)
                 .max()
                 .unwrap_or(0);
-            let remaining_rows: Vec<SwarmWakeDeliveryRow> = current
-                .iter()
-                .map(|delivery| delivery.to_row(thread_id))
-                .collect();
             if current.is_empty() {
                 deliveries.remove(&thread_id);
             } else {
                 *list = current;
             }
-            ((running_from, running_to), superseded, remaining_rows)
+            ((running_from, running_to), superseded)
         };
-        if !preserved.is_empty() {
-            self.0
-                .store
-                .replace_swarm_wake_deliveries(thread_id, remaining_rows)
-                .await?;
-        }
         Ok((running_range, preserved))
     }
 
@@ -541,7 +431,7 @@ impl RunCoordinator {
         status: RunStatus,
     ) -> CoreResult<()> {
         self.ensure_deliveries_loaded(thread_id).await?;
-        let (delivered, remaining, remaining_rows) = {
+        let (delivered, remaining) = {
             let mut deliveries = self.deliveries();
             let Some(list) = deliveries.get_mut(&thread_id) else {
                 return Ok(());
@@ -550,23 +440,13 @@ impl RunCoordinator {
                 .into_iter()
                 .partition::<Vec<_>, _>(|delivery| delivery.run_id == run_id);
             let remaining = rest.clone();
-            let remaining_rows: Vec<SwarmWakeDeliveryRow> = remaining
-                .iter()
-                .map(|delivery| delivery.to_row(thread_id))
-                .collect();
             if rest.is_empty() {
                 deliveries.remove(&thread_id);
             } else {
                 *list = rest;
             }
-            (delivered, remaining, remaining_rows)
+            (delivered, remaining)
         };
-        if !delivered.is_empty() {
-            self.0
-                .store
-                .replace_swarm_wake_deliveries(thread_id, remaining_rows)
-                .await?;
-        }
         if status == RunStatus::Completed {
             for delivery in delivered {
                 self.0

@@ -97,10 +97,7 @@ pub(crate) fn can_omit_mcp_fallback(
         ),
         ProviderId::Codex | ProviderId::OpenCode => runtime_mode == RuntimeMode::FullAccess,
         // agy loads t3rs from its own registry, so injection alone does not guarantee it.
-        ProviderId::Antigravity
-        | ProviderId::GeminiApp
-        | ProviderId::Mock
-        | ProviderId::Unknown(_) => false,
+        ProviderId::Antigravity | ProviderId::GeminiApp | ProviderId::Mock => false,
     }
 }
 
@@ -183,6 +180,7 @@ pub(crate) fn assemble_turn_prompt(
 
 pub(crate) struct SwarmTurn {
     pub(crate) board_id: Uuid,
+    #[allow(dead_code)]
     pub(super) gemini_worker: bool,
     pub(crate) worker_name: Option<String>,
     pub(super) marker: Option<String>,
