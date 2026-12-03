@@ -1,5 +1,7 @@
 //! Transport-independent MCP orchestration tools.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod code_tools;
 mod idempotency;
 mod tool_catalog;
@@ -99,10 +101,6 @@ pub struct WorktreeOverlap {
 pub struct ThreadReadOptions {
     pub limit: usize,
     pub before_ordinal: Option<i64>,
-    pub around_ordinal: Option<i64>,
-    pub expected_hash: Option<String>,
-    pub expected_commit: Option<String>,
-    pub max_bytes: Option<usize>,
     pub item_id: Option<Uuid>,
 }
 
@@ -115,8 +113,6 @@ pub struct ThreadRead {
     pub original_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_before_ordinal: Option<i64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -697,10 +693,6 @@ impl<B: OrchestratorBackend> McpServer<B> {
                             ThreadReadOptions {
                                 limit: args.limit,
                                 before_ordinal: args.before_ordinal,
-                                around_ordinal: args.around_ordinal,
-                                expected_hash: args.expected_hash,
-                                expected_commit: args.expected_commit,
-                                max_bytes: args.max_bytes,
                                 item_id: args.item_id,
                             },
                         )
@@ -972,14 +964,6 @@ struct ReadArgs {
     limit: usize,
     #[serde(default)]
     before_ordinal: Option<i64>,
-    #[serde(default)]
-    around_ordinal: Option<i64>,
-    #[serde(default)]
-    expected_hash: Option<String>,
-    #[serde(default)]
-    expected_commit: Option<String>,
-    #[serde(default)]
-    max_bytes: Option<usize>,
     #[serde(default)]
     item_id: Option<Uuid>,
 }
