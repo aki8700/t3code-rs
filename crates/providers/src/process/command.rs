@@ -14,6 +14,10 @@ pub(crate) fn prepare(cmd: &mut Command) {
     .kill_on_drop(true);
 
     #[cfg(unix)]
+    #[expect(
+        unsafe_code,
+        reason = "pre_exec only invokes the async-signal-safe setpgid syscall"
+    )]
     // SAFETY: the pre-exec callback only invokes the async-signal-safe setpgid syscall.
     unsafe {
         cmd.pre_exec(|| {

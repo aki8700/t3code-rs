@@ -45,13 +45,23 @@ fn await_gate(reader: &mut io::PipeReader, parent: libc::pid_t) -> io::Result<()
     };
     let denied = || io::Error::from_raw_os_error(libc::ECANCELED);
     loop {
+        #[expect(
+            unsafe_code,
+            reason = "only async-signal-safe getppid and poll run between fork and exec"
+        )]
         // SAFETY: only async-signal-safe operations run between fork and exec.
         // If another pre-exec child inherited our writer, reparenting still aborts
         // this child even when the parent's death cannot immediately deliver EOF.
-        if unsafe { libc::getppid() } != parent {
+        let current_parent = unsafe { libc::getppid() };
+        if current_parent != parent {
             return Err(denied());
         }
-        match unsafe { libc::poll(&mut fd, 1, 1000) } {
+        #[expect(
+            unsafe_code,
+            reason = "poll borrows one initialized pollfd between fork and exec"
+        )]
+        let ready = unsafe { libc::poll(&mut fd, 1, 1000) };
+        match ready {
             -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
             -1 => return Err(io::Error::last_os_error()),
             0 => continue,
@@ -87,6 +97,10 @@ pub(super) async fn spawn(mut cmd: Command) -> CoreResult<io::Result<Child>> {
     let mut permit = Permit(Some(writer));
     let parent = std::process::id() as libc::pid_t;
 
+    #[expect(
+        unsafe_code,
+        reason = "pre_exec uses only close, getpid, write, and await_gate's syscalls"
+    )]
     // SAFETY: the callback uses only close, getpid, write and await_gate's syscalls.
     // The parent owns writer_fd until the synchronous PID handshake completes.
     unsafe {

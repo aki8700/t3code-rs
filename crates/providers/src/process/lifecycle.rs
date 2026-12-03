@@ -93,8 +93,13 @@ pub(super) fn classify_group_signal_error(
 #[cfg(unix)]
 pub(super) fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
     let pid = checked_pid(pid)?;
+    #[expect(
+        unsafe_code,
+        reason = "pre_exec puts the child in its own group and the leader is still unreaped"
+    )]
     // SAFETY: pre_exec puts the child in its own group and the leader is still unreaped.
-    if unsafe { libc::kill(-pid, signal) } == 0 {
+    let kill_result = unsafe { libc::kill(-pid, signal) };
+    if kill_result == 0 {
         return Ok(());
     }
     classify_group_signal_error(pid, signal, io::Error::last_os_error())
@@ -113,9 +118,17 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
     let pid = checked_pid(pid)?;
     loop {
         let exited_already = {
+            #[expect(
+                unsafe_code,
+                reason = "waitid writes into siginfo while WNOWAIT preserves the PID until group cleanup"
+            )]
             // SAFETY: waitid writes into siginfo. WNOWAIT preserves the PID until
             // cleanup has signaled the group and explicitly reaped its leader.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            #[expect(
+                unsafe_code,
+                reason = "waitid probes child exit status without reaping"
+            )]
             let result = unsafe {
                 libc::waitid(
                     libc::P_PID,
@@ -131,8 +144,14 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
                 }
                 return Err(error);
             }
+            #[expect(
+                unsafe_code,
+                reason = "waitid supplied SIGCHLD information or left the struct zeroed"
+            )]
             // SAFETY: waitid supplied SIGCHLD information or left the struct zeroed.
-            unsafe { info.si_pid() != 0 }
+            unsafe {
+                info.si_pid() != 0
+            }
         };
         if exited_already {
             return Ok(());
