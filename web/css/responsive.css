@@ -36,6 +36,8 @@
   .tier { display: none; }
   .popover.sheet .tier { display: inline-block; }
   .dbrow { grid-template-columns: 68px 1fr 72px; }
+  .work-presets { grid-template-columns: 1fr; }
+  .iso-row .inp { width: 100%; }
 }
 @media (max-width: 440px) {
   .chip-btn.perm span:not(.iw) { display: none; }
@@ -49,7 +51,7 @@
   .tbtn { min-width: 40px; justify-content: center; }
   .inp, .inp.sm, .switch, .brand, .bubble-toggle, .link.notice-open, .load-older, .ckpt, .jump { min-height: 40px; }
   .foot-row, .usage-row, .menu-item, .mp-row, .pg-toggle, .more, .add-project, .empty-toggle, .proj-chip, .recent-chip { min-height: 40px; }
-  .mp-pills button, .cb-head button, .steps-more, .title-btn, .att-file, .fchip, .sw-chip, .swarm-cta, .sw-post-row .inp { min-height: 40px; }
+  .mp-pills button, .cb-head button, .steps-more, .title-btn, .att-file, .fchip, .sw-chip, .swarm-cta, .preset-card, .sw-post-row .inp { min-height: 40px; }
   .sw-post-row .inp { font-size: 16px; }
   .step > summary, .finline > summary, .dfile > summary, .work-fold > summary, .reasoning > summary, .sub-prompt > summary, .handoff-in > summary, .notice { min-height: 40px; }
   .cb-head { height: 44px; }
