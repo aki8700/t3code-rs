@@ -170,7 +170,6 @@ impl RunCoordinator {
         let mut verify_failure: Option<settle::VerifyFailure> = None;
         let mut verify_cancelled = false;
         let mut verify_failed_error: Option<String> = None;
-        let mut gate_audit_findings = Vec::new();
         if !*cancellation.borrow()
             && result.is_ok()
             && matches!(outcome.terminal, Some((RunStatus::Completed, _)))
@@ -187,15 +186,6 @@ impl RunCoordinator {
                 .flatten();
             let tree_changed = pre_tree.is_some() && post_tree != pre_tree;
             if outcome.had_file_changes || verify_fix_depth > 0 || tree_changed {
-                let diff = match (pre_tree.as_deref(), post_tree.as_deref()) {
-                    (Some(pre), Some(post)) => {
-                        GitManager::diff_trees(&workspace_dir, pre, post, false).await
-                    }
-                    _ => GitManager::diff_summary(&workspace_dir, false).await,
-                };
-                if let Ok(diff) = diff {
-                    gate_audit_findings = crate::verify::audit_gate_integrity(&diff.files);
-                }
                 match crate::shell::run_shell_cancellable(
                     &workspace_dir,
                     crate::shell::ShellExecRequest {
@@ -325,10 +315,13 @@ impl RunCoordinator {
             None
         };
         let mut board_guard = match board_id {
-            Some(id) => Some(self.0.board_locks.get(id).write_owned().await),
+            Some(id) => Some(self.lock_board_by_id(id).await),
             None => None,
         };
-        let guard = self.lock_thread(thread_id).await;
+        let guard = match &board_guard {
+            Some(board) => board.lock_thread(thread_id).await,
+            None => self.lock_thread(thread_id).await,
+        };
         let cancelled = *cancellation.borrow() || verify_cancelled;
         let shutting_down_run = cancelled
             && self
@@ -376,7 +369,6 @@ impl RunCoordinator {
             verify_max_auto_fixes: self.0.settings.get().verify_max_auto_fixes.min(10) as u8,
             verify_failure,
             verify_failed_error,
-            gate_audit_findings,
             fallback_attempts,
             fallback_candidate,
         });
@@ -819,7 +811,8 @@ impl RunCoordinator {
                         thread_id,
                         run_id: compact_run_id,
                         workspace_dir: workspace_dir.to_path_buf(),
-                        prompt: PromptPayload::text("/compact"),
+                        prompt: "/compact".into(),
+                        claude_slash_context: None,
                         model_selection: request.model_selection.clone(),
                         runtime_mode: request.runtime_mode,
                         interaction_mode: request.interaction_mode,
@@ -918,10 +911,10 @@ impl RunCoordinator {
                                 })
                                 .await;
                             request.resume_session_id = None;
-                            request.prompt = PromptPayload::text(format!(
+                            request.prompt = format!(
                                 "Context from the previous run:\n{summary}\n\nCurrent request:\n{}",
-                                request.prompt.as_str()
-                            ));
+                                request.prompt
+                            );
                             Ok(())
                         }
                         Err(error) => Err(error),

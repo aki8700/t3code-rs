@@ -11,7 +11,7 @@ use crate::provider_hold::{ProviderHold, ProviderHolds, limited_until, model_sco
 use crate::swarm::{SwarmTurn, is_swarm_command};
 use chrono::Utc;
 use locks::KeyedLocks;
-pub(crate) use locks::ThreadGuard;
+pub(crate) use locks::{BoardGuard, ThreadGuard};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -94,7 +94,7 @@ impl ThreadStatusDeduper {
     }
 }
 
-const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
+pub(crate) const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LiveContextUsage {
@@ -518,8 +518,16 @@ mod output_tail_tests {
         .expect("verify shell should run");
         let tail = redact_and_tail(&out.stdout, 4_000);
         let summary = crate::verify::summarize_failure("verify", Some(1), false, &tail);
-        let prompt =
-            crate::verify::build_fix_prompt("verify", Some(1), false, &summary, &tail, 1, 3, &[]);
+        let prompt = crate::verify::build_fix_prompt(&crate::verify::FixPromptContext {
+            command: "verify",
+            exit_code: Some(1),
+            timed_out: false,
+            summary: &summary,
+            redacted_tail: &tail,
+            next_attempt: 1,
+            max_attempts: 3,
+            dead_ends: &[],
+        });
 
         assert!(prompt.contains("VERIFY_FINAL_LINE_MARKER"));
         assert!(summary.contains("VERIFY_FINAL_LINE_MARKER"));
