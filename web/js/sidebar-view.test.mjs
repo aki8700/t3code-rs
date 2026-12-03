@@ -147,7 +147,7 @@ test('monogram strips leading symbols and assigns deterministic hue', () => {
   assert.equal(a.style.vars['--hue'], b.style.vars['--hue']);
 });
 
-test('loadProjects and loadThreads populate state, fallback on 400, and render sidebar', async () => {
+test('loadProjects and loadThreads populate state and render sidebar', async () => {
   const apiCalls = [];
   const { view, state, els, calls } = makeHarness({
     api: async (path) => {
@@ -158,16 +158,8 @@ test('loadProjects and loadThreads populate state, fallback on 400, and render s
           { id: 'p2', title: 'Beta', workspace_root: '/tmp/b' },
         ];
       }
-      if (path.startsWith('/api/threads?include_archived=true')) {
-        const err = new Error('bad request');
-        err.status = 400;
-        throw err;
-      }
-      if (path.includes('project_id=p1')) {
+      if (path === '/api/threads?include_archived=true&limit=500') {
         return [{ id: 't1', project_id: 'p1', title: 'Running', status: 'running', updated_at: '2026-01-01T00:00:00Z' }];
-      }
-      if (path.includes('project_id=p2')) {
-        return [];
       }
       if (path.endsWith('/workspace-meta')) {
         return { commands: [{ name: 'skill-a' }], files: ['README.md'] };

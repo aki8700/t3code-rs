@@ -102,6 +102,9 @@
 /* ───────────────────────── topbar ───────────────────────── */
 .topbar { display: flex; align-items: center; gap: 8px; height: calc(var(--workspace-topbar-height) + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 10px 0 16px; flex: none; background: var(--toolbar); border-bottom: 1px solid var(--toolbar-border); }
 .main[data-view="hero"] .topbar { border-bottom-color: transparent; }
+.main[data-view="board"] .tl-wrap, .main[data-view="board"] .dock, .main[data-view="board"] .thread-only { display: none; }
+.main:not([data-view="board"]) .board-view { display: none; }
+.main[data-view="board"] .board-view { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; }
 .sb-open { display: none; margin-left: -6px; }
 .app[data-sb="collapsed"] .sb-open { display: inline-flex; }
 .tb-title { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }

@@ -22,7 +22,6 @@ const TOOL_VERBS = [
   [/^(web_?search|web_?fetch|google_web_search|fetch|read_url)$/i, 'Web 参照', 'globe'],
   [/^(task|agent|subagent|delegate_task|mcp__.*delegate_task)$/i, 'サブエージェント', 'bot'],
 ];
-const DRIVER_PROVIDER = { claudeAgent: 'claude', codex: 'codex', opencode: 'open-code' };
 const callIdOf = (p) => p?.tool_use_id || p?.callID || p?.call_id || p?.id || null;
 const resultText = (p) => textOf(p?.output ?? p?.content ?? p?.result ?? p?.state?.output ?? p?.state?.error ?? p?.error ?? p?.text ?? p);
 const isErrorResult = (p) => !!(p?.is_error || p?.error || p?.state?.status === 'error' || p?.status === 'failed');
@@ -288,7 +287,7 @@ export function createTimelineView({
         const child = cid ? threadById(cid) : null;
         const st = child?.status || pstrFn(p, 'status') || 'idle';
         const title = cleanTitleFn(child?.title || pstrFn(p, 'title', 'name', 'task') || sum || 'サブエージェント');
-        const provider = DRIVER_PROVIDER[p?.driver] || p?.provider;
+        const provider = p?.provider;
         const sel = child?.model_selection || (provider ? { provider, model: p.model } : null);
         const prompt = pstrFn(p, 'prompt', 'task');
         const result = typeof p?.result === 'string' ? p.result : pstrFn(p?.result, 'text', 'summary', 'content', 'message') || (Array.isArray(p?.result) ? textOfFn(p.result) : '');
