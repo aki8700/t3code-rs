@@ -542,7 +542,9 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn list_rate_limited_runs(&self) -> CoreResult<Vec<(String, String, String, String)>> {
+    pub async fn list_rate_limited_runs(
+        &self,
+    ) -> CoreResult<Vec<(String, String, String, String)>> {
         let rate_limited = encode(&RunStatus::RateLimited)?;
         let failed = encode(&RunStatus::Failed)?;
         self.with_reader(move |connection| {
@@ -831,7 +833,8 @@ pub struct TestWriteBlocker(Connection);
 impl TestWriteBlocker {
     pub fn begin_immediate(db_path: &Path) -> CoreResult<Self> {
         let db = open_read_write(db_path)?;
-        db.execute_batch("BEGIN IMMEDIATE;").map_err(storage_error)?;
+        db.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(storage_error)?;
         Ok(Self(db))
     }
 

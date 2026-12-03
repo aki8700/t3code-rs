@@ -3,7 +3,8 @@ use axum::http::Method;
 use serde_json::json;
 use std::time::Duration;
 use t3_core::{
-    AuthConfig, ProviderId, RunStatus, ServerConfig, Store, ThreadStatus, WsServerMessage,
+    AuthConfig, DeltaChannel, ProviderId, RunStatus, ServerConfig, Store, ThreadStatus,
+    WsServerMessage,
 };
 use t3_server::{ServerState, router};
 use uuid::Uuid;
@@ -919,8 +920,7 @@ printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":
     .await;
     let held_detail = wait_for_runs(&app, held, 1).await;
     assert_eq!(held_detail["runs"][0]["status"], "queued");
-    let held_run_id: Uuid =
-        serde_json::from_value(held_detail["runs"][0]["id"].clone()).unwrap();
+    let held_run_id: Uuid = serde_json::from_value(held_detail["runs"][0]["id"].clone()).unwrap();
 
     let independent_workspace = tmp.0.join("independent-workspace");
     std::fs::create_dir(&independent_workspace).unwrap();
@@ -977,7 +977,8 @@ printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":
         1,
         "one Swarm end notice exists before restart"
     );
-    let runs = |thread_id: Uuid| t3_store::list_run_statuses_and_starts(&db_path, thread_id).unwrap();
+    let runs =
+        |thread_id: Uuid| t3_store::list_run_statuses_and_starts(&db_path, thread_id).unwrap();
 
     let mut server = tokio::spawn(t3_server::serve(config));
     let target = tokio::time::timeout(Duration::from_secs(20), async {
@@ -1075,7 +1076,7 @@ async fn busy_sqlite_on_finish_keeps_notified_memory_and_db_consistent() {
             if matches!(
                 events.recv().await.unwrap(),
                 WsServerMessage::Delta { thread_id: id, run_id: event_run_id, channel, .. }
-                    if id == thread_id && event_run_id == run_id && channel == "assistant"
+                    if id == thread_id && event_run_id == run_id && channel == DeltaChannel::Assistant
             ) {
                 break;
             }

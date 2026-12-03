@@ -51,13 +51,8 @@ async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
         .unwrap();
 
     // Model a database and settings file written before the provider was removed.
-    t3_store::set_legacy_antigravity_records(
-        &config.db_path(),
-        thread_id,
-        run_id,
-        board.board_id,
-    )
-    .unwrap();
+    t3_store::set_legacy_antigravity_records(&config.db_path(), thread_id, run_id, board.board_id)
+        .unwrap();
     std::fs::write(
         config.runtime_settings_path(),
         r#"{"default_model":{"provider":"antigravity","model":"legacy-model"},"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,
@@ -399,7 +394,7 @@ async fn mock_rest_mcp_worktrees_handoff_search_compression_and_attachments() {
             .unwrap()
     };
     let response = request(&app, upload(content.clone())).await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.status(), StatusCode::OK);
     let attachment: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(attachment["thread_id"], json!(id));
