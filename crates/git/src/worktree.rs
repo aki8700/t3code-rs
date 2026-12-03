@@ -126,7 +126,10 @@ pub(super) async fn worktree_repo(workspace: &Path) -> CoreResult<PathBuf> {
             "no Git checkout in {} or its immediate children; select a repository as the project workspace",
             workspace.display()
         ))),
-        1 => Ok(candidates.pop().unwrap()),
+        1 => candidates
+            .into_iter()
+            .next()
+            .ok_or_else(|| git_error("expected single Git checkout candidate")),
         _ => Err(git_error(format!(
             "multiple Git checkouts under {}; select one as the project workspace: {}",
             workspace.display(),
@@ -384,7 +387,33 @@ impl GitManager {
         command
             .args(["worktree", "remove", "--force", "--"])
             .arg(worktree_path);
-        checked_output(command, false).await?;
+        if let Err(remove_err) = checked_output(command, false).await {
+            let exists = tokio::fs::try_exists(worktree_path).await.unwrap_or(true);
+            if !exists {
+                self.prune_worktrees(repo_root).await?;
+                tracing::warn!(
+                    path = %worktree_path.display(),
+                    "Pruned stale registration for already-removed worktree"
+                );
+                return Ok(snapshot);
+            }
+            let managed = std::path::absolute(&self.worktrees_root)
+                .ok()
+                .zip(std::path::absolute(worktree_path).ok())
+                .is_some_and(|(root, target)| target != root && target.starts_with(&root));
+            if managed && !Self::is_git_repo(worktree_path).await {
+                tokio::fs::remove_dir_all(worktree_path)
+                    .await
+                    .map_err(git_error)?;
+                self.prune_worktrees(repo_root).await?;
+                tracing::warn!(
+                    path = %worktree_path.display(),
+                    "Recovered corrupted managed worktree directory and pruned stale registration"
+                );
+                return Ok(snapshot);
+            }
+            return Err(remove_err);
+        }
         tracing::debug!("Removed Git worktree");
         Ok(snapshot)
     }
