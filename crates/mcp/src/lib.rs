@@ -526,7 +526,7 @@ impl<B: OrchestratorBackend> McpServer<B> {
         }
 
         let result = self.execute_tool(registration.id, args, context).await;
-        if let (Ok(ref response), Some((cache_key, fingerprint))) = (&result, idempotency) {
+        if let (Ok(response), Some((cache_key, fingerprint))) = (&result, idempotency) {
             self.idempotency
                 .insert(cache_key, fingerprint, response.clone());
         }
