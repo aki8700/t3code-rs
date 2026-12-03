@@ -17,7 +17,7 @@ pub(super) fn append_live_members(out: &mut String, board: &SwarmBoardSnapshot) 
             out.push_str(", ");
         }
         first = false;
-        write!(out, "{} ({})", member.name, member.state).expect("write to String");
+        let _ = write!(out, "{} ({})", member.name, member.state);
     }
     out.push('\n');
 }
@@ -39,24 +39,22 @@ fn append_resumed_members(out: &mut String, board: &SwarmBoardSnapshot, thread_i
         .collect::<Vec<_>>();
     let waiting = workers.len() - active.len();
     if active.is_empty() {
-        writeln!(
+        let _ = writeln!(
             out,
             "Members: {waiting} workers are waiting. Use swarm_status to see their names."
-        )
-        .expect("write to String");
+        );
     } else {
         out.push_str("Active member updates: ");
         for (index, member) in active.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            write!(out, "{} ({})", member.name, member.state).expect("write to String");
+            let _ = write!(out, "{} ({})", member.name, member.state);
         }
-        writeln!(
+        let _ = writeln!(
             out,
             "; {waiting} other workers are waiting. Use swarm_status to see the full roster."
-        )
-        .expect("write to String");
+        );
     }
 }
 
@@ -231,7 +229,7 @@ impl SwarmTurn {
             .then(|| format!("T3_SWARM_ACTION {}", board.board_id));
         let turn = Self {
             board_id: board.board_id,
-            gemini_worker: provider == ProviderId::GeminiApp && member.role == "worker",
+            gemini_worker: provider == ProviderId::GeminiApp && member.role != "coordinator",
             worker_name: (member.role != "coordinator").then(|| member.name.clone()),
             marker,
         };
@@ -261,13 +259,23 @@ impl SwarmTurn {
             ));
         }
         let coordinator = member.role == "coordinator";
+        let reviewer = member.role == "reviewer";
         let report = format!(
             "Work on the assigned brief. Prefer code_index, code_slice, and code_grep over reading whole large files. When finished or blocked, call swarm_post_message once with text starting with @coordinator [done] followed by result:, verified: (commands run and their outcome, or not verified), blockers: and files:. Send one post within the limit of {MAX_MESSAGE_BYTES} bytes (about 1300 Japanese characters); write longer details to a file and list its path. End your turn after posting. Reply to subsequent updates only when you have new information."
+        );
+        let review = format!(
+            "Act as an independent read-only Reviewer in Plan mode. Do not modify files. Prefer code_index, code_slice, code_grep, and code_diff to inspect changes. When finished, call swarm_post_message once with text starting with @coordinator [review] followed by verdict: pass|fail|uncertain, blocking: (blocking issues or none), non_blocking: (minor notes or none), evidence: (file:line or command output), and next_step: accept|revise|human_review. Send one post within the limit of {MAX_MESSAGE_BYTES} bytes (about 1300 Japanese characters); write longer details to a file and list its path. End your turn after posting. Reply to subsequent updates only when you have new information."
         );
         let lead = format!(
             "Coordinate work using swarm_status, swarm_add_worker, swarm_post_message, swarm_read_board and swarm_kill_worker. Run independent slices in parallel with separate worker contexts. Each brief states the objective, the output expected, boundaries (files or scope the worker owns), an effort budget and a stop condition. When a worker ends without reporting or repeats a result, change the brief or model, or stop it, instead of resending the same request. Keep passed work frozen, and escalate no-undo merges (migrations/secrets/deploy) to the human. Mentions wake the named member. After assigning work, end your turn and wait for results addressed to @coordinator. Each brief and post has a limit of {MAX_MESSAGE_BYTES} bytes (about 1300 Japanese characters); put a longer brief in a file and send its path."
         );
-        let instructions = if coordinator { lead } else { report };
+        let instructions = if coordinator {
+            lead
+        } else if reviewer {
+            review
+        } else {
+            report
+        };
         let mut static_prefix = format!("Swarm board {}.\n{instructions}\n", board.board_id);
         let mut dynamic_suffix = None;
         if let Some(marker) = &turn.marker {
@@ -276,12 +284,14 @@ impl SwarmTurn {
                     r#"{"tool":"swarm_add_worker","name":"reviewer","brief":"Review the changes"}
 {"tool":"swarm_post_message","text":"@reviewer Focus on error handling"}
 {"tool":"swarm_kill_worker","name":"reviewer"}"#
+                } else if reviewer {
+                    r#"{"tool":"swarm_post_message","text":"@coordinator [review] verdict: pass blocking: none non_blocking: none evidence: ... next_step: accept"}"#
                 } else {
                     r#"{"tool":"swarm_post_message","text":"@coordinator [done] result: ... verified: ... blockers: none files: ..."}"#
                 };
                 static_prefix.push_str("When swarm MCP is unavailable or requires approval, return plain action lines at the end of your response. The daemon runs those actions after the turn. Use only the lines needed, with your own arguments, and only one method per action.\n");
                 for example in examples.lines() {
-                    writeln!(static_prefix, "{marker} {example}").expect("write to String");
+                    let _ = writeln!(static_prefix, "{marker} {example}");
                 }
             }
             let mut roster = String::new();

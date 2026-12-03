@@ -296,7 +296,8 @@ fn tool_argument_fields_match_the_declared_schemas() {
                 provider,
                 model,
                 effort,
-                isolation
+                isolation,
+                role
             })),
         ),
         ("swarm_post_message", swarm(fields!(SwarmPost { text }))),

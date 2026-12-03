@@ -11,6 +11,7 @@ use super::{
 };
 use chrono::{DateTime, Utc};
 use t3_core::*;
+use t3_mcp::OrchestratorBackend;
 use t3_store::SwarmWakeDeliveryRow;
 use uuid::Uuid;
 
@@ -308,6 +309,40 @@ fn prompts_state_the_brief_and_report_contract() {
     for prompt in [&lead, &report] {
         assert!(prompt.contains("4096 bytes"), "{prompt}");
         assert!(prompt.contains("1300 Japanese characters"), "{prompt}");
+    }
+}
+
+#[test]
+fn reviewer_prompt_includes_structured_review_contract() {
+    let coordinator = member("coordinator", "coordinator", "working");
+    let reviewer = member("auditor", "reviewer", "working");
+    let board = SwarmBoardSnapshot {
+        board_id: Uuid::nil(),
+        coordinator_thread_id: coordinator.thread_id,
+        title: "review-test".into(),
+        members: vec![coordinator, reviewer.clone()],
+        messages: Vec::new(),
+        head_seq: 0,
+    };
+    let mut prompt = "Inspect PR diff".to_owned();
+    SwarmTurn::prepare(
+        &board,
+        reviewer.thread_id,
+        ProviderId::Codex,
+        false,
+        &mut prompt,
+    )
+    .unwrap();
+    for needle in [
+        "read-only Reviewer",
+        "@coordinator [review]",
+        "verdict: pass|fail|uncertain",
+        "blocking:",
+        "non_blocking:",
+        "evidence:",
+        "next_step: accept|revise|human_review",
+    ] {
+        assert!(prompt.contains(needle), "missing {needle}: {prompt}");
     }
 }
 
@@ -638,6 +673,60 @@ async fn setup_swarm_pair(
         .await
         .unwrap();
     (coordinator, worker, board.board_id)
+}
+
+#[tokio::test]
+async fn reviewer_enforces_plan_mode_worker_profile_and_rejects_worktree() {
+    let dir = SwarmTestDir::new();
+    let config = test_server_config(&dir.0);
+    let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+    let (coordinator, _worker, _board_id) = setup_swarm_pair(&state, &dir.0).await;
+
+    let rejected = state
+        .coordinator
+        .add_worker(
+            coordinator.id,
+            SwarmWorkerSpec {
+                name: "badrev".into(),
+                brief: "Review changes".into(),
+                provider: None,
+                model: None,
+                effort: None,
+                isolation: IsolationMode::Worktree,
+                role: SwarmWorkerRole::Reviewer,
+            },
+        )
+        .await;
+    assert!(
+        matches!(rejected, Err(CoreError::InvalidArgument(ref msg)) if msg.contains("worktree")),
+        "expected worktree rejection for reviewer, got {rejected:?}"
+    );
+
+    let member = state
+        .coordinator
+        .add_worker(
+            coordinator.id,
+            SwarmWorkerSpec {
+                name: "auditor".into(),
+                brief: "Review changes in read-only mode".into(),
+                provider: None,
+                model: None,
+                effort: None,
+                isolation: IsolationMode::Shared,
+                role: SwarmWorkerRole::Reviewer,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(member.role, "reviewer");
+
+    let reviewer_thread = state.store.get_thread(member.thread_id).await.unwrap();
+    assert_eq!(reviewer_thread.interaction_mode, InteractionMode::Plan);
+    assert_eq!(
+        OrchestratorBackend::tool_profile(&state.coordinator, member.thread_id).await,
+        McpToolProfile::Worker
+    );
+    state.coordinator.interrupt_all().await;
 }
 
 #[tokio::test]
