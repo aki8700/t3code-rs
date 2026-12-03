@@ -226,6 +226,14 @@
       </div>
     </form>
   </aside>
+
+  <!-- ===== モバイル下部ナビゲーション (<= 640px) ===== -->
+  <nav id="mobile-nav" class="mobile-nav" aria-label="モバイル画面切替">
+    <button type="button" class="mnav-btn on" data-mnav="chat" data-icon="compose" aria-current="page"><span>会話</span></button>
+    <button type="button" class="mnav-btn" data-mnav="list" data-icon="panel" aria-controls="sidebar" aria-expanded="false"><span>一覧</span></button>
+    <button type="button" class="mnav-btn" data-mnav="swarm" data-icon="swarm" aria-controls="swarm-panel" aria-pressed="false"><span>Swarm</span></button>
+    <a class="mnav-btn task-board-nav" data-mnav="board" href="#/board" data-icon="ticket"><span>ボード</span></a>
+  </nav>
 </div>
 <div id="toasts" class="toasts" popover="manual" aria-live="polite"></div>
 <script type="module" src="app.js"></script>
