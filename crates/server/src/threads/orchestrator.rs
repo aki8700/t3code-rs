@@ -27,11 +27,10 @@ impl RunCoordinator {
 impl OrchestratorBackend for RunCoordinator {
     async fn tool_profile(&self, thread_id: Uuid) -> McpToolProfile {
         if let Ok(Some(board)) = self.get_board(thread_id).await {
-            if board
-                .members
-                .iter()
-                .any(|member| member.thread_id == thread_id && member.role == "worker")
-            {
+            if board.members.iter().any(|member| {
+                member.thread_id == thread_id
+                    && matches!(member.role.as_str(), "worker" | "reviewer")
+            }) {
                 return McpToolProfile::Worker;
             }
             if board.coordinator_thread_id == thread_id

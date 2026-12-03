@@ -106,9 +106,10 @@ impl ProviderDriver for Driver {
                 "Gemini app accepts text only".into(),
             ));
         }
-        validate_prompt(&req.prompt)?;
+        let prompt = req.prompt.as_str();
+        validate_prompt(prompt)?;
         let options = Options {
-            prompt: &req.prompt,
+            prompt,
             model: Some(&req.model_selection.model),
             effort: req.model_selection.effort.as_deref(),
             new: false,
@@ -889,13 +890,11 @@ async fn wait_for_answer(
     loop {
         let snapshot = desktop.snapshot_query(None).await?;
         let controls = nodes(&snapshot);
-        if prompt_count(&controls, prompt) > prior_matches {
-            let question = controls
-                .iter()
-                .rposition(|node| {
-                    node["role"] == "AXHeading" && matches_prompt(&node["description"], prompt)
-                })
-                .unwrap();
+        if prompt_count(&controls, prompt) > prior_matches
+            && let Some(question) = controls.iter().rposition(|node| {
+                node["role"] == "AXHeading" && matches_prompt(&node["description"], prompt)
+            })
+        {
             let reply = &controls[question + 1..];
             if let Some(retry) = retry_card(reply) {
                 stable = StableAnswer::default();
