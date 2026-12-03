@@ -1,6 +1,6 @@
 //! Unified single-loop wake scheduler backed by `runs.not_before` and `provider_holds.until`.
 //!
-//! Coalesces wakeups via `tokio::sync::Notify` and wakes on the earliest due timestamp.
+//! Coalesces wakeups via `tokio::sync::Notify` and sleeps until the earliest due timestamp.
 
 use chrono::Utc;
 use std::{sync::Arc, time::Duration};
