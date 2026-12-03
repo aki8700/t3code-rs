@@ -11,7 +11,7 @@ use crate::provider_hold::{ProviderHold, ProviderHolds, limited_until, model_sco
 use crate::swarm::{SwarmTurn, is_swarm_command};
 use chrono::Utc;
 use locks::KeyedLocks;
-pub(crate) use locks::{BoardGuard, ThreadGuard};
+pub(crate) use locks::ThreadGuard;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -84,7 +84,7 @@ impl ThreadStatusDeduper {
     }
 }
 
-pub(crate) const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
+const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LiveContextUsage {
@@ -358,11 +358,24 @@ struct RunningTurn {
     verify_dead_ends: Vec<VerifyDeadEnd>,
     fallback_attempts: u8,
     mcp_token: Option<RunMcpToken>,
+    harness_kind: HarnessKind,
     swarm: Option<SwarmTurn>,
     workspace_dir: std::path::PathBuf,
     verify_command: Option<String>,
     compacting: Arc<AtomicBool>,
     pre_turn_compact: Option<AutoCompactPlan>,
+}
+
+pub(super) fn should_inject_mcp(
+    driver_supports_mcp: bool,
+    harness_kind: HarnessKind,
+    is_swarm: bool,
+) -> bool {
+    driver_supports_mcp && (harness_kind != HarnessKind::Freehand || is_swarm)
+}
+
+pub(super) fn should_run_verify_loop(harness_kind: HarnessKind) -> bool {
+    harness_kind != HarnessKind::Freehand
 }
 
 fn redact_secrets(text: &str) -> String {
@@ -526,5 +539,17 @@ mod output_tail_tests {
         assert!(deduper.should_emit(t1, ThreadStatus::Idle));
         assert!(!deduper.should_emit(t1, ThreadStatus::Idle));
         assert!(deduper.should_emit(t1, ThreadStatus::Running));
+    }
+
+    #[test]
+    fn freehand_skips_mcp_on_non_swarm_and_skips_verify_loop() {
+        assert!(!should_inject_mcp(true, HarnessKind::Freehand, false));
+        assert!(should_inject_mcp(true, HarnessKind::Freehand, true));
+        assert!(should_inject_mcp(true, HarnessKind::Standard, false));
+        assert!(should_inject_mcp(true, HarnessKind::Standard, true));
+        assert!(!should_inject_mcp(false, HarnessKind::Standard, true));
+
+        assert!(!should_run_verify_loop(HarnessKind::Freehand));
+        assert!(should_run_verify_loop(HarnessKind::Standard));
     }
 }

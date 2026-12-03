@@ -19,6 +19,7 @@ impl RunCoordinator {
             verify_dead_ends,
             fallback_attempts,
             mcp_token,
+            harness_kind,
             swarm,
             workspace_dir,
             verify_command,
@@ -178,6 +179,7 @@ impl RunCoordinator {
             && result.is_ok()
             && matches!(outcome.terminal, Some((RunStatus::Completed, _)))
             && writes_workspace
+            && should_run_verify_loop(harness_kind)
             && let Some(cmd) = verify_command
                 .as_deref()
                 .map(str::trim)
@@ -331,13 +333,10 @@ impl RunCoordinator {
             None
         };
         let mut board_guard = match board_id {
-            Some(id) => Some(self.lock_board_by_id(id).await),
+            Some(id) => Some(self.0.board_locks.get(id).write_owned().await),
             None => None,
         };
-        let guard = match &board_guard {
-            Some(board) => board.lock_thread(thread_id).await,
-            None => self.lock_thread(thread_id).await,
-        };
+        let guard = self.lock_thread(thread_id).await;
         let cancelled = *cancellation.borrow() || verify_cancelled;
         let shutting_down_run = cancelled
             && self
@@ -843,6 +842,7 @@ impl RunCoordinator {
                         resume_session_id: Some(plan.session_id.clone()),
                         attachments: Vec::new(),
                         mcp_injection: None,
+                        harness_kind: request.harness_kind,
                     };
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     let worker = driver.run_turn(compact_req, tx);
