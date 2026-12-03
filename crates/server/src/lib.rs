@@ -146,7 +146,7 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
     } else {
         let address = match public_address {
             SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv4Addr::LOCALHOST),
         };
         Some(TcpListener::bind((address, 0)).await.map_err(internal_io)?)
     };
@@ -447,13 +447,9 @@ mod startup_tests {
             first_startup.orphan_processes
         );
         let target = &next_startup.orphan_processes[0];
-        let snapshot = format!(
-            "{} {} {} {}",
-            child_pid,
-            child_pid,
-            unsafe { libc::getuid() },
-            target.start_time
-        );
+        #[expect(unsafe_code, reason = "getuid has no preconditions")]
+        let uid = unsafe { libc::getuid() };
+        let snapshot = format!("{child_pid} {child_pid} {uid} {}", target.start_time);
         let stopped = resume::stop_orphaned_processes_from_snapshot(
             next_startup.orphan_processes.clone(),
             &snapshot,
