@@ -146,7 +146,7 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
     } else {
         let address = match public_address {
             SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            SocketAddr::V6(_) => IpAddr::V6(Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
         };
         Some(TcpListener::bind((address, 0)).await.map_err(internal_io)?)
     };
@@ -157,13 +157,15 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
         .map_err(internal_io)?
         .unwrap_or(public_address);
     let (state, recovered) = ServerState::recover(config, format!("http://{mcp_address}"))?;
-    let state = StartupRecovery::new(state, recovered)
-        .stop_orphans_and_prune()
-        .await?
-        .resume_queued_runs()
-        .await?;
+    // Keep cleanup targets persisted until process-group termination is confirmed.
+    let stopped = resume::stop_orphaned_processes(recovered.orphan_processes).await;
+    for process in stopped {
+        state.store.clear_orphan_cleanup(process).await?;
+    }
+    prune_known_project_snapshots(&state.store).await;
     let coordinator = state.coordinator.clone();
     let _daemon_lock = state.daemon_lock.clone();
+    resume_queued_runs_after_orphan_cleanup(&coordinator, &state.store).await?;
     let _sleep_guard = sleep_guard::spawn(coordinator.clone());
     let (shutdown, stop) = watch::channel(false);
     let public = axum::serve(
@@ -232,48 +234,6 @@ fn storage_io(error: io::Error) -> CoreError {
 
 fn internal_io(error: io::Error) -> CoreError {
     CoreError::Internal(error.to_string())
-}
-
-pub struct PendingOrphanCleanup;
-pub struct OrphansStopped;
-
-/// Typestate wrapper enforcing that orphaned provider processes are stopped
-/// and snapshot retention is pruned before queued runs are resumed.
-pub struct StartupRecovery<Stage> {
-    state: ServerState,
-    orphan_processes: Vec<t3_store::OrphanProcess>,
-    _stage: std::marker::PhantomData<Stage>,
-}
-
-impl StartupRecovery<PendingOrphanCleanup> {
-    pub fn new(state: ServerState, recovered: RecoveredRuns) -> Self {
-        Self {
-            state,
-            orphan_processes: recovered.orphan_processes,
-            _stage: std::marker::PhantomData,
-        }
-    }
-
-    pub async fn stop_orphans_and_prune(self) -> CoreResult<StartupRecovery<OrphansStopped>> {
-        // Keep cleanup targets persisted until process-group termination is confirmed.
-        let stopped = resume::stop_orphaned_processes(self.orphan_processes).await;
-        for process in stopped {
-            self.state.store.clear_orphan_cleanup(process).await?;
-        }
-        prune_known_project_snapshots(&self.state.store).await;
-        Ok(StartupRecovery {
-            state: self.state,
-            orphan_processes: Vec::new(),
-            _stage: std::marker::PhantomData,
-        })
-    }
-}
-
-impl StartupRecovery<OrphansStopped> {
-    pub async fn resume_queued_runs(self) -> CoreResult<ServerState> {
-        resume_queued_runs_after_orphan_cleanup(&self.state.coordinator, &self.state.store).await?;
-        Ok(self.state)
-    }
 }
 
 async fn resume_queued_runs_after_orphan_cleanup(
