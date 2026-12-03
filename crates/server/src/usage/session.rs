@@ -101,7 +101,6 @@ pub(crate) fn provider_session_resumable(
         | ProviderId::Antigravity
         | ProviderId::GeminiApp
         | ProviderId::Mock => true,
-        ProviderId::Unknown(_) => false,
     }
 }
 

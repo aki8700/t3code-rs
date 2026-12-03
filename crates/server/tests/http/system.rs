@@ -16,134 +16,6 @@ use t3_server::{ServerState, router};
 use uuid::Uuid;
 
 #[tokio::test]
-async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
-    let tmp = TempDir::new();
-    let state = tmp.state(AuthConfig::LocalOnly);
-    let config = state.config.clone();
-    let store = state.store.clone();
-    let app = router(state);
-    let thread_id = create_parent(&app, &tmp.0).await;
-    let thread = store.get_thread(thread_id).await.unwrap();
-    let board = store.ensure_swarm_board(thread.clone()).await.unwrap();
-    let run_id = Uuid::new_v4();
-    store
-        .create_run(Run {
-            id: run_id,
-            thread_id,
-            ordinal: 1,
-            provider: ProviderId::Mock,
-            model: "legacy-model".into(),
-            effort: None,
-            status: RunStatus::Completed,
-            prompt: "legacy fixture".into(),
-            provider_session_id: Some("legacy-session".into()),
-            input_tokens: Some(10),
-            output_tokens: Some(5),
-            cache_read_tokens: None,
-            cache_creation_tokens: None,
-            reasoning_tokens: None,
-            duration_ms: Some(1),
-            error_message: None,
-            started_at: chrono::Utc::now(),
-            completed_at: Some(chrono::Utc::now()),
-        })
-        .await
-        .unwrap();
-
-    // Model a database and settings file written before the provider was removed.
-    t3_store::set_legacy_antigravity_records(&config.db_path(), thread_id, run_id, board.board_id)
-        .unwrap();
-    std::fs::write(
-        config.runtime_settings_path(),
-        r#"{"default_model":{"provider":"antigravity","model":"legacy-model"},"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,
-    ).unwrap();
-
-    drop(app);
-    drop(store);
-    let state = ServerState::new(
-        ServerConfig {
-            data_dir: config.data_dir.clone(),
-            enabled_providers: vec![ProviderId::Mock],
-            auth: AuthConfig::LocalOnly,
-            ..Default::default()
-        },
-        "http://127.0.0.1:3774".into(),
-    )
-    .unwrap();
-    state.store.get_thread(thread_id).await.unwrap();
-    state.store.list_runs(thread_id).await.unwrap();
-    let restarted = router(state);
-    assert_eq!(
-        status(&restarted, "/healthz", LOCAL, &[]).await,
-        StatusCode::OK
-    );
-    let list = json_req(&restarted, Method::GET, "/api/threads", None).await;
-    assert!(
-        list.as_array()
-            .unwrap()
-            .iter()
-            .any(|thread| thread["id"] == thread_id.to_string())
-    );
-    let detail = json_req(
-        &restarted,
-        Method::GET,
-        &format!("/api/threads/{thread_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(
-        detail["thread"]["model_selection"]["provider"],
-        "antigravity"
-    );
-    assert_eq!(detail["runs"][0]["provider"], "antigravity");
-    let stats = json_req(&restarted, Method::GET, "/api/stats/orch", None).await;
-    assert!(!stats.as_array().unwrap().is_empty());
-    assert!(
-        stats
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["provider"] == "antigravity")
-    );
-    let settings = json_req(&restarted, Method::GET, "/api/settings", None).await;
-    assert_eq!(
-        settings["settings"]["default_model"]["provider"],
-        "antigravity"
-    );
-    let patched = json_req(
-        &restarted,
-        Method::PATCH,
-        "/api/settings",
-        Some(json!({"follow_up_behavior":"queue"})),
-    )
-    .await;
-    assert_eq!(
-        patched["settings"]["default_model"]["provider"],
-        "antigravity"
-    );
-    let persisted = std::fs::read_to_string(config.runtime_settings_path()).unwrap();
-    assert!(
-        persisted.contains(r#""provider": "antigravity""#),
-        "{persisted}"
-    );
-    let board = json_req(
-        &restarted,
-        Method::GET,
-        &format!("/api/threads/{thread_id}/swarm"),
-        None,
-    )
-    .await;
-    assert_eq!(board["members"][0]["provider"], "antigravity");
-    assert!(
-        board["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|member| member["provider"] == "antigravity")
-    );
-}
-
-#[tokio::test]
 async fn unknown_provider_is_rejected_at_api_and_mcp_input_boundaries() {
     let tmp = TempDir::new();
     let app = router(tmp.state(AuthConfig::LocalOnly));
@@ -673,7 +545,7 @@ esac
     assert_eq!(providers[1]["windows"][0]["remaining_percent"], 0.0);
     assert_eq!(providers[1]["windows"][1]["remaining_percent"], 20.0);
     assert_eq!(providers[1]["reset_credits"]["available_count"], 3);
-    assert_eq!(providers[2]["provider"], "open-code");
+    assert_eq!(providers[2]["provider"], "opencode");
     assert_eq!(providers[2]["status"], "unsupported");
 
     // Cached call should not re-spawn the CLI probe.
@@ -724,11 +596,14 @@ async fn tier5_settings_get_patch_persistence_validation_and_live_meta() {
     let make_cfg = || ServerConfig {
         data_dir: tmp.0.join("server"),
         enabled_providers: vec![ProviderId::Mock, ProviderId::Claude],
-        default_model: t3_core::ModelSelection {
-            provider: ProviderId::Mock,
-            model: "mock".into(),
-            effort: None,
-            agent: None,
+        runtime: t3_core::RuntimeSettings {
+            default_model: t3_core::ModelSelection {
+                provider: ProviderId::Mock,
+                model: "mock".into(),
+                effort: None,
+                agent: None,
+            },
+            ..Default::default()
         },
         auth: AuthConfig::LocalOnly,
         ..Default::default()

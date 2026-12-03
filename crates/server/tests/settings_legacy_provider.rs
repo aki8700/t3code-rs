@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -54,104 +52,93 @@ async fn send_json(
 }
 
 #[tokio::test]
-async fn legacy_antigravity_fallback_models_survive_settings_edits_while_new_unknown_is_rejected() {
+async fn antigravity_fallback_models_work_when_enabled_and_unknown_or_disabled_are_rejected() {
     let tmp = TempDir::new();
     let data_dir = tmp.0.join("server");
     std::fs::create_dir_all(&data_dir).unwrap();
-    let cfg = ServerConfig {
-        data_dir,
+    let disabled_cfg = ServerConfig {
+        data_dir: data_dir.clone(),
         enabled_providers: vec![ProviderId::Mock, ProviderId::Claude],
         auth: AuthConfig::LocalOnly,
         ..Default::default()
     };
-    let legacy = json!({"provider": "antigravity", "model": "legacy-model"});
+    let antigravity = json!({"provider": "antigravity", "model": "gemini-3-flash"});
     let mock_entry = json!({"provider": "mock", "model": "mock-a"});
     let claude_entry = json!({"provider": "claude", "model": "claude-sonnet-5-5"});
-    std::fs::write(
-        cfg.runtime_settings_path(),
-        json!({"fallback_models": [legacy, mock_entry]}).to_string(),
-    )
-    .unwrap();
+    let initial_raw = json!({"fallback_models": [antigravity, mock_entry]}).to_string();
+    std::fs::write(disabled_cfg.runtime_settings_path(), &initial_raw).unwrap();
 
+    // Policy B: disabled provider in runtime_settings.json fails startup without modifying the file.
+    let err = ServerState::new(disabled_cfg.clone(), "http://127.0.0.1:3774".into())
+        .err()
+        .expect("disabled fallback provider must fail Policy B startup");
+    assert!(
+        err.to_string()
+            .contains("fallback provider 'antigravity' is not enabled"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(disabled_cfg.runtime_settings_path()).unwrap(),
+        initial_raw
+    );
+
+    let cfg = ServerConfig {
+        data_dir,
+        enabled_providers: vec![
+            ProviderId::Mock,
+            ProviderId::Claude,
+            ProviderId::Antigravity,
+        ],
+        auth: AuthConfig::LocalOnly,
+        ..Default::default()
+    };
     let state = ServerState::new(cfg.clone(), "http://127.0.0.1:3774".into()).unwrap();
     let app = router(state);
 
-    // Reorder fallback_models while keeping the legacy unknown provider entry.
     let (status, body) = send_json(
         &app,
         Method::PATCH,
         "/api/settings",
-        Some(json!({"fallback_models": [mock_entry, legacy]})),
+        Some(json!({"fallback_models": [mock_entry, antigravity]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let reordered: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         reordered["settings"]["fallback_models"],
-        json!([mock_entry, legacy])
+        json!([mock_entry, antigravity])
     );
 
-    // Add a valid provider entry alongside the legacy unknown provider entry.
     let (status, body) = send_json(
         &app,
         Method::PATCH,
         "/api/settings",
-        Some(json!({"fallback_models": [mock_entry, legacy, claude_entry]})),
+        Some(json!({"fallback_models": [antigravity, claude_entry]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let added: Value = serde_json::from_str(&body).unwrap();
+    let updated: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
-        added["settings"]["fallback_models"],
-        json!([mock_entry, legacy, claude_entry])
+        updated["settings"]["fallback_models"],
+        json!([antigravity, claude_entry])
     );
 
-    // Delete a different entry while preserving the legacy unknown provider entry.
-    let (status, body) = send_json(
+    // Unknown provider is rejected at API boundary.
+    let (status, resp) = send_json(
         &app,
         Method::PATCH,
         "/api/settings",
-        Some(json!({"fallback_models": [legacy, claude_entry]})),
+        Some(json!({"fallback_models": [antigravity, {"provider": "future-provider", "model": "model"}]})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let deleted: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        deleted["settings"]["fallback_models"],
-        json!([legacy, claude_entry])
-    );
-    let persisted = std::fs::read_to_string(cfg.runtime_settings_path()).unwrap();
-    assert!(
-        persisted.contains(r#""provider": "antigravity""#),
-        "{persisted}"
-    );
-
-    // Adding a brand-new unknown provider, a different model under the unknown provider,
-    // or duplicating the existing unknown entry must be rejected.
-    for (payload, message) in [
-        (
-            json!({"fallback_models": [legacy, {"provider": "future-provider", "model": "model"}]}),
-            "unknown provider",
-        ),
-        (
-            json!({"fallback_models": [legacy, {"provider": "antigravity", "model": "new-model"}]}),
-            "fallback provider 'antigravity' is not enabled",
-        ),
-        (
-            json!({"fallback_models": [legacy, legacy]}),
-            "fallback provider 'antigravity' is not enabled",
-        ),
-    ] {
-        let (status, resp) = send_json(&app, Method::PATCH, "/api/settings", Some(payload)).await;
-        assert!(status.is_client_error(), "returned {status}: {resp}");
-        assert!(resp.contains(message), "{resp}");
-    }
+    assert!(status.is_client_error(), "returned {status}: {resp}");
+    assert!(resp.contains("unknown provider"), "{resp}");
 
     let (status, body) = send_json(&app, Method::GET, "/api/settings", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let after: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         after["settings"]["fallback_models"],
-        json!([legacy, claude_entry])
+        json!([antigravity, claude_entry])
     );
 }

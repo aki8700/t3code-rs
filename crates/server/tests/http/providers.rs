@@ -729,7 +729,10 @@ esac
     let mut cfg = ServerConfig {
         data_dir: tmp.0.join("server"),
         enabled_providers: vec![ProviderId::Claude, ProviderId::Mock],
-        auto_resume_limited_threads: false,
+        runtime: t3_core::RuntimeSettings {
+            auto_resume_limited_threads: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     cfg.providers.claude_bin = fake_claude;
@@ -885,13 +888,16 @@ esac
     let mut cfg = ServerConfig {
         data_dir: tmp.0.join("server"),
         enabled_providers: vec![ProviderId::Claude, ProviderId::Mock],
-        verify_max_auto_fixes: 2,
-        fallback_models: vec![t3_core::ModelSelection {
-            provider: ProviderId::Mock,
-            model: "mock".into(),
-            effort: None,
-            agent: None,
-        }],
+        runtime: t3_core::RuntimeSettings {
+            verify_max_auto_fixes: 2,
+            fallback_models: vec![t3_core::ModelSelection {
+                provider: ProviderId::Mock,
+                model: "mock".into(),
+                effort: None,
+                agent: None,
+            }],
+            ..Default::default()
+        },
         ..Default::default()
     };
     cfg.providers.claude_bin = fake_claude;
@@ -1054,7 +1060,10 @@ exit 0
     let mut cfg = ServerConfig {
         data_dir: tmp.0.join("server"),
         enabled_providers: vec![ProviderId::Claude],
-        verify_max_auto_fixes: 4,
+        runtime: t3_core::RuntimeSettings {
+            verify_max_auto_fixes: 4,
+            ..Default::default()
+        },
         ..Default::default()
     };
     cfg.providers.claude_bin = fake_claude;

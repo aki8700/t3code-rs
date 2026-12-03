@@ -709,13 +709,13 @@ printf '%s\n' '{{"type":"error","error":{{"type":"usage_limit","message":"You ha
         std::fs::write(&fake_claude, &script).unwrap();
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
         cfg.enabled_providers = vec![ProviderId::Claude, ProviderId::Mock];
-        cfg.fallback_models = vec![t3_core::ModelSelection {
+        cfg.runtime.fallback_models = vec![t3_core::ModelSelection {
             provider: ProviderId::Mock,
             model: "mock".into(),
             effort: None,
             agent: None,
         }];
-        cfg.verify_max_auto_fixes = 1;
+        cfg.runtime.verify_max_auto_fixes = 1;
         cfg.providers.claude_bin = fake_claude;
     });
     let parent_id = test_app.create_parent().await;
