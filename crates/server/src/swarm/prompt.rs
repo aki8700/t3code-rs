@@ -17,7 +17,7 @@ pub(super) fn append_live_members(out: &mut String, board: &SwarmBoardSnapshot) 
             out.push_str(", ");
         }
         first = false;
-        write!(out, "{} ({})", member.name, member.state).expect("write to String");
+        let _ = write!(out, "{} ({})", member.name, member.state);
     }
     out.push('\n');
 }
@@ -39,24 +39,22 @@ fn append_resumed_members(out: &mut String, board: &SwarmBoardSnapshot, thread_i
         .collect::<Vec<_>>();
     let waiting = workers.len() - active.len();
     if active.is_empty() {
-        writeln!(
+        let _ = writeln!(
             out,
             "Members: {waiting} workers are waiting. Use swarm_status to see their names."
-        )
-        .expect("write to String");
+        );
     } else {
         out.push_str("Active member updates: ");
         for (index, member) in active.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            write!(out, "{} ({})", member.name, member.state).expect("write to String");
+            let _ = write!(out, "{} ({})", member.name, member.state);
         }
-        writeln!(
+        let _ = writeln!(
             out,
             "; {waiting} other workers are waiting. Use swarm_status to see the full roster."
-        )
-        .expect("write to String");
+        );
     }
 }
 
@@ -281,7 +279,7 @@ impl SwarmTurn {
                 };
                 static_prefix.push_str("When swarm MCP is unavailable or requires approval, return plain action lines at the end of your response. The daemon runs those actions after the turn. Use only the lines needed, with your own arguments, and only one method per action.\n");
                 for example in examples.lines() {
-                    writeln!(static_prefix, "{marker} {example}").expect("write to String");
+                    let _ = writeln!(static_prefix, "{marker} {example}");
                 }
             }
             let mut roster = String::new();

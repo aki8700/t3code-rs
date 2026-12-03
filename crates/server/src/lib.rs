@@ -1,11 +1,5 @@
 //! HTTP, WebSocket, and MCP services for t3code-rs.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "pre-existing unwrap/expect; cleanup tracked outside T3-63"
-)]
-
 mod assets;
 pub mod auth;
 mod compact;
@@ -292,13 +286,6 @@ async fn resume_queued_runs_after_orphan_cleanup(
     coordinator.restore_quota_resumes(&pending_threads).await?;
     coordinator
         .resume_queued_runs_excluding(&pending_threads)
-        .await
-}
-
-/// Probes health for all configured CLI providers without starting the HTTP server.
-pub async fn provider_health(config: &ServerConfig) -> Vec<t3_core::ProviderHealth> {
-    t3_providers::ProviderRegistry::from_config(config)
-        .health_all()
         .await
 }
 
