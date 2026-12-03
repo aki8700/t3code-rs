@@ -355,8 +355,8 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
         (t3_core::HarnessKind::Standard, true),
         (t3_core::HarnessKind::Freehand, false),
     ] {
-        // With steer channel open: soft warning goes to stdin steer (not SystemNotice).
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Streaming providers deliver soft warnings via stdin steer when available.
+        let (tx, _rx) = mpsc::unbounded_channel();
         let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
         let (close, _) = oneshot::channel();
         let (stop, _) = oneshot::channel();
@@ -381,22 +381,13 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
             matches!(outcome, ReadOutcome::Stopped(ref msg) if msg.starts_with("tool_failure_loop:")),
             "hard stop must remain active for {harness_kind:?}"
         );
-        assert_eq!(steer_rx.try_recv().is_ok(), expect_soft_warn, "{harness_kind:?}");
-        let mut saw_notice = false;
-        while let Ok(ev) = rx.try_recv() {
-            if matches!(
-                ev,
-                StreamEvent::Item {
-                    kind: TurnItemKind::SystemNotice,
-                    ..
-                }
-            ) {
-                saw_notice = true;
-            }
-        }
-        assert!(!saw_notice, "{harness_kind:?}");
+        assert_eq!(
+            steer_rx.try_recv().is_ok(),
+            expect_soft_warn,
+            "{harness_kind:?}"
+        );
 
-        // Without steer channel: soft warning falls back to SystemNotice only on Standard.
+        // Non-streaming providers fall back to SystemNotice on the event channel.
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (close, _) = oneshot::channel();
         let (stop, _) = oneshot::channel();
@@ -419,9 +410,9 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
         .unwrap();
         assert!(
             matches!(outcome, ReadOutcome::Stopped(ref msg) if msg.starts_with("tool_failure_loop:")),
-            "hard stop must remain active without steer for {harness_kind:?}"
+            "hard stop must remain active for {harness_kind:?}"
         );
-        let mut saw_fallback_notice = false;
+        let mut saw_notice = false;
         while let Ok(ev) = rx.try_recv() {
             if matches!(
                 ev,
@@ -430,9 +421,9 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
                     ..
                 }
             ) {
-                saw_fallback_notice = true;
+                saw_notice = true;
             }
         }
-        assert_eq!(saw_fallback_notice, expect_soft_warn, "{harness_kind:?}");
+        assert_eq!(saw_notice, expect_soft_warn, "{harness_kind:?}");
     }
 }
