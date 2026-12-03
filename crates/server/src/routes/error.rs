@@ -3,6 +3,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use serde::Deserialize;
 use serde_json::json;
 use t3_core::CoreError;
 
@@ -49,6 +50,24 @@ impl IntoResponse for ApiError {
         };
         (status, Json(json!({"error": message}))).into_response()
     }
+}
+
+pub(crate) const MAX_PAGE_LIMIT: usize = 500;
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct PageQuery {
+    pub(crate) limit: Option<usize>,
+    pub(crate) before_ordinal: Option<i64>,
+}
+
+impl PageQuery {
+    pub(crate) fn clamped_limit(&self, default: usize) -> usize {
+        clamp_page_limit(self.limit, default)
+    }
+}
+
+pub(crate) fn clamp_page_limit(limit: Option<usize>, default: usize) -> usize {
+    limit.unwrap_or(default).clamp(1, MAX_PAGE_LIMIT)
 }
 
 #[cfg(test)]
@@ -113,5 +132,13 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["error"], expected_message);
         }
+    }
+
+    #[test]
+    fn clamp_page_limit_enforces_lower_and_upper_bounds() {
+        assert_eq!(clamp_page_limit(None, 30), 30);
+        assert_eq!(clamp_page_limit(Some(0), 30), 1);
+        assert_eq!(clamp_page_limit(Some(1000), 30), MAX_PAGE_LIMIT);
+        assert_eq!(clamp_page_limit(Some(42), 30), 42);
     }
 }
