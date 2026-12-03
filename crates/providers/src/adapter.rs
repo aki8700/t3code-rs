@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use t3_core::{
     protocol::StreamEvent,
     traits::{CoreError, CoreResult, ProviderDriver, TurnRequest},
-    types::{PendingRequest, PendingResponse, ProviderHealth, ProviderId},
+    types::{PendingRequest, PendingRequestKind, PendingResponse, ProviderHealth, ProviderId},
 };
 use tokio::{process::Command, sync::mpsc};
 use uuid::Uuid;
@@ -19,7 +19,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalPrompt {
     pub provider_request_id: String,
-    pub kind: String,
+    pub kind: PendingRequestKind,
     pub title: String,
     pub payload: Value,
 }
@@ -27,13 +27,13 @@ pub struct ApprovalPrompt {
 impl ApprovalPrompt {
     pub fn new(
         provider_request_id: impl Into<String>,
-        kind: impl Into<String>,
+        kind: PendingRequestKind,
         title: impl Into<String>,
         payload: Value,
     ) -> Self {
         Self {
             provider_request_id: provider_request_id.into(),
-            kind: kind.into(),
+            kind,
             title: title.into(),
             payload,
         }
@@ -147,9 +147,10 @@ impl<A: CliAdapter> ProviderDriver for CliDriver<A> {
         process::run_turn_with_profile(
             &self.active,
             req.run_id,
+            self.adapter.provider_id(),
+            cmd,
             process::TurnProcessConfig::new(
                 self.adapter.provider_id(),
-                cmd,
                 input,
                 secret,
                 tool_profile,
@@ -183,7 +184,7 @@ mod tests {
         let run_id = Uuid::new_v4();
         let prompt = ApprovalPrompt::new(
             "req-42",
-            "tool_approval",
+            PendingRequestKind::ToolApproval,
             "Run cargo test",
             serde_json::json!({"tool": "Bash", "input": {"command": "cargo test"}}),
         );
@@ -191,7 +192,7 @@ mod tests {
         assert_ne!(pending.id, Uuid::nil());
         assert_eq!(pending.thread_id, thread_id);
         assert_eq!(pending.run_id, run_id);
-        assert_eq!(pending.kind, "tool_approval");
+        assert_eq!(pending.kind, PendingRequestKind::ToolApproval);
         assert_eq!(pending.title, "Run cargo test");
         assert_eq!(pending.payload["_provider_request_id"], "req-42");
     }
