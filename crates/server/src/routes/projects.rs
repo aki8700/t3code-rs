@@ -37,7 +37,7 @@ struct CreateProject {
 async fn create_project(
     State(state): State<ServerState>,
     Json(input): Json<CreateProject>,
-) -> ApiResult<Json<Project>> {
+) -> ApiResult<(StatusCode, Json<Project>)> {
     validate_title(&input.title)?;
     let workspace = tokio::fs::canonicalize(&input.workspace_root)
         .await
@@ -51,8 +51,9 @@ async fn create_project(
     {
         return Err(CoreError::InvalidArgument("workspace_root must be a directory".into()).into());
     }
-    Ok(Json(
-        state.store.create_project(input.title, workspace).await?,
+    Ok((
+        StatusCode::CREATED,
+        Json(state.store.create_project(input.title, workspace).await?),
     ))
 }
 
