@@ -69,6 +69,7 @@ impl RunCoordinator {
     }
 
     pub async fn git_commit(&self, id: Uuid, message: &str) -> CoreResult<String> {
+        let _guard = self.lock_thread(id).await;
         let thread = self.0.store.get_thread(id).await?;
         let workspace = self.workspace(&thread).await?;
         GitManager::commit(&workspace, message).await
