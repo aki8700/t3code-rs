@@ -8,15 +8,12 @@ const EXCLUDED_TOKENS: &[&str] = &[
 
 /// Classifies whether `(provider, model)` qualifies as a frontier model for Freehand execution.
 ///
-/// `Mock`, `GeminiApp`, and unknown providers always return `false`.
+/// `Mock` and `GeminiApp` always return `false`.
 /// Any model name containing an excluded tier token (`mini`, `flash`, `nano`, `lite`, `haiku`,
 /// `sonnet`, `luna`, `sol`, `terra`, `hydrogen`, `argon`) returns `false` even if a frontier
 /// token also appears.
 pub fn is_frontier_model(provider: &ProviderId, model: &str) -> bool {
-    if matches!(
-        provider,
-        ProviderId::Mock | ProviderId::GeminiApp | ProviderId::Unknown(_)
-    ) {
+    if matches!(provider, ProviderId::Mock | ProviderId::GeminiApp) {
         return false;
     }
     let normalized = model.to_ascii_lowercase();
@@ -82,7 +79,6 @@ mod tests {
             (ProviderId::Mock, "claude-opus-4-6"),
             (ProviderId::GeminiApp, "neon"),
             (ProviderId::GeminiApp, "carbon"),
-            (ProviderId::Unknown("custom".into()), "claude-opus-4-6"),
         ] {
             assert!(
                 !is_frontier_model(&provider, model),
