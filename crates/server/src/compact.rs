@@ -62,10 +62,9 @@ pub(crate) fn compaction_route(provider: &ProviderId) -> CompactionRoute {
         ProviderId::Codex => CompactionRoute::CodexInPlace,
         ProviderId::Claude => CompactionRoute::ClaudeSlashCompact,
         ProviderId::OpenCode => CompactionRoute::OpenCodeFork,
-        ProviderId::Antigravity
-        | ProviderId::GeminiApp
-        | ProviderId::Mock
-        | ProviderId::Unknown(_) => CompactionRoute::Unsupported,
+        ProviderId::Antigravity | ProviderId::GeminiApp | ProviderId::Mock => {
+            CompactionRoute::Unsupported
+        }
     }
 }
 
@@ -750,7 +749,7 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
             enabled_providers: vec![ProviderId::Codex],
             ..ServerConfig::default()
         };
-        assert!(!cfg.auto_compact_enabled);
+        assert!(!cfg.runtime.auto_compact_enabled);
         cfg.providers.codex_bin = bin;
         let state = crate::ServerState::new(cfg, "http://127.0.0.1".into()).unwrap();
         state.coordinator.set_session_home(Some(home));
@@ -801,7 +800,10 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
             data_dir: dir.join("server"),
             port: 0,
             enabled_providers: vec![ProviderId::Codex],
-            auto_compact_enabled: true,
+            runtime: t3_core::RuntimeSettings {
+                auto_compact_enabled: true,
+                ..Default::default()
+            },
             ..ServerConfig::default()
         };
         cfg.providers.codex_bin = bin;
@@ -871,8 +873,11 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
             data_dir: dir.join("server"),
             port: 0,
             enabled_providers: vec![ProviderId::Codex],
-            follow_up_behavior: FollowUpBehavior::Steer,
-            auto_compact_enabled: true,
+            runtime: t3_core::RuntimeSettings {
+                follow_up_behavior: FollowUpBehavior::Steer,
+                auto_compact_enabled: true,
+                ..Default::default()
+            },
             ..ServerConfig::default()
         };
         cfg.providers.codex_bin = bin;
