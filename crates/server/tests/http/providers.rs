@@ -558,7 +558,10 @@ esac
     let mut cfg = ServerConfig {
         data_dir: tmp.0.join("server"),
         enabled_providers: vec![ProviderId::Claude, ProviderId::Mock],
-        auto_resume_limited_threads: false,
+        runtime: t3_core::RuntimeSettings {
+            auto_resume_limited_threads: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     cfg.providers.claude_bin = fake_claude;
@@ -714,13 +717,16 @@ esac
     let mut cfg = ServerConfig {
         data_dir: tmp.0.join("server"),
         enabled_providers: vec![ProviderId::Claude, ProviderId::Mock],
-        verify_max_auto_fixes: 2,
-        fallback_models: vec![t3_core::ModelSelection {
-            provider: ProviderId::Mock,
-            model: "mock".into(),
-            effort: None,
-            agent: None,
-        }],
+        runtime: t3_core::RuntimeSettings {
+            verify_max_auto_fixes: 2,
+            fallback_models: vec![t3_core::ModelSelection {
+                provider: ProviderId::Mock,
+                model: "mock".into(),
+                effort: None,
+                agent: None,
+            }],
+            ..Default::default()
+        },
         ..Default::default()
     };
     cfg.providers.claude_bin = fake_claude;
@@ -844,15 +850,18 @@ async fn verify_auto_fix_escalates_on_same_result_twice_and_tracks_dead_ends() {
     git(&["init", "-q"]);
     std::fs::write(workspace.join("a.txt"), "init\n").unwrap();
     git(&["add", "."]);
-    git(&[
-        "-c",
-        "user.name=T3",
-        "-c",
-        "user.email=t3@example.test",
-        "commit",
-        "-qm",
-        "init",
-    ]);
+    git(
+        &workspace,
+        &[
+            "-c",
+            "user.name=T3",
+            "-c",
+            "user.email=t3@example.test",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
 
     // Fake Claude CLI mutates `a.txt` differently on every run (so post_tree changes each time!),
     // while the verify command emits the exact same error message (with a different elapsed duration).
@@ -883,7 +892,10 @@ exit 0
     let mut cfg = ServerConfig {
         data_dir: tmp.0.join("server"),
         enabled_providers: vec![ProviderId::Claude],
-        verify_max_auto_fixes: 4,
+        runtime: t3_core::RuntimeSettings {
+            verify_max_auto_fixes: 4,
+            ..Default::default()
+        },
         ..Default::default()
     };
     cfg.providers.claude_bin = fake_claude;
@@ -992,7 +1004,7 @@ if [ -f '{rollout}' ]; then input=1000; output=100; else input=400; output=40;
   printf '%s\n' '{{"type":"session_meta","payload":{{"id":"codex-cumulative-1"}}}}' > '{rollout}'; fi
 printf '{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":%s,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":%s,"reasoning_output_tokens":0,"total_tokens":0}}}}}}}}\n' "$input" "$output" >> '{rollout}'
 printf '%s\n' '{{"type":"thread.started","thread_id":"codex-cumulative-1"}}'
-printf '{{"type":"turn.completed","usage":{{"input_tokens":%s,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":%s,"reasoning_output_tokens":0}}}}\n' "$input" "$output"
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":%s,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":%s,"reasoning_output_tokens":0}}}}\n' "$input" "$output"
 "#,
             rollout = rollout.display()
         ),

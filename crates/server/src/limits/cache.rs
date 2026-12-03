@@ -1,14 +1,13 @@
 use std::{
     collections::{HashMap, HashSet},
-    future::Future,
     path::Path,
-    sync::{Arc, Mutex as StdMutex},
+    sync::Mutex as StdMutex,
     time::{Duration as StdDuration, Instant},
 };
 
 use chrono::{DateTime, Duration, Utc};
 use t3_core::{CoreError, ProviderId, ServerConfig};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use super::{
@@ -31,84 +30,9 @@ struct CachedLimits {
     response: UsageLimitsResponse,
 }
 
-struct InFlightLimits {
-    notify: Notify,
-    outcome: StdMutex<Option<Result<UsageLimitsResponse, String>>>,
-}
-
-impl InFlightLimits {
-    fn new() -> Self {
-        Self {
-            notify: Notify::new(),
-            outcome: StdMutex::new(None),
-        }
-    }
-
-    fn finish(&self, res: Result<UsageLimitsResponse, String>) {
-        let mut guard = self
-            .outcome
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_none() {
-            *guard = Some(res);
-        }
-        drop(guard);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait(&self) -> Result<UsageLimitsResponse, String> {
-        loop {
-            let notified = self.notify.notified();
-            {
-                let guard = self
-                    .outcome
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(res) = guard.as_ref() {
-                    return res.clone();
-                }
-            }
-            notified.await;
-        }
-    }
-}
-
-struct InFlightLimitsGuard<'a> {
-    cache: &'a UsageLimitsCache,
-    flight: Arc<InFlightLimits>,
-    settled: bool,
-}
-
-impl Drop for InFlightLimitsGuard<'_> {
-    fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        let mut guard = self
-            .cache
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .as_ref()
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
-        {
-            *guard = None;
-        }
-        drop(guard);
-        self.flight.finish(Err("limits fetch cancelled".into()));
-    }
-}
-
-enum LimitsRole {
-    Leader(Arc<InFlightLimits>),
-    Follower(Arc<InFlightLimits>),
-}
-
 #[derive(Default)]
 pub(crate) struct UsageLimitsCache {
-    cached: StdMutex<Option<CachedLimits>>,
-    inflight: StdMutex<Option<Arc<InFlightLimits>>>,
+    cached: AsyncMutex<Option<CachedLimits>>,
     /// Serializes Codex reset credit redemption and reuses the pending idempotency key on timeout.
     codex_reset_key: AsyncMutex<Option<String>>,
     runtime: StdMutex<HashMap<ProviderId, RuntimeRateLimit>>,
@@ -126,18 +50,16 @@ impl UsageLimitsCache {
             .filter(|secs| *secs > 0)
             .and_then(|secs| i64::try_from(secs).ok())
             .map(|secs| now + Duration::seconds(secs));
-        let mut map = self
-            .runtime
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.insert(
-            provider,
-            RuntimeRateLimit {
-                recorded_at: now,
-                resets_at,
-                message: message.to_owned(),
-            },
-        );
+        if let Ok(mut map) = self.runtime.lock() {
+            map.insert(
+                provider,
+                RuntimeRateLimit {
+                    recorded_at: now,
+                    resets_at,
+                    message: message.to_owned(),
+                },
+            );
+        }
     }
 
     pub(crate) async fn fetch(
@@ -146,122 +68,19 @@ impl UsageLimitsCache {
         home: Option<&Path>,
         refresh: bool,
     ) -> UsageLimitsResponse {
-        match self
-            .fetch_with(refresh, || async {
-                Ok(probe_all(config, home, &self.runtime).await)
-            })
-            .await
+        let mut guard = self.cached.lock().await;
+        if !refresh
+            && let Some(cached) = guard.as_ref()
+            && cached.stamp.elapsed() < LIMITS_CACHE_TTL
         {
-            Ok(response) => response,
-            Err(_) => {
-                let fallback = self
-                    .cached
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .as_ref()
-                    .map(|cached| cached.response.clone())
-                    .unwrap_or_else(|| UsageLimitsResponse {
-                        checked_at: iso(Utc::now()),
-                        providers: Vec::new(),
-                    });
-                self.overlay_runtime(fallback)
-            }
+            return self.overlay_runtime(cached.response.clone());
         }
-    }
-
-    pub(super) async fn fetch_with<F, Fut>(
-        &self,
-        refresh: bool,
-        probe: F,
-    ) -> Result<UsageLimitsResponse, CoreError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<UsageLimitsResponse, CoreError>>,
-    {
-        let role = {
-            if !refresh {
-                let cached = self
-                    .cached
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(entry) = cached.as_ref()
-                    && entry.stamp.elapsed() < LIMITS_CACHE_TTL
-                {
-                    return Ok(self.overlay_runtime(entry.response.clone()));
-                }
-            }
-            let mut inflight = self
-                .inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = inflight.as_ref() {
-                LimitsRole::Follower(Arc::clone(existing))
-            } else {
-                let flight = Arc::new(InFlightLimits::new());
-                *inflight = Some(Arc::clone(&flight));
-                LimitsRole::Leader(flight)
-            }
-        };
-
-        match role {
-            LimitsRole::Follower(flight) => {
-                let response = flight.wait().await.map_err(CoreError::Provider)?;
-                Ok(self.overlay_runtime(response))
-            }
-            LimitsRole::Leader(flight) => {
-                let mut guard = InFlightLimitsGuard {
-                    cache: self,
-                    flight: Arc::clone(&flight),
-                    settled: false,
-                };
-                match probe().await {
-                    Ok(response) => {
-                        {
-                            let mut cached = self
-                                .cached
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            *cached = Some(CachedLimits {
-                                stamp: Instant::now(),
-                                response: response.clone(),
-                            });
-                        }
-                        {
-                            let mut inflight = self
-                                .inflight
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if inflight
-                                .as_ref()
-                                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
-                            {
-                                *inflight = None;
-                            }
-                        }
-                        flight.finish(Ok(response.clone()));
-                        guard.settled = true;
-                        Ok(self.overlay_runtime(response))
-                    }
-                    Err(err) => {
-                        {
-                            let mut inflight = self
-                                .inflight
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if inflight
-                                .as_ref()
-                                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
-                            {
-                                *inflight = None;
-                            }
-                        }
-                        flight.finish(Err(err.to_string()));
-                        guard.settled = true;
-                        Err(err)
-                    }
-                }
-            }
-        }
+        let response = probe_all(config, home, &self.runtime).await;
+        *guard = Some(CachedLimits {
+            stamp: Instant::now(),
+            response: response.clone(),
+        });
+        response
     }
 
     pub(crate) async fn consume_codex_reset_credit(
@@ -294,11 +113,9 @@ impl UsageLimitsCache {
             };
         drop(pending);
 
-        if outcome == "reset" {
-            let mut map = self
-                .runtime
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if outcome == "reset"
+            && let Ok(mut map) = self.runtime.lock()
+        {
             map.remove(&ProviderId::Codex);
         }
         let limits = self.fetch(config, home, true).await;
@@ -346,9 +163,9 @@ fn active_runtime_limits(
     store: &StdMutex<HashMap<ProviderId, RuntimeRateLimit>>,
     now: DateTime<Utc>,
 ) -> HashMap<ProviderId, RuntimeRateLimit> {
-    let mut map = store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(mut map) = store.lock() else {
+        return HashMap::new();
+    };
     map.retain(|_, entry| match entry.resets_at {
         Some(resets) => resets > now,
         None => now - entry.recorded_at < Duration::minutes(15),
@@ -430,7 +247,7 @@ async fn probe_all(
                 reset_credits: None,
                 windows: Vec::new(),
             },
-            ProviderId::Unknown(_) | ProviderId::GeminiApp | ProviderId::Mock => continue,
+            ProviderId::GeminiApp | ProviderId::Mock => continue,
         };
         if item.windows.is_empty()
             && let Some(rt) = active_rt.get(&provider)
