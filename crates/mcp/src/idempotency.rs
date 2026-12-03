@@ -56,7 +56,11 @@ impl IdempotencyCache {
         }
     }
 
-    pub(crate) fn check(&self, key: &IdempotencyKey, fingerprint: &str) -> CoreResult<Option<Value>> {
+    pub(crate) fn check(
+        &self,
+        key: &IdempotencyKey,
+        fingerprint: &str,
+    ) -> CoreResult<Option<Value>> {
         self.check_at(key, fingerprint, Instant::now())
     }
 
@@ -113,7 +117,11 @@ impl IdempotencyCache {
         );
     }
 
-    fn prune_expired_locked(&self, entries: &mut HashMap<IdempotencyKey, CacheEntry>, now: Instant) {
+    fn prune_expired_locked(
+        &self,
+        entries: &mut HashMap<IdempotencyKey, CacheEntry>,
+        now: Instant,
+    ) {
         entries.retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < self.ttl);
     }
 }
