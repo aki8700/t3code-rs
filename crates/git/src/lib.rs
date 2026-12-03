@@ -1,10 +1,5 @@
 //! Git repository, worktree, and diff operations for t3code-rs.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "pre-existing unwrap; cleanup tracked outside T3-63"
-)]
-
 pub mod coalesce;
 pub use coalesce::RepoCoalescer;
 

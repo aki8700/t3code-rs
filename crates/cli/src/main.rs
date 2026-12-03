@@ -1,7 +1,9 @@
 mod args;
 mod client;
 mod config;
+mod demo;
 mod display;
+mod doctor;
 mod error;
 mod export;
 mod local;
@@ -25,7 +27,10 @@ use t3_store::SqliteStore;
 fn main() -> ExitCode {
     let cli = <Cli as clap::Parser>::parse();
     let mut builder = match &cli.command {
-        Command::Serve(_) => tokio::runtime::Builder::new_multi_thread(),
+        Command::Serve(_)
+        | Command::Demo {
+            no_serve: false, ..
+        } => tokio::runtime::Builder::new_multi_thread(),
         _ => tokio::runtime::Builder::new_current_thread(),
     };
     let result = builder
@@ -234,6 +239,17 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
         }
         Command::CfTunnel { hostname, port } => print_tunnel(&hostname, port)?,
         Command::LaunchdPlist { port, config } => print_plist(port, config)?,
+        Command::Doctor {
+            config,
+            data_dir,
+            json,
+        } => return doctor::run_doctor(config.as_deref(), data_dir, json).await,
+        Command::Demo {
+            host,
+            port,
+            keep_dir,
+            no_serve,
+        } => return demo::run_demo(host, port, keep_dir, no_serve).await,
     }
     Ok(ExitCode::SUCCESS)
 }

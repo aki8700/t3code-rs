@@ -35,7 +35,6 @@ const DEFAULT_IDLE_STDOUT_TIMEOUT: Duration = Duration::from_secs(900);
 const MIN_IDLE_TIMEOUT_SECS: u64 = 60;
 const MAX_IDLE_TIMEOUT_SECS: u64 = 3600;
 const IDLE_TIMEOUT_ENV: &str = "T3_IDLE_TIMEOUT_SECS";
-const LEGACY_IDLE_STDOUT_TIMEOUT_ENV: &str = "T3_IDLE_STDOUT_TIMEOUT_SECS";
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 60;
 const MIN_STARTUP_TIMEOUT_SECS: u64 = 15;
 const STARTUP_TIMEOUT_ENV: &str = "T3_STARTUP_TIMEOUT_SECS";
@@ -104,7 +103,7 @@ pub(crate) struct ActiveProcess {
 pub(crate) type ActiveRunMap = Arc<Mutex<HashMap<Uuid, ActiveProcess>>>;
 type ControlRequests = Arc<Mutex<HashMap<Uuid, ControlRequest>>>;
 
-pub(crate) enum Input {
+pub enum Input {
     StreamJson(Value),
     Text(String),
     None,

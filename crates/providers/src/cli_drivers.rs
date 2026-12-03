@@ -1,146 +1,80 @@
 use crate::{
-    catalog,
-    process::{self, ActiveRunMap, Input},
+    adapter::{CliAdapter, CliDriver},
+    process::Input,
 };
-use async_trait::async_trait;
 use serde_json::json;
 use std::path::PathBuf;
 use t3_core::{
-    protocol::StreamEvent,
-    traits::{CoreError, CoreResult, ProviderDriver, TurnRequest},
+    traits::TurnRequest,
     types::{
-        Attachment, InteractionMode, McpInjectionSpec, McpToolProfile, PendingResponse,
-        ProviderHealth, ProviderId, RuntimeMode,
+        Attachment, InteractionMode, McpInjectionSpec, McpToolProfile, ProviderId, RuntimeMode,
     },
 };
-use tokio::{process::Command, sync::mpsc};
-use uuid::Uuid;
+use tokio::process::Command;
 
-#[derive(Clone)]
-struct Cli {
-    bin: PathBuf,
-    active: ActiveRunMap,
-}
+#[derive(Clone, Default)]
+pub struct ClaudeAdapter;
 
-impl Cli {
-    fn new(bin: PathBuf) -> Self {
-        Self {
-            bin,
-            active: ActiveRunMap::default(),
-        }
+impl CliAdapter for ClaudeAdapter {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Claude
     }
 
-    fn command(&self) -> Command {
-        process::command(&self.bin)
-    }
-
-    async fn health(&self, provider: ProviderId) -> ProviderHealth {
-        let version = process::version(self.command()).await;
-        ProviderHealth {
-            provider: provider.clone(),
-            available: version.is_ok(),
-            binary_path: Some(self.bin.clone()),
-            version: version
-                .as_ref()
-                .ok()
-                .filter(|value| !value.is_empty())
-                .cloned(),
-            models: catalog::default_models(provider),
-            error: version.err(),
-        }
-    }
-
-    async fn run(
-        &self,
-        provider: ProviderId,
-        mut req: TurnRequest,
-        tx: mpsc::UnboundedSender<StreamEvent>,
-        build: impl FnOnce(&mut Command, &TurnRequest) -> Input,
-    ) -> CoreResult<()> {
-        req.workspace_dir = std::path::absolute(&req.workspace_dir)
-            .map_err(|err| CoreError::InvalidArgument(format!("CLI workspace: {err}")))?;
-        let mut cmd = self.command();
-        cmd.current_dir(&req.workspace_dir);
-        let input = build(&mut cmd, &req);
-        let secret = req
-            .mcp_injection
-            .as_ref()
-            .map(|spec| spec.internal_token.as_str());
-        let tool_profile = req
-            .mcp_injection
-            .as_ref()
-            .map(|spec| spec.tool_profile)
-            .unwrap_or_default();
-        process::run_turn_with_profile(
-            &self.active,
-            req.run_id,
-            process::TurnProcessConfig::new(provider, cmd, input, secret, tool_profile),
-            tx,
-        )
-        .await
+    fn build_command(&self, cmd: &mut Command, req: &TurnRequest) -> Input {
+        claude_args(cmd, req)
     }
 }
 
-macro_rules! cli_driver {
-    ($name:ident, $provider:ident, $build:ident, $supports_mcp:expr) => {
-        #[doc = concat!("Local CLI driver for ", stringify!($provider), ".")]
-        #[derive(Clone)]
-        pub struct $name(Cli);
+#[derive(Clone, Default)]
+pub struct CodexAdapter;
 
-        impl $name {
-            pub fn new(binary: impl Into<PathBuf>) -> Self {
-                Self(Cli::new(binary.into()))
-            }
-        }
+impl CliAdapter for CodexAdapter {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Codex
+    }
 
-        #[async_trait]
-        impl ProviderDriver for $name {
-            fn provider_id(&self) -> ProviderId {
-                ProviderId::$provider
-            }
-
-            fn supports_mcp(&self) -> bool {
-                $supports_mcp
-            }
-
-            async fn health_check(&self) -> ProviderHealth {
-                self.0.health(self.provider_id()).await
-            }
-
-            async fn run_turn(
-                &self,
-                req: TurnRequest,
-                tx: mpsc::UnboundedSender<StreamEvent>,
-            ) -> CoreResult<()> {
-                self.0.run(self.provider_id(), req, tx, $build).await
-            }
-
-            async fn send_steer(&self, run_id: Uuid, message: String) -> CoreResult<bool> {
-                Ok(process::send_steer(&self.0.active, run_id, message))
-            }
-
-            async fn respond_request(
-                &self,
-                run_id: Uuid,
-                resp: PendingResponse,
-            ) -> CoreResult<bool> {
-                Ok(process::send_control_response(
-                    &self.0.active,
-                    run_id,
-                    &resp,
-                ))
-            }
-
-            async fn interrupt(&self, run_id: Uuid) -> CoreResult<()> {
-                process::interrupt(&self.0.active, run_id).await
-            }
-        }
-    };
+    fn build_command(&self, cmd: &mut Command, req: &TurnRequest) -> Input {
+        codex_args(cmd, req)
+    }
 }
 
-cli_driver!(ClaudeDriver, Claude, claude_args, true);
-cli_driver!(CodexDriver, Codex, codex_args, true);
-cli_driver!(OpenCodeDriver, OpenCode, opencode_args, true);
+#[derive(Clone, Default)]
+pub struct OpenCodeAdapter;
+
+impl CliAdapter for OpenCodeAdapter {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::OpenCode
+    }
+
+    fn build_command(&self, cmd: &mut Command, req: &TurnRequest) -> Input {
+        opencode_args(cmd, req)
+    }
+}
+
+/// Local CLI driver for Claude.
+pub type ClaudeDriver = CliDriver<ClaudeAdapter>;
+/// Local CLI driver for Codex.
+pub type CodexDriver = CliDriver<CodexAdapter>;
+/// Local CLI driver for OpenCode.
+pub type OpenCodeDriver = CliDriver<OpenCodeAdapter>;
+
+impl ClaudeDriver {
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Self::with_adapter(binary, ClaudeAdapter)
+    }
+}
+
+impl CodexDriver {
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Self::with_adapter(binary, CodexAdapter)
+    }
+}
+
+impl OpenCodeDriver {
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Self::with_adapter(binary, OpenCodeAdapter)
+    }
+}
 
 fn stream_json_args(cmd: &mut Command) {
     cmd.args([
@@ -405,6 +339,8 @@ fn prompt_with_paths(prompt: &str, attachments: &[Attachment], omit_images: bool
 mod tests {
     use super::*;
     use crate::test_request;
+    use t3_core::traits::ProviderDriver;
+    use uuid::Uuid;
 
     fn request(provider: ProviderId) -> TurnRequest {
         let mut req = test_request(provider);
@@ -449,7 +385,7 @@ mod tests {
     async fn claude_stream_args_resume_permissions_and_inline_mcp() {
         let mut req = request(ProviderId::Claude);
         req.runtime_mode = RuntimeMode::AutoAcceptEdits;
-        let mut cmd = ClaudeDriver::new("claude").0.command();
+        let mut cmd = ClaudeDriver::new("claude").command();
         let Input::StreamJson(prompt) = claude_args(&mut cmd, &req) else {
             panic!("expected NDJSON input")
         };
@@ -508,7 +444,7 @@ mod tests {
         let mut req = test_request(ProviderId::Claude);
         req.runtime_mode = RuntimeMode::FullAccess;
         req.interaction_mode = InteractionMode::Plan;
-        let mut cmd = ClaudeDriver::new("claude").0.command();
+        let mut cmd = ClaudeDriver::new("claude").command();
         claude_args(&mut cmd, &req);
         assert_eq!(&args(&cmd)[9..], ["--permission-mode", "plan"]);
     }
@@ -564,7 +500,7 @@ mod tests {
                 if !injected {
                     req.mcp_injection = None;
                 }
-                let mut cmd = ClaudeDriver::new("claude").0.command();
+                let mut cmd = ClaudeDriver::new("claude").command();
                 claude_args(&mut cmd, &req);
                 let args = args(&cmd);
                 let start = args
@@ -609,7 +545,7 @@ mod tests {
     async fn codex_resume_effort_images_and_mcp_overrides() {
         let mut req = request(ProviderId::Codex);
         req.runtime_mode = RuntimeMode::FullAccess;
-        let mut cmd = CodexDriver::new("codex").0.command();
+        let mut cmd = CodexDriver::new("codex").command();
         let Input::Text(prompt) = codex_args(&mut cmd, &req) else {
             panic!("expected plain text input")
         };
@@ -678,7 +614,7 @@ mod tests {
                 req.runtime_mode = runtime;
                 req.interaction_mode = interaction;
 
-                let mut cmd = CodexDriver::new("codex").0.command();
+                let mut cmd = CodexDriver::new("codex").command();
                 codex_args(&mut cmd, &req);
                 let codex = args(&cmd);
                 let permissions: Vec<_> = codex
@@ -706,7 +642,7 @@ mod tests {
                     assert_eq!(&codex[..4], ["exec", "-s", "read-only", "resume"]);
                 }
 
-                let mut cmd = OpenCodeDriver::new("opencode").0.command();
+                let mut cmd = OpenCodeDriver::new("opencode").command();
                 opencode_args(&mut cmd, &req);
                 assert_eq!(
                     args(&cmd).iter().any(|arg| arg == "--auto"),
@@ -723,7 +659,7 @@ mod tests {
         req.runtime_mode = RuntimeMode::AutoAcceptEdits;
         req.model_selection.agent = Some("build".into());
         req.prompt = "--version and literal text".into();
-        let mut cmd = OpenCodeDriver::new("opencode").0.command();
+        let mut cmd = OpenCodeDriver::new("opencode").command();
         assert!(matches!(opencode_args(&mut cmd, &req), Input::None));
         assert_eq!(
             args(&cmd),
@@ -765,7 +701,7 @@ mod tests {
     #[tokio::test]
     async fn opencode_injects_mcp_via_env_without_embedding_secret() {
         let req = request(ProviderId::OpenCode);
-        let mut cmd = OpenCodeDriver::new("opencode").0.command();
+        let mut cmd = OpenCodeDriver::new("opencode").command();
         assert!(matches!(opencode_args(&mut cmd, &req), Input::None));
 
         assert!(args(&cmd).iter().all(|arg| !arg.contains("fixture-token")));
@@ -806,7 +742,7 @@ mod tests {
         );
 
         let plain_req = test_request(ProviderId::OpenCode);
-        let mut plain_cmd = OpenCodeDriver::new("opencode").0.command();
+        let mut plain_cmd = OpenCodeDriver::new("opencode").command();
         opencode_args(&mut plain_cmd, &plain_req);
         assert!(
             plain_cmd
@@ -824,12 +760,11 @@ mod tests {
 
     #[tokio::test]
     async fn every_provider_command_disables_telemetry() {
-        for cli in [
-            ClaudeDriver::new("claude").0,
-            CodexDriver::new("codex").0,
-            OpenCodeDriver::new("opencode").0,
+        for command in [
+            ClaudeDriver::new("claude").command(),
+            CodexDriver::new("codex").command(),
+            OpenCodeDriver::new("opencode").command(),
         ] {
-            let command = cli.command();
             for key in [
                 "DO_NOT_TRACK",
                 "DISABLE_TELEMETRY",

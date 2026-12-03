@@ -356,7 +356,11 @@ fn render_subagent(out: &mut String, item: &TurnItem, ts: &str) {
         (None, None) => {}
     }
     if let Some(child_id) = item.payload["child_thread_id"].as_str() {
-        let _ = writeln!(out, "- **Child Thread**: {}", inline_code(child_id));
+        let _ = writeln!(
+            out,
+            "- **Child Thread**: {}",
+            inline_code(&redact_credentials(child_id))
+        );
     }
     if let Some(summary) = item.payload["summary"]
         .as_str()
@@ -878,5 +882,62 @@ mod tests {
 
         let md = render_thread_markdown(&thread, &[], &items);
         assert!(md.contains("````\nbefore\n```rust\nfn main() {}\n```\nafter\n````"));
+    }
+
+    #[test]
+    fn inline_code_and_fenced_blocks_escape_nested_backticks() {
+        assert_eq!(inline_code("plain"), "`plain`");
+        assert_eq!(inline_code("a`b"), "``a`b``");
+        assert_eq!(inline_code("`edge`"), "`` `edge` ``");
+
+        let mut out = String::new();
+        push_fenced_block(&mut out, "md", "````\nnested\n````");
+        assert!(out.starts_with("`````md\n"));
+        assert!(out.ends_with("\n`````\n"));
+    }
+
+    #[test]
+    fn redacts_credentials_in_branch_file_changes_handoff_and_child_thread() {
+        let mut thread = sample_thread("Secret Borders");
+        thread.branch = Some("feat/ghp_1234567890abcdef".into());
+        let items = vec![
+            sample_item(
+                1,
+                TurnItemKind::FileChange,
+                None,
+                json!({
+                    "changes": [{"path": "/tmp/sk-1234567890abcdef_-/config", "kind": "edit"}],
+                    "diff": "+token = \"AIzaSyD1234567890abcdef\""
+                }),
+            ),
+            sample_item(
+                2,
+                TurnItemKind::Subagent,
+                None,
+                json!({"child_thread_id": "t3mcp_0123456789abcdef"}),
+            ),
+            sample_item(
+                3,
+                TurnItemKind::Handoff,
+                None,
+                json!({
+                    "from_model": {"model": "sk-1234567890abcdef_-"},
+                    "to_model": {"model": "gpt-6-luna"},
+                    "summary": "Bearer abcdefgh012345._~+/-"
+                }),
+            ),
+        ];
+
+        let md = render_thread_markdown(&thread, &[], &items);
+        for leaked in [
+            "ghp_1234567890abcdef",
+            "sk-1234567890abcdef_-",
+            "AIzaSyD1234567890abcdef",
+            "t3mcp_0123456789abcdef",
+            "Bearer abcdefgh012345._~+/-",
+        ] {
+            assert!(!md.contains(leaked), "leaked secret: {leaked}");
+        }
+        assert!(md.contains("[REDACTED]"));
     }
 }

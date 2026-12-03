@@ -75,35 +75,33 @@ impl SqliteStore {
     ) -> CoreResult<(Run, TurnItem)> {
         let cfg = self.storage_cfg.clone();
         self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            run.ordinal = tx
-                .query_row(
-                    "SELECT coalesce(max(ordinal), 0) + 1 FROM runs WHERE thread_id = ?1",
-                    [run.thread_id.to_string()],
-                    |row| row.get(0),
+            immediate_tx(connection, |tx| {
+                run.ordinal = tx
+                    .query_row(
+                        "SELECT coalesce(max(ordinal), 0) + 1 FROM runs WHERE thread_id = ?1",
+                        [run.thread_id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                insert_run(tx, &run)?;
+                tx.execute(
+                    "INSERT INTO queued_run_inputs (run_id, input_json) VALUES (?1, ?2)",
+                    params![run.id.to_string(), encode(&input)?],
                 )
                 .map_err(storage_error)?;
-            insert_run(&tx, &run)?;
-            tx.execute(
-                "INSERT INTO queued_run_inputs (run_id, input_json) VALUES (?1, ?2)",
-                params![run.id.to_string(), encode(&input)?],
-            )
-            .map_err(storage_error)?;
-            let item = insert_item(
-                &tx,
-                item,
-                &cfg,
-                ItemPosition {
-                    id: Uuid::new_v4(),
-                    ordinal: None,
-                    created_at: Utc::now(),
-                },
-                true,
-            )?;
-            tx.commit().map_err(storage_error)?;
-            Ok((run, item))
+                let item = insert_item(
+                    tx,
+                    item,
+                    &cfg,
+                    ItemPosition {
+                        id: Uuid::new_v4(),
+                        ordinal: None,
+                        created_at: Utc::now(),
+                    },
+                    true,
+                )?;
+                Ok((run, item))
+            })
         })
         .await
     }
@@ -182,9 +180,7 @@ impl SqliteStore {
     ) -> CoreResult<bool> {
         let cfg = self.storage_cfg.clone();
         self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
+            immediate_tx(connection, |tx| {
             let changed = tx
                 .execute(
                     "UPDATE runs SET prompt = ?3 WHERE id = ?1 AND thread_id = ?2 AND status = ?4",
@@ -209,7 +205,7 @@ impl SqliteStore {
                     (_, text) = prune::prune_payload(payload, text, cfg.max_payload_bytes)?;
                 }
                 let (blob_hash, compressed_bytes) =
-                    store_item_blob(&tx, &text, raw_bytes, &cfg)?;
+                    store_item_blob(tx, &text, raw_bytes, &cfg)?;
                 let item_id: Option<String> = tx
                     .query_row(
                         "SELECT id FROM turn_items WHERE run_id = ?1 AND thread_id = ?2 AND kind = ?3
@@ -284,8 +280,8 @@ impl SqliteStore {
                     }
                 }
             }
-            tx.commit().map_err(storage_error)?;
-            Ok(changed != 0)
+                Ok(changed != 0)
+            })
         })
         .await
     }
@@ -308,37 +304,35 @@ impl SqliteStore {
 
     pub async fn cancel_queued_run(&self, thread_id: Uuid, run_id: Uuid) -> CoreResult<bool> {
         self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            let changed = tx
-                .execute(
-                    "UPDATE runs SET status = ?3, completed_at = ?4, error_message = 'Interrupted'
-                 WHERE id = ?1 AND thread_id = ?2 AND status = ?5",
-                    params![
-                        run_id.to_string(),
-                        thread_id.to_string(),
-                        encode(&RunStatus::Cancelled)?,
-                        timestamp(Utc::now()),
-                        encode(&RunStatus::Queued)?
-                    ],
-                )
-                .map_err(storage_error)?
-                != 0;
-            if changed {
-                tx.execute(
-                    "DELETE FROM queued_run_inputs WHERE run_id = ?1",
-                    [run_id.to_string()],
-                )
-                .map_err(storage_error)?;
-                tx.execute(
-                    "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id = ?2",
-                    params![thread_id.to_string(), run_id.to_string()],
-                )
-                .map_err(storage_error)?;
-            }
-            tx.commit().map_err(storage_error)?;
-            Ok(changed)
+            immediate_tx(connection, |tx| {
+                let changed = tx
+                    .execute(
+                        "UPDATE runs SET status = ?3, completed_at = ?4, error_message = 'Interrupted'
+                     WHERE id = ?1 AND thread_id = ?2 AND status = ?5",
+                        params![
+                            run_id.to_string(),
+                            thread_id.to_string(),
+                            encode(&RunStatus::Cancelled)?,
+                            timestamp(Utc::now()),
+                            encode(&RunStatus::Queued)?
+                        ],
+                    )
+                    .map_err(storage_error)?
+                    != 0;
+                if changed {
+                    tx.execute(
+                        "DELETE FROM queued_run_inputs WHERE run_id = ?1",
+                        [run_id.to_string()],
+                    )
+                    .map_err(storage_error)?;
+                    tx.execute(
+                        "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id = ?2",
+                        params![thread_id.to_string(), run_id.to_string()],
+                    )
+                    .map_err(storage_error)?;
+                }
+                Ok(changed)
+            })
         })
         .await
     }
@@ -353,30 +347,26 @@ impl SqliteStore {
         pre_tree: String,
     ) -> CoreResult<String> {
         self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+            immediate_tx(connection, |tx| {
+                tx.execute(
+                    "INSERT INTO run_checkpoints (run_id, thread_id, pre_tree, created_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(run_id) DO NOTHING",
+                    params![
+                        run_id.to_string(),
+                        thread_id.to_string(),
+                        pre_tree,
+                        timestamp(Utc::now())
+                    ],
+                )
                 .map_err(storage_error)?;
-            tx.execute(
-                "INSERT INTO run_checkpoints (run_id, thread_id, pre_tree, created_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(run_id) DO NOTHING",
-                params![
-                    run_id.to_string(),
-                    thread_id.to_string(),
-                    pre_tree,
-                    timestamp(Utc::now())
-                ],
-            )
-            .map_err(storage_error)?;
-            let saved = tx
-                .query_row(
+                tx.query_row(
                     "SELECT pre_tree FROM run_checkpoints WHERE run_id = ?1",
                     [run_id.to_string()],
                     |row| row.get(0),
                 )
-                .map_err(storage_error)?;
-            tx.commit().map_err(storage_error)?;
-            Ok(saved)
+                .map_err(storage_error)
+            })
         })
         .await
     }
@@ -432,81 +422,77 @@ impl SqliteStore {
         session: Option<String>,
     ) -> CoreResult<Run> {
         self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            let now = timestamp(Utc::now());
-            let run = tx
-                .query_row(
-                    "UPDATE runs SET status = ?2, provider_session_id = ?3,
-                    started_at = CASE WHEN restart_resumes > 0 THEN started_at ELSE ?4 END
-                 WHERE id = ?1 AND status = ?5
-                 RETURNING id, thread_id, ordinal, provider, model, effort, status, prompt,
-                    provider_session_id, input_tokens, output_tokens, cache_read_tokens,
-                    cache_creation_tokens, reasoning_tokens, duration_ms, error_message,
-                    started_at, completed_at",
+            immediate_tx(connection, |tx| {
+                let now = timestamp(Utc::now());
+                let run = tx
+                    .query_row(
+                        "UPDATE runs SET status = ?2, provider_session_id = ?3,
+                        started_at = CASE WHEN restart_resumes > 0 THEN started_at ELSE ?4 END
+                     WHERE id = ?1 AND status = ?5
+                     RETURNING id, thread_id, ordinal, provider, model, effort, status, prompt,
+                        provider_session_id, input_tokens, output_tokens, cache_read_tokens,
+                        cache_creation_tokens, reasoning_tokens, duration_ms, error_message,
+                        started_at, completed_at",
+                        params![
+                            id.to_string(),
+                            encode(&RunStatus::Running)?,
+                            session,
+                            now,
+                            encode(&RunStatus::Queued)?
+                        ],
+                        run_row,
+                    )
+                    .map_err(storage_error)?;
+                tx.execute(
+                    "UPDATE threads SET status = ?2, model_selection = ?3, provider_session_id = ?4,
+                        updated_at = ?5 WHERE id = ?1",
                     params![
-                        id.to_string(),
-                        encode(&RunStatus::Running)?,
+                        run.thread_id.to_string(),
+                        encode(&ThreadStatus::Running)?,
+                        encode(&selection)?,
                         session,
-                        now,
-                        encode(&RunStatus::Queued)?
+                        now
                     ],
-                    run_row,
                 )
                 .map_err(storage_error)?;
-            tx.execute(
-                "UPDATE threads SET status = ?2, model_selection = ?3, provider_session_id = ?4,
-                    updated_at = ?5 WHERE id = ?1",
-                params![
-                    run.thread_id.to_string(),
-                    encode(&ThreadStatus::Running)?,
-                    encode(&selection)?,
-                    session,
-                    now
-                ],
-            )
-            .map_err(storage_error)?;
-            // The inputs stay until the run finishes so a restart can queue the run again.
-            tx.commit().map_err(storage_error)?;
-            Ok(run)
+                // The inputs stay until the run finishes so a restart can queue the run again.
+                Ok(run)
+            })
         })
         .await
     }
 
     pub async fn cancel_queued_runs(&self, thread_id: Uuid) -> CoreResult<Vec<Uuid>> {
         self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            let ids: Vec<Uuid> = query_all(
-                &tx,
-                "UPDATE runs SET status = ?2, completed_at = ?3, error_message = 'Interrupted'
-                 WHERE thread_id = ?1 AND status = ?4 RETURNING id",
-                params![
-                    thread_id.to_string(),
-                    encode(&RunStatus::Cancelled)?,
-                    timestamp(Utc::now()),
-                    encode(&RunStatus::Queued)?
-                ],
-                |row| parse(row, 0),
-            )?;
-            if !ids.is_empty() {
-                let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
-                let encoded_ids = encode(&id_strings)?;
-                tx.execute(
-                    "DELETE FROM queued_run_inputs WHERE run_id IN (SELECT value FROM json_each(?1))",
-                    [&encoded_ids],
-                )
-                .map_err(storage_error)?;
-                tx.execute(
-                    "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
-                    params![thread_id.to_string(), &encoded_ids],
-                )
-                .map_err(storage_error)?;
-            }
-            tx.commit().map_err(storage_error)?;
-            Ok(ids)
+            immediate_tx(connection, |tx| {
+                let ids: Vec<Uuid> = query_all(
+                    tx,
+                    "UPDATE runs SET status = ?2, completed_at = ?3, error_message = 'Interrupted'
+                     WHERE thread_id = ?1 AND status = ?4 RETURNING id",
+                    params![
+                        thread_id.to_string(),
+                        encode(&RunStatus::Cancelled)?,
+                        timestamp(Utc::now()),
+                        encode(&RunStatus::Queued)?
+                    ],
+                    |row| parse(row, 0),
+                )?;
+                if !ids.is_empty() {
+                    let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+                    let encoded_ids = encode(&id_strings)?;
+                    tx.execute(
+                        "DELETE FROM queued_run_inputs WHERE run_id IN (SELECT value FROM json_each(?1))",
+                        [&encoded_ids],
+                    )
+                    .map_err(storage_error)?;
+                    tx.execute(
+                        "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
+                        params![thread_id.to_string(), &encoded_ids],
+                    )
+                    .map_err(storage_error)?;
+                }
+                Ok(ids)
+            })
         })
         .await
     }
@@ -518,9 +504,7 @@ impl SqliteStore {
     ) -> CoreResult<FinishedRunOutcome> {
         let cfg = self.storage_cfg.clone();
         self.with_writer(move |connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
+            immediate_tx(connection, |tx| {
             let now = timestamp(Utc::now());
             require_change(
                 tx.execute(
@@ -570,14 +554,14 @@ impl SqliteStore {
                         |row| row.get(0),
                     )
                     .map_err(storage_error)?;
-                insert_run(&tx, &followup.run)?;
+                insert_run(tx, &followup.run)?;
                 tx.execute(
                     "INSERT INTO queued_run_inputs (run_id, input_json) VALUES (?1, ?2)",
                     params![followup.run.id.to_string(), encode(&followup.input)?],
                 )
                 .map_err(storage_error)?;
                 let item = insert_item(
-                    &tx,
+                    tx,
                     followup.item,
                     &cfg,
                     ItemPosition {
@@ -598,10 +582,10 @@ impl SqliteStore {
                     |row| row.get(0),
                 )
                 .map_err(storage_error)?;
-            tx.commit().map_err(storage_error)?;
-            Ok(FinishedRunOutcome {
-                followup: enqueued,
-                has_queued_runs,
+                Ok(FinishedRunOutcome {
+                    followup: enqueued,
+                    has_queued_runs,
+                })
             })
         })
         .await

@@ -27,7 +27,7 @@ export function fallbackContextWindow(provider, model) {
   const m = String(model || '').toLowerCase();
   if (provider === 'claude') return m.includes('haiku') ? 200000 : 1000000;
   if (provider === 'codex') return /gpt-[56]|astra|sol|terra|luna/.test(m) ? 400000 : 200000;
-  if (provider === 'open-code' || provider === 'opencode') return /[4789]b/.test(m) ? 32768 : 128000;
+  if (provider === 'open-code') return /[4789]b/.test(m) ? 32768 : 128000;
   return 200000;
 }
 

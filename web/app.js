@@ -30,6 +30,7 @@ import { createRoutines } from './js/routines.js';
 import { reconcilePending } from './js/pending-requests.js';
 import { createReconnectReconciler } from './js/reconnect-reconcile.js';
 import { focusReturnTarget } from './js/focus-return.js';
+import { createTaskBoard } from './js/task-board.js';
 
 // ───────────────────────── state ─────────────────────────
 const S = {
@@ -41,6 +42,7 @@ const S = {
   threads: [],
   showArchived: ls.get('t3.archived', '0') === '1',
   threadId: null,
+  boardView: false,
   detail: null,           // { thread, runs, items, children, handoffs, attachments }
   live: new Map(),        // threadId -> { runId, assistant, reasoning }
   pending: new Map(),     // threadId -> PendingRequest[]
@@ -401,7 +403,27 @@ const {
 
 // ───────────────────────── navigation ─────────────────────────
 function setHash(hash) {
-  try { history.replaceState(null, '', hash || location.pathname + location.search); } catch { location.hash = hash; }
+  const base = location.pathname === '/board' && !hash ? `/${location.search}` : (hash || location.pathname + location.search);
+  try { history.replaceState(null, '', base); } catch { location.hash = hash; }
+}
+
+const taskBoard = createTaskBoard({
+  api,
+  isActiveView: () => S.boardView,
+  onBack: () => goHome(),
+});
+
+function openBoard({ push = true } = {}) {
+  closePopover(); closeDrawer(); hideCommandPalette();
+  stashDraft();
+  if (S.threadId) clearBlobCache();
+  S.threadId = null; S.detail = null; S.diffStat = null; S.diffData = null; S.diffError = null;
+  S.boardView = true;
+  diffPanel.clearOpenFiles();
+  if (push) setHash('#/board');
+  syncSubscriptions();
+  renderAll();
+  taskBoard.load();
 }
 
 /** Draft state for a new thread: hero + composer. The thread is created on first send. */
@@ -409,7 +431,7 @@ function goHome(projectId) {
   closePopover(); closeDrawer(); hideCommandPalette();
   stashDraft();
   if (S.threadId) clearBlobCache();
-  S.threadId = null; S.detail = null; S.diffStat = null; S.diffData = null; S.diffError = null;
+  S.threadId = null; S.boardView = false; S.detail = null; S.diffStat = null; S.diffData = null; S.diffError = null;
   diffPanel.clearOpenFiles();
   if (projectId && projectById(projectId)) { S.projectId = projectId; ls.set('t3.project', projectId); } else preferActiveProject();
   loadWorkspaceMeta(S.projectId);
@@ -425,6 +447,7 @@ function goHome(projectId) {
 async function openThread(id, { push = true } = {}) {
   if (!id) return;
   closePopover(); closeDrawer(); hideCommandPalette();
+  S.boardView = false;
   if (push) setHash(`#/t/${id}`);
   if (id !== S.threadId) {
     // A newer thread retires every in-flight response for the old one.
@@ -449,11 +472,12 @@ async function openThread(id, { push = true } = {}) {
 }
 
 const PAGE_SIZE = 150;
-/** Accepts both the paginated { items, has_more, total_items } reply and a legacy full { items } one. */
+/** Normalizes a paginated thread detail reply ({ items, has_more, total_items }). */
 function normalizeDetail(d) {
-  d.items = [...(d.items || [])].sort((a, b) => a.ordinal - b.ordinal);
-  d.has_more = d.has_more === true;
-  d.total_items = Number(d.total_items) || d.items.length;
+  if (!d || !Array.isArray(d.items)) throw new Error('スレッド詳細の形式が不正です');
+  d.items = [...d.items].sort((a, b) => a.ordinal - b.ordinal);
+  d.has_more = Boolean(d.has_more);
+  d.total_items = Number(d.total_items ?? d.items.length);
   d.attachments ||= [];
   return d;
 }
@@ -548,7 +572,10 @@ function pruneOptimistic(d) {
 const loadDetailSoon = debounce(() => { if (S.threadId) loadDetail(S.threadId); }, 250);
 
 function renderAll() {
-  $('#main').dataset.view = S.threadId ? 'thread' : 'hero';
+  const view = S.boardView ? 'board' : (S.threadId ? 'thread' : 'hero');
+  $('#main').dataset.view = view;
+  const bv = $('#board-view');
+  if (bv) bv.hidden = view !== 'board';
   renderSidebar();
   renderHeader();
   renderTimeline();
@@ -599,7 +626,7 @@ function renderHeader() {
   const project = projectById(t ? t.project_id : S.projectId);
   const badge = project ? h('span', { class: 'proj-pill', title: project.workspace_root }, monogram(project, 'sm'), h('span', { text: project.title })) : null;
   if (!t) {
-    box.replaceChildren(...[h('span', { class: 'tb-draft', text: S.threadId ? '' : '新規スレッド' }), S.threadId ? null : badge].filter(Boolean));
+    box.replaceChildren(...[h('span', { class: 'tb-draft', text: S.boardView ? 'タスクボード' : (S.threadId ? '' : '新規スレッド') }), (S.threadId || S.boardView) ? null : badge].filter(Boolean));
     return;
   }
   const parent = t.parent_thread_id ? threadById(t.parent_thread_id) : null;
@@ -1721,18 +1748,30 @@ function wire() {
     else if (k === 'i') toggleContext();
     else goHome();
   });
-  addEventListener('hashchange', () => { const id = threadFromHash(); if (id && id !== S.threadId) openThread(id, { push: false }); else if (!id && S.threadId) goHome(); });
+  taskBoard.wire();
+  addEventListener('hashchange', () => {
+    if (boardFromLocation()) {
+      if (!S.boardView) openBoard({ push: false });
+      return;
+    }
+    const id = threadFromHash();
+    if (id && (id !== S.threadId || S.boardView)) openThread(id, { push: false });
+    else if (!id && (S.threadId || S.boardView)) goHome();
+  });
   matchMedia('(max-width: 860px)').addEventListener('change', () => { closeDrawer(); closePopover(); renderComposer(); });
 }
 
 const threadFromHash = () => (/^#\/t\/([0-9a-f-]{36})$/i.exec(location.hash) || [])[1] || null;
+const boardFromLocation = () => location.hash === '#/board' || location.pathname === '/board';
 
 // ───────────────────────── boot ─────────────────────────
 async function boot() {
   wire();
   S.compose.sel = defaultSelection(S.projectId);
   const hashId = threadFromHash();
-  if (hashId) $('#main').dataset.view = 'thread';
+  const onBoard = boardFromLocation();
+  if (onBoard) $('#main').dataset.view = 'board';
+  else if (hashId) $('#main').dataset.view = 'thread';
   renderHeader(); renderHero(); renderComposer(); renderStatPill();
   setRail(S.rail);
   connectWs();
@@ -1751,7 +1790,7 @@ async function boot() {
     S.compose.sel = defaultSelection(S.projectId);
     renderComposer(); renderStatPill(); renderContextPanel(); loadDbStats(); loadUsage(7);
     await loadThreads();
-    if (!S.threadId && !hashId) {
+    if (!S.threadId && !hashId && !onBoard) {
       preferActiveProject();
       S.compose.sel = defaultSelection(S.projectId);
       renderSidebar(); renderHeader(); renderHero(); renderComposer(); renderContextPanel();
@@ -1760,7 +1799,8 @@ async function boot() {
     setConn('bad', `サーバーに接続できません: ${e.message}`);
     toast(`初期化に失敗: ${e.message}`, 'err', 6000);
   }
-  if (hashId) await openThread(hashId, { push: false });
+  if (onBoard) openBoard({ push: false });
+  else if (hashId) await openThread(hashId, { push: false });
   else if (!isCoarse() && !$('dialog[open]')) ta().focus();
   $('#app').classList.add('ready');
   setTimeout(loadUsageLimits, 600); // background only: the CLIs behind it can be slow

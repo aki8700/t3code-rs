@@ -157,4 +157,15 @@ mod tests {
         );
         assert!((stats[0].success_rate - 3.0 / 5.0).abs() < f64::EPSILON);
     }
+
+    #[tokio::test]
+    async fn missing_database_returns_storage_error_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("t3-missing-db-{}", Uuid::new_v4()));
+        let config = ServerConfig {
+            data_dir: dir,
+            ..Default::default()
+        };
+        let err = orchestration_stats(&config).await.unwrap_err();
+        assert!(matches!(err, CoreError::Storage(_)));
+    }
 }

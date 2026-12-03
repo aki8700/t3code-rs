@@ -1,10 +1,5 @@
 //! SQLite persistence, FTS search, and run queue storage for t3code-rs.
 
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect; cleanup tracked outside T3-63"
-)]
-
 use std::{
     collections::HashSet,
     error::Error,
@@ -245,24 +240,23 @@ impl SqliteStore {
                  PRAGMA temp_store=MEMORY;",
             )
             .map_err(storage_error)?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_error)?;
-        transaction
-            .execute_batch(include_str!("schema.sql"))
-            .map_err(storage_error)?;
-        for migration in MIGRATIONS {
-            if let Err(error) = transaction.execute_batch(migration)
-                && !matches!(
-                    &error,
-                    rusqlite::Error::SqliteFailure(_, Some(message))
-                        if message.to_ascii_lowercase().contains("duplicate column name")
-                )
-            {
-                return Err(storage_error(error));
+        immediate_tx(&mut connection, |transaction| {
+            transaction
+                .execute_batch(include_str!("schema.sql"))
+                .map_err(storage_error)?;
+            for migration in MIGRATIONS {
+                if let Err(error) = transaction.execute_batch(migration)
+                    && !matches!(
+                        &error,
+                        rusqlite::Error::SqliteFailure(_, Some(message))
+                            if message.to_ascii_lowercase().contains("duplicate column name")
+                    )
+                {
+                    return Err(storage_error(error));
+                }
             }
-        }
-        transaction.commit().map_err(storage_error)?;
+            Ok(())
+        })?;
         let mut readers = Vec::new();
         let checkpoint = if let Some(path) = db_path {
             readers.reserve_exact(READER_COUNT);
@@ -367,26 +361,25 @@ impl SqliteStore {
                 [],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )?;
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            let mut inserted = 0;
-            for (title, workspace_root) in projects {
-                inserted += transaction
-                    .execute(
-                        "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
-                         SELECT ?1, ?2, ?3, ?4, ?4
-                         WHERE NOT EXISTS (SELECT 1 FROM projects WHERE workspace_root = ?3)",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            title,
-                            workspace_root,
-                            timestamp(Utc::now())
-                        ],
-                    )
-                    .map_err(storage_error)?;
-            }
-            transaction.commit().map_err(storage_error)?;
+            let inserted = immediate_tx(connection, |transaction| {
+                let mut inserted = 0;
+                for (title, workspace_root) in projects {
+                    inserted += transaction
+                        .execute(
+                            "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
+                             SELECT ?1, ?2, ?3, ?4, ?4
+                             WHERE NOT EXISTS (SELECT 1 FROM projects WHERE workspace_root = ?3)",
+                            params![
+                                Uuid::new_v4().to_string(),
+                                title,
+                                workspace_root,
+                                timestamp(Utc::now())
+                            ],
+                        )
+                        .map_err(storage_error)?;
+                }
+                Ok(inserted)
+            })?;
             tracing::debug!(inserted, "Imported legacy project metadata");
             Ok(inserted)
         })
@@ -402,48 +395,46 @@ impl SqliteStore {
         verify_command: Option<Option<String>>,
     ) -> CoreResult<Project> {
         self.with_writer(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            let current = query_required(
-                &transaction,
-                "SELECT id, title, workspace_root, default_model, instructions, verify_command,
-                        created_at, updated_at FROM projects WHERE id = ?1",
-                "project",
-                id,
-                project_row,
-            )?;
-            let title = title.unwrap_or(current.title);
-            let default_model = default_model.unwrap_or(current.default_model);
-            let instructions = instructions
-                .map(preserved_nonblank_optional)
-                .unwrap_or(current.instructions);
-            let verify_command = verify_command
-                .map(trimmed_optional)
-                .unwrap_or(current.verify_command);
-            let updated_at = Utc::now();
-            transaction
-                .execute(
-                    "UPDATE projects SET title = ?2, default_model = ?3, instructions = ?4,
-                    verify_command = ?5, updated_at = ?6 WHERE id = ?1",
-                    params![
-                        id.to_string(),
-                        title,
-                        default_model.as_ref().map(encode).transpose()?,
-                        instructions,
-                        verify_command,
-                        timestamp(updated_at),
-                    ],
-                )
-                .map_err(storage_error)?;
-            transaction.commit().map_err(storage_error)?;
-            Ok(Project {
-                title,
-                default_model,
-                instructions,
-                verify_command,
-                updated_at,
-                ..current
+            immediate_tx(connection, |transaction| {
+                let current = query_required(
+                    transaction,
+                    "SELECT id, title, workspace_root, default_model, instructions, verify_command,
+                            created_at, updated_at FROM projects WHERE id = ?1",
+                    "project",
+                    id,
+                    project_row,
+                )?;
+                let title = title.unwrap_or(current.title);
+                let default_model = default_model.unwrap_or(current.default_model);
+                let instructions = instructions
+                    .map(preserved_nonblank_optional)
+                    .unwrap_or(current.instructions);
+                let verify_command = verify_command
+                    .map(trimmed_optional)
+                    .unwrap_or(current.verify_command);
+                let updated_at = Utc::now();
+                transaction
+                    .execute(
+                        "UPDATE projects SET title = ?2, default_model = ?3, instructions = ?4,
+                        verify_command = ?5, updated_at = ?6 WHERE id = ?1",
+                        params![
+                            id.to_string(),
+                            title,
+                            default_model.as_ref().map(encode).transpose()?,
+                            instructions,
+                            verify_command,
+                            timestamp(updated_at),
+                        ],
+                    )
+                    .map_err(storage_error)?;
+                Ok(Project {
+                    title,
+                    default_model,
+                    instructions,
+                    verify_command,
+                    updated_at,
+                    ..current
+                })
             })
         })
         .await

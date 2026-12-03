@@ -3123,15 +3123,19 @@ dependencies = [
 name = "t3-cli"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap",
  "reqwest",
+ "serde",
  "serde_json",
  "t3-core",
  "t3-server",
  "t3-store",
+ "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -3258,6 +3262,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "url",
  "uuid",
 ]
 

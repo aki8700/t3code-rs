@@ -12,7 +12,6 @@ use tokio::process::Command;
 pub(super) fn prepare(cmd: &mut Command) {
     cmd.envs([
         ("DO_NOT_TRACK", "1"),
-        ("AGY_DISABLE_TELEMETRY", "1"),
         ("DISABLE_TELEMETRY", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
         ("T3CODE_TELEMETRY_ENABLED", "false"),

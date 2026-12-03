@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     args::{Cli, Command, DEFAULT_URL},
-    config::*,
     export::*,
 };
 use clap::Parser;

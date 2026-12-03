@@ -1,9 +1,10 @@
 import { pretty } from './util.js';
 
 export class ApiError extends Error {
-  constructor(status, msg) {
+  constructor(status, msg, code = null) {
     super(msg);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -38,17 +39,19 @@ export function createApiClient({
     });
     if (!res.ok) {
       let msg = res.statusText || `HTTP ${res.status}`;
+      let code = null;
       try {
         const t = await res.text();
         try {
           const j = JSON.parse(t);
+          code = typeof j.error?.code === 'string' ? j.error.code : null;
           msg = j.error?.message || j.error || j.message || t;
         } catch {
           msg = t || msg;
         }
       } catch { /* ignore */ }
       if (res.status === 401) onUnauthorized?.();
-      throw new ApiError(res.status, typeof msg === 'string' ? msg : pretty(msg));
+      throw new ApiError(res.status, typeof msg === 'string' ? msg : pretty(msg), code);
     }
     if (res.status === 204) return null;
     const ct = res.headers.get('content-type') || '';

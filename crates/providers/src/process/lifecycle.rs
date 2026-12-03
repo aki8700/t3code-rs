@@ -1,6 +1,6 @@
 use super::{
-    ActiveRunMap, DEFAULT_IDLE_STDOUT_TIMEOUT, IDLE_TIMEOUT_ENV, LEGACY_IDLE_STDOUT_TIMEOUT_ENV,
-    MAX_IDLE_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS, StdinMsg, stream::process_error,
+    ActiveRunMap, DEFAULT_IDLE_STDOUT_TIMEOUT, IDLE_TIMEOUT_ENV, MAX_IDLE_TIMEOUT_SECS,
+    MIN_IDLE_TIMEOUT_SECS, StdinMsg, stream::process_error,
 };
 use serde_json::json;
 use std::{
@@ -270,8 +270,6 @@ pub(super) fn parse_idle_timeout(val: Option<&str>) -> Duration {
 }
 
 pub(super) fn configured_idle_timeout() -> Duration {
-    let raw = std::env::var(IDLE_TIMEOUT_ENV)
-        .ok()
-        .or_else(|| std::env::var(LEGACY_IDLE_STDOUT_TIMEOUT_ENV).ok());
+    let raw = std::env::var(IDLE_TIMEOUT_ENV).ok();
     parse_idle_timeout(raw.as_deref())
 }

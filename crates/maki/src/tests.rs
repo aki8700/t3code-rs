@@ -433,3 +433,141 @@ fn cap_section_utf8_preserves_multibyte_boundaries_and_marks_truncation() {
     assert!(tiny_truncated);
     assert_eq!(tiny, "\n[truncated]");
 }
+
+#[test]
+fn indexes_and_greps_japanese_comments_and_nested_definitions() {
+    let dir = tempdir().unwrap();
+    let rs = fixture(
+        &dir,
+        "nested.rs",
+        "// 日本語コメント: 外側の構造体\nstruct Outer;\nimpl Outer {\n    /// メソッドの説明（日本語）\n    fn outer_method(&self) {\n        // ネスト関数内のコメント\n        fn inner_helper() {\n            let target_token = \"日本語テスト\";\n        }\n        inner_helper();\n    }\n}\n",
+    );
+    let ts = fixture(
+        &dir,
+        "nested.ts",
+        "// 日本語クラス定義\nexport class Service {\n  // メソッドの日本語コメント\n  execute(label: string) {\n    const target_token = label;\n    return target_token;\n  }\n}\n",
+    );
+    let py = fixture(
+        &dir,
+        "nested.py",
+        "# 日本語クラスコメント\nclass Worker:\n    def outer_task(self):\n        # ネスト関数\n        def inner_step():\n            target_token = \"日本語\"\n            return target_token\n        return inner_step()\n",
+    );
+
+    let rs_index = code_index(&rs, 0, 20).unwrap();
+    let rs_names: Vec<&str> = rs_index["files"][0]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(rs_names, ["Outer", "Outer", "outer_method", "inner_helper"]);
+
+    let ts_index = code_index(&ts, 0, 20).unwrap();
+    let ts_names: Vec<&str> = ts_index["files"][0]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(ts_names, ["Service", "execute"]);
+
+    let py_index = code_index(&py, 0, 20).unwrap();
+    let py_names: Vec<&str> = py_index["files"][0]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(py_names, ["Worker", "outer_task", "inner_step"]);
+
+    let sliced = code_slice(&rs, Some("inner_helper"), None, None, 512).unwrap();
+    assert!(sliced["text"].as_str().unwrap().contains("日本語テスト"));
+
+    let grep = code_grep("target_token", dir.path(), None, 20, 8192).unwrap();
+    let files = grep["files"].as_array().unwrap();
+    let rs_hits = files.iter().find(|f| f["path"] == "nested.rs").unwrap()["matches"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rs_hits[0]["symbol"], "fn inner_helper");
+
+    let ts_hits = files.iter().find(|f| f["path"] == "nested.ts").unwrap()["matches"]
+        .as_array()
+        .unwrap();
+    assert_eq!(ts_hits[0]["symbol"], "method execute");
+
+    let py_hits = files.iter().find(|f| f["path"] == "nested.py").unwrap()["matches"]
+        .as_array()
+        .unwrap();
+    assert_eq!(py_hits[0]["symbol"], "fn inner_step");
+}
+
+#[test]
+fn slice_and_diff_respect_max_bytes_utf8_boundaries() {
+    let dir = tempdir().unwrap();
+    let path = fixture(&dir, "utf8.rs", "// 🚀日本語コメント\nfn run() {}\n");
+    for limit in [0, 1, 5, 7, 10, 13, 16] {
+        let sliced = code_slice(&path, None, Some(1), Some(2), limit).unwrap();
+        let text = sliced["text"].as_str().unwrap();
+        assert!(text.len() <= limit, "limit={limit}, text={text:?}");
+        assert!(!text.contains('\u{FFFD}'));
+    }
+
+    run_git(&dir, &["init", "-q"]);
+    fixture(&dir, "jp.txt", "変更前\n");
+    run_git(&dir, &["add", "jp.txt"]);
+    run_git(
+        &dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    fixture(&dir, "jp.txt", "変更後：日本語マルチバイト🚀テスト文字列\n");
+
+    let diff = code_diff(dir.path(), Some("HEAD"), Some("jp.txt"), 95).unwrap();
+    let hunks = diff["hunks"].as_str().unwrap();
+    assert!(hunks.len() <= 95);
+    assert_eq!(diff["truncated"], true);
+    assert!(!hunks.contains('\u{FFFD}'));
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_escape_across_index_grep_and_scoped_diff() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let secret = fixture(&outside, "secret.rs", "fn leaked_secret_marker() {}\n");
+
+    let ws_root = workspace.path().canonicalize().unwrap();
+    fixture(&workspace, "local.rs", "fn local_ok() {}\n");
+    let link_file = ws_root.join("escape.rs");
+    symlink(&secret, &link_file).unwrap();
+    symlink(outside.path(), ws_root.join("escape-dir")).unwrap();
+
+    // Direct code_index on a symlink file is rejected; directory index skips symlinked targets.
+    assert!(code_index(&link_file, 0, 20).is_err());
+    let idx = code_index(&ws_root, 4, 20).unwrap();
+    let indexed_paths: Vec<&str> = idx["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(indexed_paths, ["local.rs"]);
+
+    // code_grep must not traverse symlinks pointing outside the workspace.
+    let grep = code_grep("leaked_secret_marker", &ws_root, None, 20, 4096).unwrap();
+    assert_eq!(grep["hits"], 0);
+
+    // code_diff_scoped rejects both symlink escape paths and parent directory traversal.
+    run_git(&workspace, &["init", "-q"]);
+    assert!(code_diff_scoped(&ws_root, None, Some("escape.rs"), 1024, &ws_root).is_err());
+    assert!(code_diff_scoped(&ws_root, None, Some("../secret.rs"), 1024, &ws_root).is_err());
+}

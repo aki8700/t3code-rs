@@ -78,6 +78,8 @@ fn spawn_at(executable: &Path, config: Option<&Path>) -> io::Result<Child> {
     }
     #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
         let mut entries: Vec<PathBuf> = env::var_os("PATH")
             .map(|p| env::split_paths(&p).collect())
             .unwrap_or_default();
@@ -111,16 +113,29 @@ impl Drop for SpawnedDaemon {
             return;
         }
         // A child PID is not reused while the child is running or has yet to be reaped.
-        #[expect(unsafe_code, reason = "sends SIGTERM to unreaped child daemon PID")]
+        // Signal the entire process group first so grandchildren are cleaned up too.
+        let pid = self.0.id() as libc::pid_t;
+        #[expect(
+            unsafe_code,
+            reason = "sends SIGTERM to unreaped child daemon process group and PID"
+        )]
         unsafe {
-            libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM)
-        };
+            libc::kill(-pid, libc::SIGTERM);
+            libc::kill(pid, libc::SIGTERM);
+        }
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         while let Some(remaining) = remaining_time(deadline) {
             if !matches!(self.0.try_wait(), Ok(None)) {
                 return;
             }
             thread::sleep(remaining.min(POLL_INTERVAL));
+        }
+        #[expect(
+            unsafe_code,
+            reason = "sends SIGKILL to unreaped child daemon process group after timeout"
+        )]
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -385,5 +400,25 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn spawned_daemon_drop_reaps_child_process() {
+        use std::os::unix::process::CommandExt;
+
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let started = Instant::now();
+        drop(SpawnedDaemon(child));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        #[expect(unsafe_code, reason = "checks child process existence after drop")]
+        let kill_res = unsafe { libc::kill(pid, 0) };
+        assert_eq!(kill_res, -1);
     }
 }

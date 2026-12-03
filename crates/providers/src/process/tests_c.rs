@@ -282,7 +282,7 @@ printf '%s\n' '{"type":"control_cancel_request","request_id":"cli-req-1"}'
     let (tx, mut rx) = mpsc::unbounded_channel();
     let running = Arc::clone(&active);
     let binary = fixture.binary();
-    let task = tokio::spawn(async move {
+    let _task = tokio::spawn(async move {
         run_turn_with_idle_timeout(
             &running,
             run_id,

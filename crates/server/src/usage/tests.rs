@@ -591,3 +591,18 @@ async fn codex_thread_context_comes_from_session_file_not_stored_turn_totals() {
     assert_eq!(context["context_window"], 258_400);
     assert_eq!(context["compaction"]["recommended"], false);
 }
+
+#[test]
+fn corrupt_jsonl_negative_and_overflow_tokens_do_not_drop_or_overflow() {
+    let input = concat!(
+        "{not valid json\n",
+        "{\"timestamp\":\"2026-01-02T11:30:00Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet\",\"usage\":{\"input_tokens\":-42,\"output_tokens\":10,\"cache_read_input_tokens\":99999999999999999999999999}}}\n",
+        "{\"timestamp\":\"2026-01-02T11:31:00Z\",\"message\":{\"id\":\"m2\",\"model\":\"claude-sonnet\",\"usage\":{\"input_tokens\":18446744073709551615,\"output_tokens\":5}}}\n",
+    );
+    let samples = parse_transcript(input.as_bytes(), ProviderId::Claude).unwrap();
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0].tokens.input_tokens, 0);
+    assert_eq!(samples[0].tokens.output_tokens, 10);
+    assert_eq!(samples[0].tokens.cache_read_tokens, 0);
+    assert_eq!(samples[1].tokens.total(), u64::MAX);
+}

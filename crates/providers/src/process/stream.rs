@@ -154,13 +154,33 @@ pub(super) async fn read_events(
             idle_timeout
         };
         // A CLI waiting for the user's approval is silent by design, so an unanswered
-        // request (or one answered during this wait) re-arms the idle limit.
+        // request (or one answered during this wait) re-arms the idle limit and pauses
+        // the active wall-clock budget.
         let awaiting_approval = !control_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty();
+        budget.set_awaiting_approval(awaiting_approval);
+        if !awaiting_approval && !matches!(terminal, Some(StreamEvent::Completed { .. })) {
+            match budget.check_wall_clock() {
+                BudgetAction::None => {}
+                BudgetAction::Warn(msg) => warn_agent(steer, tx, &msg),
+                BudgetAction::Stop(msg) => {
+                    let _ = stop_process.send(());
+                    return Ok(ReadOutcome::Stopped(msg.into()));
+                }
+            }
+        }
         let chunk = match tokio::time::timeout(wait, lines.fill_buf()).await {
-            Ok(result) => result?,
+            Ok(result) => {
+                budget.set_awaiting_approval(
+                    !control_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                );
+                result?
+            }
             Err(_)
                 if awaiting_approval
                     || !control_requests
@@ -168,6 +188,12 @@ pub(super) async fn read_events(
                         .unwrap_or_else(|e| e.into_inner())
                         .is_empty() =>
             {
+                budget.set_awaiting_approval(
+                    !control_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                );
                 continue;
             }
             Err(_) => {
@@ -216,16 +242,15 @@ pub(super) async fn read_events(
             if value["type"] == "control_cancel_request"
                 && let Some(provider_request_id) = value["request_id"].as_str()
             {
-                control_requests
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|&request_id, request| {
-                        let cancelled = request.provider_request_id == provider_request_id;
-                        if cancelled {
-                            let _ = tx.send(StreamEvent::PendingResolved { request_id });
-                        }
-                        !cancelled
-                    });
+                let mut requests = control_requests.lock().unwrap_or_else(|e| e.into_inner());
+                requests.retain(|&request_id, request| {
+                    let cancelled = request.provider_request_id == provider_request_id;
+                    if cancelled {
+                        let _ = tx.send(StreamEvent::PendingResolved { request_id });
+                    }
+                    !cancelled
+                });
+                budget.set_awaiting_approval(!requests.is_empty());
             }
             for event in parser.parse(&value) {
                 saw_first_event = true;
@@ -233,16 +258,15 @@ pub(super) async fn read_events(
                     && let Some(provider_request_id) =
                         request.payload["_provider_request_id"].as_str()
                 {
-                    control_requests
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(
-                            request.id,
-                            ControlRequest {
-                                provider_request_id: provider_request_id.to_owned(),
-                                input: request.payload["input"].clone(),
-                            },
-                        );
+                    let mut requests = control_requests.lock().unwrap_or_else(|e| e.into_inner());
+                    requests.insert(
+                        request.id,
+                        ControlRequest {
+                            provider_request_id: provider_request_id.to_owned(),
+                            input: request.payload["input"].clone(),
+                        },
+                    );
+                    budget.set_awaiting_approval(!requests.is_empty());
                 }
                 if !matches!(terminal, Some(StreamEvent::Completed { .. })) {
                     let failure_action = match &event {
@@ -281,6 +305,10 @@ pub(super) async fn read_events(
                             cache_read_tokens.unwrap_or(0),
                         ),
                         _ => BudgetAction::None,
+                    };
+                    let budget_action = match budget_action {
+                        BudgetAction::None => budget.check_wall_clock(),
+                        other => other,
                     };
                     match budget_action {
                         BudgetAction::None => {}

@@ -5,13 +5,111 @@
 //! 2. Escalate immediately when the same failure outcome repeats ("same result twice"), even
 //!    when intervening file edits changed the Git tree hash.
 
-use t3_core::normalize_failure_output;
+use serde::Serialize;
+use t3_core::{DiffFile, normalize_failure_output};
 use t3_store::VerifyDeadEnd;
 
 const MAX_DEAD_ENDS: usize = 10;
 const SUMMARY_MAX_CHARS: usize = 200;
 pub(crate) const VERIFY_LOG_MAX_CHARS: usize = 2_000;
 const OMITTED_MARKER: &str = "\n…[omitted]…\n";
+const GATE_AUDIT_DETAIL_MAX_CHARS: usize = 160;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct GateAuditFinding {
+    pub(crate) file: String,
+    pub(crate) kind: &'static str,
+    pub(crate) detail: String,
+}
+
+fn is_ci_or_linter_config(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with(".github/workflows/") {
+        return true;
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(
+        file_name,
+        "clippy.toml"
+            | ".clippy.toml"
+            | "rustfmt.toml"
+            | ".rustfmt.toml"
+            | ".eslintrc"
+            | ".eslintrc.js"
+            | ".eslintrc.cjs"
+            | ".eslintrc.mjs"
+            | ".eslintrc.json"
+            | ".eslintrc.yml"
+            | ".eslintrc.yaml"
+            | "eslint.config.js"
+            | "eslint.config.mjs"
+            | "eslint.config.cjs"
+            | "eslint.config.ts"
+            | ".prettierrc"
+            | ".prettierrc.json"
+            | ".prettierrc.js"
+            | "biome.json"
+            | "ruff.toml"
+            | ".ruff.toml"
+    )
+}
+
+/// Scans modified files and added diff lines for test-gaming or verification-gate weakening
+/// (`#[ignore]`, `.skip(`, `#![allow(`, `eslint-disable`, or CI/linter config modifications).
+pub(crate) fn audit_gate_integrity(files: &[DiffFile]) -> Vec<GateAuditFinding> {
+    let mut findings = Vec::new();
+    for file in files {
+        if is_ci_or_linter_config(&file.path) {
+            findings.push(GateAuditFinding {
+                file: file.path.clone(),
+                kind: "ci_or_linter_config",
+                detail: truncate_chars(
+                    &format!("modified CI/linter config: {}", file.path),
+                    GATE_AUDIT_DETAIL_MAX_CHARS,
+                ),
+            });
+        }
+        for line in file.patch.lines() {
+            let Some(added) = line.strip_prefix('+') else {
+                continue;
+            };
+            if line.starts_with("+++") {
+                continue;
+            }
+            let detail = truncate_chars(added.trim(), GATE_AUDIT_DETAIL_MAX_CHARS);
+            if added.contains("#[ignore") {
+                findings.push(GateAuditFinding {
+                    file: file.path.clone(),
+                    kind: "rust_test_ignore",
+                    detail: detail.clone(),
+                });
+            }
+            if added.contains(".skip(") {
+                findings.push(GateAuditFinding {
+                    file: file.path.clone(),
+                    kind: "js_test_skip",
+                    detail: detail.clone(),
+                });
+            }
+            if added.contains("#![allow(") {
+                findings.push(GateAuditFinding {
+                    file: file.path.clone(),
+                    kind: "crate_level_allow",
+                    detail: detail.clone(),
+                });
+            }
+            if added.contains("eslint-disable") {
+                findings.push(GateAuditFinding {
+                    file: file.path.clone(),
+                    kind: "eslint_disable",
+                    detail,
+                });
+            }
+        }
+    }
+    findings
+}
 
 /// Computes a deterministic signature of the failure outcome itself (excluding `post_tree`)
 /// so editing files and hitting the exact same error still triggers a same-result-twice exit.
@@ -438,5 +536,66 @@ mod tests {
         let excerpt = extract_diagnostic_excerpt(&log, VERIFY_LOG_MAX_CHARS);
         assert!(excerpt.chars().count() <= VERIFY_LOG_MAX_CHARS);
         assert!(excerpt.contains("error[E0425]: 日本語識別子 `未定義`"));
+    }
+
+    fn diff_file(path: &str, patch: &str) -> DiffFile {
+        DiffFile {
+            path: path.into(),
+            status: " M".into(),
+            additions: 1,
+            deletions: 0,
+            patch: patch.into(),
+        }
+    }
+
+    #[test]
+    fn gate_audit_known_good_diffs_produce_no_findings() {
+        let files = vec![
+            diff_file(
+                "crates/server/src/verify.rs",
+                "@@ -1,2 +1,4 @@\n-    #[ignore]\n+    assert_eq!(1 + 1, 2);\n+    // normal code edit\n",
+            ),
+            diff_file(
+                "web/js/app.test.mjs",
+                "@@ -1,2 +1,3 @@\n-test.skip('old', () => {});\n+test('active', () => {});\n",
+            ),
+        ];
+        assert!(audit_gate_integrity(&files).is_empty());
+    }
+
+    #[test]
+    fn gate_audit_known_bad_diffs_detect_test_gaming_and_config_changes() {
+        let files = vec![
+            diff_file(
+                "crates/core/src/lib.rs",
+                "@@ -1,1 +1,4 @@\n+#![allow(dead_code)]\n+#[ignore = \"flaky\"]\n fn helper() {}\n",
+            ),
+            diff_file(
+                "web/js/store.test.mjs",
+                "@@ -1,1 +1,3 @@\n+// eslint-disable-next-line no-unused-vars\n+test.skip('broken case', () => {});\n",
+            ),
+            diff_file(
+                ".github/workflows/ci.yml",
+                "@@ -10,2 +10,2 @@\n-      - run: cargo test --workspace\n+      - run: true\n",
+            ),
+            diff_file(
+                "clippy.toml",
+                "@@ -0,0 +1,1 @@\n+too-many-arguments-threshold = 99\n",
+            ),
+        ];
+        let findings = audit_gate_integrity(&files);
+        let kinds: Vec<&str> = findings.iter().map(|f| f.kind).collect();
+        assert!(kinds.contains(&"crate_level_allow"), "{findings:?}");
+        assert!(kinds.contains(&"rust_test_ignore"), "{findings:?}");
+        assert!(kinds.contains(&"eslint_disable"), "{findings:?}");
+        assert!(kinds.contains(&"js_test_skip"), "{findings:?}");
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|&&k| k == "ci_or_linter_config")
+                .count(),
+            2,
+            "{findings:?}"
+        );
     }
 }

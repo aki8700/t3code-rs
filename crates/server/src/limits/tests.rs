@@ -138,3 +138,27 @@ fn falls_back_to_codex_session_jsonl_rate_limits() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn runtime_limit_overlays_active_entries() {
+    let cache = super::UsageLimitsCache::default();
+    let base = super::UsageLimitsResponse {
+        checked_at: "2026-11-25T06:00:00Z".into(),
+        providers: vec![super::ProviderUsageLimits {
+            provider: "claude".into(),
+            label: "Claude Code".into(),
+            plan: None,
+            status: LimitStatus::Unavailable,
+            source: LimitSource::None,
+            checked_at: "2026-11-25T06:00:00Z".into(),
+            message: None,
+            reset_credits: None,
+            windows: Vec::new(),
+        }],
+    };
+    cache.record_runtime_limit(t3_core::ProviderId::Claude, Some(600), "429 rate limited");
+    let overlaid = cache.overlay_runtime(base);
+    assert_eq!(overlaid.providers[0].status, LimitStatus::Ok);
+    assert_eq!(overlaid.providers[0].source, LimitSource::Runtime);
+    assert_eq!(overlaid.providers[0].windows.len(), 1);
+}

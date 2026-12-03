@@ -13,7 +13,7 @@ async fn streaming_providers_keep_stdin_open_for_steering_then_close_it() {
     let fixture = Fixture::new(
         r#"
 check_privacy() {
-    [ "$DO_NOT_TRACK:$AGY_DISABLE_TELEMETRY:$DISABLE_TELEMETRY:$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = '1:1:1:1' ]
+    [ "$DO_NOT_TRACK:$DISABLE_TELEMETRY:$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = '1:1:1' ]
     [ "$T3CODE_TELEMETRY_ENABLED" = false ]
     [ "$T3CODE_OTEL_SDK_DISABLED" = true ]
 }

@@ -2,7 +2,7 @@
 import {
   $, $$, h, ls, iconEl, ibtn,
   fmtDur, fmtBytes, oneLine, isCoarse, isNarrow, compactPath,
-  cleanTitle, toast, copyText, provLabel, provDot, MODE_LABEL, MODE_HINT, isBusy, THEMES,
+  cleanTitle, toast, provLabel, provDot, MODE_LABEL, MODE_HINT, isBusy, THEMES,
 } from './util.js';
 import {
   allCommands, GROUP_LABEL, parseShellInput, parseSlashInput, findCommand,
@@ -72,7 +72,6 @@ export function createComposerShell({
   const elIcon = ui.iconEl || iconEl;
   const elIbtn = ui.ibtn || ibtn;
   const showToast = ui.toast || toast;
-  const copy = ui.copyText || copyText;
   const dot = ui.provDot || provDot;
   const pLabel = ui.provLabel || provLabel;
   const narrowFn = ui.isNarrow || isNarrow;
@@ -401,43 +400,19 @@ export function createComposerShell({
     hideCommandPalette();
     autosize();
     syncSendEnabled();
-    const label = oneLine(cmd, 56);
     const streamPath = t ? `/api/threads/${t.id}/exec/stream` : `/api/projects/${project.id}/exec/stream`;
     let res;
     try {
       res = await api(streamPath, { method: 'POST', json: { command: cmd } });
+      if (!res?.exec_id) throw new Error('ストリーミング実行 ID を取得できませんでした');
     } catch (e) {
-      if (e.status === 404 || e.status === 405) { await runShellCommandSync(t, project, cmd, label); return; }
       input.value = `!${cmd}`;
       autosize();
       showToast(`コマンド実行に失敗: ${e.message}`, 'err', 6000);
       return;
     }
-    const execId = res?.exec_id;
-    if (!execId) { await runShellCommandSync(t, project, cmd, label); return; }
-    shellStartCard({ execId, threadId: t?.id || null, command: res.command || cmd, cwd: res.cwd || '' });
+    shellStartCard({ execId: res.exec_id, threadId: t?.id || null, command: res.command || cmd, cwd: res.cwd || '' });
     if (!coarseFn() && !q('dialog[open]')) ta().focus();
-  }
-
-  async function runShellCommandSync(t, project, cmd, label) {
-    try {
-      if (t) {
-        const res = await api(`/api/threads/${t.id}/exec`, { method: 'POST', json: { command: cmd } });
-        loadDetailSoon();
-        refreshDiffSoon();
-        if (res.timed_out) showToast(`タイムアウトしました: $ ${label}`, 'warn', 5000);
-        else if (res.exit_code !== 0) showToast(`exit ${res.exit_code}: $ ${label}`, 'warn', 4000);
-        else showToast(`完了 (${fmtDur(res.duration_ms)}): $ ${label}`, 'ok', 2200);
-      } else {
-        const res = await api(`/api/projects/${project.id}/exec`, { method: 'POST', json: { command: cmd } });
-        shellResultDialog(res);
-      }
-    } catch (e) {
-      const input = ta();
-      input.value = `!${cmd}`;
-      autosize();
-      showToast(`コマンド実行に失敗: ${e.message}`, 'err', 6000);
-    }
   }
 
   function shellStartCard({ execId, threadId, command, cwd }) {
@@ -502,36 +477,6 @@ export function createComposerShell({
       onclick: () => s.el.remove(),
     }));
     if (S.stick) scrollBottom();
-  }
-
-  function shellResultDialog(res) {
-    const out = [res.stdout, res.stderr].filter(Boolean).join(res.stdout && !res.stdout.endsWith('\n') ? '\n' : '');
-    const bad = res.timed_out || (res.exit_code != null && res.exit_code !== 0);
-    openModal('シェル実行結果', (body, close) => {
-      const badges = [
-        res.timed_out ? badge('timeout', 'bad') : badge(`exit ${res.exit_code ?? '?'}`, bad ? 'bad' : 'good'),
-        badge(fmtDur(res.duration_ms)),
-        res.truncated ? badge('一部省略', 'warn') : null,
-      ].filter(Boolean);
-      body.append(
-        elH('div', { class: 'shell-res' },
-          elH('div', { class: 'shell-res-meta' },
-            elH('code', { class: 'shell-res-cmd', text: `$ ${res.command}` }),
-            elH('div', { class: 'shell-res-badges' }, badges)),
-          elH('div', { class: 'muted mono shell-res-cwd', text: res.cwd }),
-          out ? outputBlock(out) : elH('div', { class: 'muted', text: '出力はありません' }),
-          elH('div', { class: 'actions' },
-            elH('button', { type: 'button', class: 'btn sm', text: '出力をコピー', onclick: () => copy(out || `$ ${res.command}`, 'コピーしました') }),
-            elH('button', {
-              type: 'button', class: 'btn sm primary', text: 'この出力を AI に渡す',
-              onclick: () => {
-                close();
-                const snippet = `コマンド実行結果:\n\`\`\`sh\n$ ${res.command}\n${(out || '(出力なし)').slice(0, 6000)}\n\`\`\`\n\n`;
-                ta().value = snippet;
-                autosize(); syncSendEnabled(); ta().focus();
-              },
-            }))));
-    }, { cls: 'wide' });
   }
 
   function commandHelpDialog() {

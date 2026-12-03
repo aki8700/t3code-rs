@@ -3,6 +3,7 @@
 mod attachments;
 mod auth;
 mod common;
+mod contract;
 mod exec;
 mod lifecycle;
 mod projects;

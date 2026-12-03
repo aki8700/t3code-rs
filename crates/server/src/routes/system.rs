@@ -1,4 +1,4 @@
-use super::ApiResult;
+use super::{ApiResult, clamp_page_limit};
 use crate::{ServerState, VERSION, audit_privacy, ws};
 use axum::{
     Extension, Json, Router,
@@ -117,7 +117,7 @@ async fn search(
     Ok(Json(
         state
             .store
-            .search_fts(&query.q, query.limit.unwrap_or(30).min(200))
+            .search_fts(&query.q, clamp_page_limit(query.limit, 30))
             .await?,
     ))
 }

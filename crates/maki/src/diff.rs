@@ -325,23 +325,58 @@ fn disabled_filters(mut git: Command) -> Result<Vec<String>, String> {
 
 fn git_text(command: &mut Command, limit: usize) -> Result<(String, bool), String> {
     let mut bytes = Vec::new();
-    let read_limit = limit + 4;
+    let read_limit = limit.saturating_add(4);
     let mut truncated = false;
     run(command, |chunk| {
-        let count = chunk.len().min(read_limit - bytes.len());
+        let count = chunk.len().min(read_limit.saturating_sub(bytes.len()));
         bytes.extend_from_slice(&chunk[..count]);
         truncated |= count < chunk.len();
     })?;
-    let text = String::from_utf8_lossy(&bytes);
+    let clean = if truncated {
+        trim_incomplete_utf8_tail(&bytes)
+    } else {
+        &bytes
+    };
+    let text = String::from_utf8_lossy(clean);
     truncated |= text.len() > limit;
     Ok((utf8_prefix(&text, limit).to_owned(), truncated))
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = bytes[i];
+        if (b & 0xC0) != 0x80 {
+            let expected = if b < 0x80 {
+                1
+            } else if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                return bytes;
+            };
+            return if len - i < expected {
+                &bytes[..i]
+            } else {
+                bytes
+            };
+        }
+    }
+    bytes
 }
 
 fn run(command: &mut Command, mut consume: impl FnMut(&[u8])) -> Result<(), String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("could not run Git: {error}"))?;
-    let mut stdout = child.stdout.take().expect("Git stdout is piped");
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Git stdout is not piped".to_owned())?;
     let mut buf = [0; 8192];
     let mut result = Ok(());
     loop {
