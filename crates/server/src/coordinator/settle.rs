@@ -37,6 +37,7 @@ pub(super) struct SettleInput<'a> {
     pub(super) verify_max_auto_fixes: u8,
     pub(super) verify_failure: Option<VerifyFailure>,
     pub(super) verify_failed_error: Option<String>,
+    pub(super) gate_audit_findings: Vec<crate::verify::GateAuditFinding>,
     pub(super) fallback_attempts: u8,
     pub(super) fallback_candidate: Option<(ModelSelection, u8)>,
 }
@@ -244,6 +245,39 @@ pub(super) fn decide_terminal(input: SettleInput<'_>) -> SettleDecision {
         ));
     }
 
+    if !input.gate_audit_findings.is_empty() {
+        let escalated = input.verify_fix_depth > 0;
+        let count = input.gate_audit_findings.len();
+        let notice = if escalated {
+            format!(
+                "gate_audit: 自動修正（depth {}）中に検証ゲート弱体化の疑いを {count} 件検出したためエスカレーションします",
+                input.verify_fix_depth
+            )
+        } else {
+            format!("gate_audit: 検証ゲート整合性の懸念を {count} 件検出しました")
+        };
+        notices.push(SettleNotice {
+            summary: notice.clone(),
+            payload: json!({
+                "type": "gate_audit",
+                "message": notice,
+                "verify_fix_depth": input.verify_fix_depth,
+                "escalated": escalated,
+                "findings": input.gate_audit_findings,
+            }),
+        });
+        if escalated {
+            scheduled_auto_followup = None;
+            verify_passed = false;
+            status = RunStatus::Failed;
+            error = Some(format!(
+                "gate_audit escalated during verify auto-fix (depth {}): detected {count} integrity finding(s)",
+                input.verify_fix_depth
+            ));
+            error_class = Some(FailureClass::HarnessError);
+        }
+    }
+
     SettleDecision {
         status,
         error,
@@ -291,6 +325,7 @@ mod tests {
             verify_max_auto_fixes: 3,
             verify_failure: None,
             verify_failed_error: None,
+            gate_audit_findings: Vec::new(),
             fallback_attempts: 0,
             fallback_candidate: None,
         }
@@ -424,5 +459,39 @@ mod tests {
             Some(&(RunStatus::Failed, Some("other".into()))),
             Some(FailureClass::HarnessError)
         ));
+    }
+
+    #[test]
+    fn gate_audit_records_notice_on_initial_turn_and_escalates_during_verify_fix() {
+        let sel = selection(ProviderId::Mock, "mock");
+        let finding = crate::verify::GateAuditFinding {
+            file: "crates/core/src/lib.rs".into(),
+            kind: "rust_test_ignore",
+            detail: "#[ignore]".into(),
+        };
+
+        // Initial turn (verify_fix_depth == 0): records gate_audit notice without failing.
+        let mut initial = base_input(&sel, &[]);
+        initial.verify_fix_depth = 0;
+        initial.gate_audit_findings = vec![finding.clone()];
+        let initial_decision = decide_terminal(initial);
+        assert_eq!(initial_decision.status, RunStatus::Completed);
+        assert!(initial_decision.verify_passed);
+        assert_eq!(initial_decision.notices.len(), 1);
+        assert_eq!(initial_decision.notices[0].payload["type"], "gate_audit");
+        assert_eq!(initial_decision.notices[0].payload["escalated"], false);
+
+        // During verify auto-fix (verify_fix_depth > 0): escalates to RunStatus::Failed.
+        let mut fix_turn = base_input(&sel, &[]);
+        fix_turn.verify_fix_depth = 1;
+        fix_turn.gate_audit_findings = vec![finding];
+        let fix_decision = decide_terminal(fix_turn);
+        assert_eq!(fix_decision.status, RunStatus::Failed);
+        assert_eq!(fix_decision.error_class, Some(FailureClass::HarnessError));
+        assert!(!fix_decision.verify_passed);
+        assert!(fix_decision.scheduled_auto_followup.is_none());
+        assert_eq!(fix_decision.notices.len(), 1);
+        assert_eq!(fix_decision.notices[0].payload["type"], "gate_audit");
+        assert_eq!(fix_decision.notices[0].payload["escalated"], true);
     }
 }
