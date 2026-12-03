@@ -2,6 +2,7 @@ mod execute;
 mod locks;
 mod queue;
 mod quota_resume;
+pub(crate) mod scheduler;
 mod settle;
 mod start;
 mod state;
@@ -11,7 +12,7 @@ use crate::provider_hold::{ProviderHold, ProviderHolds, limited_until, model_sco
 use crate::swarm::{SwarmTurn, is_swarm_command};
 use chrono::Utc;
 use locks::KeyedLocks;
-pub(crate) use locks::{BoardGuard, ThreadGuard};
+pub(crate) use locks::ThreadGuard;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -36,16 +37,6 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct RunCoordinator(pub(crate) Arc<Coordinator>);
 
-/// The token columns of one `runs` row.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RunTokens {
-    pub input: Option<u64>,
-    pub output: Option<u64>,
-    pub cache_read: Option<u64>,
-    pub cache_creation: Option<u64>,
-    pub reasoning: Option<u64>,
-}
-
 pub(crate) struct Coordinator {
     pub(crate) cfg: ServerConfig,
     pub(crate) settings: crate::settings::SettingsStore,
@@ -67,6 +58,7 @@ pub(crate) struct Coordinator {
     tokens: McpTokens,
     limits: Arc<crate::limits::UsageLimitsCache>,
     pub(crate) holds: ProviderHolds,
+    pub(crate) scheduler: scheduler::WakeScheduler,
     quota_timers: quota_resume::Timers,
     user_runs: StdMutex<HashSet<Uuid>>,
     queued_tickets: StdMutex<HashMap<Uuid, watch::Sender<bool>>>,
@@ -94,7 +86,7 @@ impl ThreadStatusDeduper {
     }
 }
 
-pub(crate) const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
+const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LiveContextUsage {
@@ -259,6 +251,7 @@ impl RunCoordinator {
             tokens,
             limits,
             holds: ProviderHolds::default(),
+            scheduler: scheduler::WakeScheduler::new(store.clone()),
             quota_timers: Default::default(),
             user_runs: StdMutex::default(),
             queued_tickets: StdMutex::default(),
@@ -278,6 +271,21 @@ impl RunCoordinator {
     }
 
     /// Points the pre-resume session check and the Codex usage reads at another home directory.
+    pub(crate) fn spawn_wake_scheduler(&self) -> tokio::task::JoinHandle<()> {
+        let coord = self.clone();
+        self.0.scheduler.clone().spawn(move |tick| {
+            let coord = coord.clone();
+            async move {
+                if tick.expired_holds > 0 {
+                    let _ = coord.resume_queued_runs().await;
+                }
+                for thread_id in tick.due_threads {
+                    let _ = coord.dispatch_next_queued(thread_id).await;
+                }
+            }
+        })
+    }
+
     pub fn set_session_home(&self, home: Option<std::path::PathBuf>) {
         *self
             .0
@@ -368,24 +376,11 @@ struct RunningTurn {
     verify_dead_ends: Vec<VerifyDeadEnd>,
     fallback_attempts: u8,
     mcp_token: Option<RunMcpToken>,
-    harness_kind: HarnessKind,
     swarm: Option<SwarmTurn>,
     workspace_dir: std::path::PathBuf,
     verify_command: Option<String>,
     compacting: Arc<AtomicBool>,
     pre_turn_compact: Option<AutoCompactPlan>,
-}
-
-pub(super) fn should_inject_mcp(
-    driver_supports_mcp: bool,
-    harness_kind: HarnessKind,
-    is_swarm: bool,
-) -> bool {
-    driver_supports_mcp && (harness_kind != HarnessKind::Freehand || is_swarm)
-}
-
-pub(super) fn should_run_verify_loop(harness_kind: HarnessKind) -> bool {
-    harness_kind != HarnessKind::Freehand
 }
 
 fn redact_secrets(text: &str) -> String {
@@ -518,16 +513,8 @@ mod output_tail_tests {
         .expect("verify shell should run");
         let tail = redact_and_tail(&out.stdout, 4_000);
         let summary = crate::verify::summarize_failure("verify", Some(1), false, &tail);
-        let prompt = crate::verify::build_fix_prompt(&crate::verify::FixPromptContext {
-            command: "verify",
-            exit_code: Some(1),
-            timed_out: false,
-            summary: &summary,
-            redacted_tail: &tail,
-            next_attempt: 1,
-            max_attempts: 3,
-            dead_ends: &[],
-        });
+        let prompt =
+            crate::verify::build_fix_prompt("verify", Some(1), false, &summary, &tail, 1, 3, &[]);
 
         assert!(prompt.contains("VERIFY_FINAL_LINE_MARKER"));
         assert!(summary.contains("VERIFY_FINAL_LINE_MARKER"));
@@ -549,17 +536,5 @@ mod output_tail_tests {
         assert!(deduper.should_emit(t1, ThreadStatus::Idle));
         assert!(!deduper.should_emit(t1, ThreadStatus::Idle));
         assert!(deduper.should_emit(t1, ThreadStatus::Running));
-    }
-
-    #[test]
-    fn freehand_skips_mcp_on_non_swarm_and_skips_verify_loop() {
-        assert!(!should_inject_mcp(true, HarnessKind::Freehand, false));
-        assert!(should_inject_mcp(true, HarnessKind::Freehand, true));
-        assert!(should_inject_mcp(true, HarnessKind::Standard, false));
-        assert!(should_inject_mcp(true, HarnessKind::Standard, true));
-        assert!(!should_inject_mcp(false, HarnessKind::Standard, true));
-
-        assert!(!should_run_verify_loop(HarnessKind::Freehand));
-        assert!(should_run_verify_loop(HarnessKind::Standard));
     }
 }

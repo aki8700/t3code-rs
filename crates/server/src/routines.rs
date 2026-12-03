@@ -2,16 +2,13 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, RwLock},
 };
-use t3_core::{
-    CoreError, CoreResult, Project, ServerConfig, Thread, ThreadStatus, create_private_dir,
-};
-use tracing::warn;
+use t3_core::{CoreError, CoreResult, Project, RoutineRunRecord, Thread, ThreadStatus};
+use t3_store::SqliteStore;
 use uuid::Uuid;
 
 const REFLECT_DUE_THREADS: usize = 3;
@@ -56,17 +53,53 @@ struct SkillMark {
 #[derive(Clone)]
 pub(crate) struct RoutineStore {
     inner: Arc<RwLock<RoutineState>>,
-    persist_path: PathBuf,
+    store: SqliteStore,
 }
 
 impl RoutineStore {
-    pub(crate) fn load_or_init(cfg: &ServerConfig) -> Self {
-        let persist_path = cfg.data_dir.join("routines.json");
-        let state = read_persisted_state(&persist_path).unwrap_or_default();
+    pub(crate) fn new(store: SqliteStore) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(state)),
-            persist_path,
+            inner: Arc::new(RwLock::new(RoutineState::default())),
+            store,
         }
+    }
+
+    pub(crate) async fn hydrate_from_db(&self) -> CoreResult<()> {
+        let rows = self.store.list_routine_runs(None, 500).await?;
+        let mut state = RoutineState::default();
+        // Rows are ordered newest-first; apply oldest-first so latest mark wins.
+        for row in rows.into_iter().rev() {
+            let at = row.completed_at.unwrap_or(row.started_at);
+            if row.routine_id == "reflect" {
+                state.reflect_last_at = Some(at);
+            } else if row.routine_id == "correct" {
+                state.correct_last_at = Some(at);
+                if row.summary.is_some() {
+                    state.correct_last_report = row.summary;
+                }
+            } else if let Some(key) = row.routine_id.strip_prefix("verify:") {
+                state.verify.insert(
+                    key.to_owned(),
+                    SkillMark {
+                        last_at: at,
+                        commit: row.summary,
+                    },
+                );
+            } else if let Some(key) = row.routine_id.strip_prefix("formal:") {
+                state.formal.insert(
+                    key.to_owned(),
+                    SkillMark {
+                        last_at: at,
+                        commit: row.summary,
+                    },
+                );
+            }
+        }
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        Ok(())
     }
 
     fn snapshot(&self) -> RoutineState {
@@ -76,17 +109,23 @@ impl RoutineStore {
             .clone()
     }
 
-    fn update<F>(&self, mutate: F) -> CoreResult<RoutineState>
+    async fn record_and_update<F>(
+        &self,
+        records: Vec<RoutineRunRecord>,
+        mutate: F,
+    ) -> CoreResult<RoutineState>
     where
         F: FnOnce(&mut RoutineState),
     {
+        for record in records {
+            self.store.insert_routine_run(record).await?;
+        }
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut next = guard.clone();
         mutate(&mut next);
-        write_persisted_state(&self.persist_path, &next)?;
         *guard = next.clone();
         Ok(next)
     }
@@ -149,6 +188,7 @@ pub(crate) async fn evaluate_routines(
     threads: Vec<Thread>,
     home: Option<PathBuf>,
 ) -> RoutinesReport {
+    let _ = routine_store.hydrate_from_db().await;
     let state = routine_store.snapshot();
     tokio::task::spawn_blocking(move || evaluate_sync(&state, &projects, &threads, home.as_deref()))
         .await
@@ -215,40 +255,84 @@ pub(crate) async fn mark_routine(
     .await
     .map_err(|e| CoreError::Internal(format!("routine mark worker failed: {e}")))?;
 
-    let state = routine_store.update(|st| match kind.as_str() {
-        "reflect" => {
-            st.reflect_last_at = Some(now);
-        }
-        "correct" => {
-            st.correct_last_at = Some(now);
-            if let Some(id) = resolved_report {
-                st.correct_last_report = Some(id);
-            }
-        }
-        "verify" => {
-            for (key, commit) in resolved_targets {
-                st.verify.insert(
-                    key,
-                    SkillMark {
-                        last_at: now,
-                        commit,
-                    },
-                );
-            }
-        }
-        "formal" => {
-            for (key, commit) in resolved_targets {
-                st.formal.insert(
-                    key,
-                    SkillMark {
-                        last_at: now,
-                        commit,
-                    },
-                );
+    let mut records = Vec::new();
+    match kind.as_str() {
+        "reflect" => records.push(RoutineRunRecord {
+            id: Uuid::new_v4(),
+            routine_id: "reflect".into(),
+            trigger_source: "manual".into(),
+            status: "completed".into(),
+            thread_id: None,
+            summary: None,
+            error: None,
+            started_at: now,
+            completed_at: Some(now),
+        }),
+        "correct" => records.push(RoutineRunRecord {
+            id: Uuid::new_v4(),
+            routine_id: "correct".into(),
+            trigger_source: "manual".into(),
+            status: "completed".into(),
+            thread_id: None,
+            summary: resolved_report.clone(),
+            error: None,
+            started_at: now,
+            completed_at: Some(now),
+        }),
+        "verify" | "formal" => {
+            for (key, commit) in &resolved_targets {
+                records.push(RoutineRunRecord {
+                    id: Uuid::new_v4(),
+                    routine_id: format!("{kind}:{key}"),
+                    trigger_source: "manual".into(),
+                    status: "completed".into(),
+                    thread_id: None,
+                    summary: commit.clone(),
+                    error: None,
+                    started_at: now,
+                    completed_at: Some(now),
+                });
             }
         }
         _ => {}
-    })?;
+    }
+
+    let state = routine_store
+        .record_and_update(records, |st| match kind.as_str() {
+            "reflect" => {
+                st.reflect_last_at = Some(now);
+            }
+            "correct" => {
+                st.correct_last_at = Some(now);
+                if let Some(id) = resolved_report {
+                    st.correct_last_report = Some(id);
+                }
+            }
+            "verify" => {
+                for (key, commit) in resolved_targets {
+                    st.verify.insert(
+                        key,
+                        SkillMark {
+                            last_at: now,
+                            commit,
+                        },
+                    );
+                }
+            }
+            "formal" => {
+                for (key, commit) in resolved_targets {
+                    st.formal.insert(
+                        key,
+                        SkillMark {
+                            last_at: now,
+                            commit,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        })
+        .await?;
 
     Ok(tokio::task::spawn_blocking(move || {
         evaluate_sync(&state, &projects, &threads, home.as_deref())
@@ -681,45 +765,6 @@ fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn read_persisted_state(path: &Path) -> Option<RoutineState> {
-    let raw = fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<RoutineState>(&raw) {
-        Ok(state) => Some(state),
-        Err(err) => {
-            warn!(path = %path.display(), error = %err, "ignoring invalid persisted routines.json");
-            None
-        }
-    }
-}
-
-fn write_persisted_state(path: &Path, state: &RoutineState) -> CoreResult<()> {
-    if let Some(parent) = path.parent() {
-        create_private_dir(parent).map_err(|e| CoreError::Storage(e.to_string()))?;
-    }
-    let body = serde_json::to_vec_pretty(state)
-        .map_err(|e| CoreError::Internal(format!("serialize routines state: {e}")))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-    file.write_all(&body)
-        .and_then(|_| file.write_all(b"\n"))
-        .and_then(|_| file.sync_all())
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        CoreError::Storage(e.to_string())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,24 +882,49 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn persists_state_across_reload() {
-        let dir = std::env::temp_dir().join(format!("t3-routines-persist-{}", Uuid::new_v4()));
-        let path = dir.join("routines.json");
-        let store = RoutineStore {
-            inner: Arc::new(RwLock::new(RoutineState::default())),
-            persist_path: path.clone(),
-        };
+    #[tokio::test]
+    async fn persists_state_in_sqlite_across_reload() {
+        let db = SqliteStore::open_in_memory(t3_core::StorageConfig::default()).unwrap();
+        let store = RoutineStore::new(db.clone());
+        let now = Utc::now();
         store
-            .update(|st| {
-                st.correct_last_report = Some("2026-W48".into());
-                st.reflect_last_at = Some(Utc::now());
-            })
+            .record_and_update(
+                vec![
+                    RoutineRunRecord {
+                        id: Uuid::new_v4(),
+                        routine_id: "correct".into(),
+                        trigger_source: "manual".into(),
+                        status: "completed".into(),
+                        thread_id: None,
+                        summary: Some("2026-W48".into()),
+                        error: None,
+                        started_at: now,
+                        completed_at: Some(now),
+                    },
+                    RoutineRunRecord {
+                        id: Uuid::new_v4(),
+                        routine_id: "reflect".into(),
+                        trigger_source: "manual".into(),
+                        status: "completed".into(),
+                        thread_id: None,
+                        summary: None,
+                        error: None,
+                        started_at: now,
+                        completed_at: Some(now),
+                    },
+                ],
+                |st| {
+                    st.correct_last_report = Some("2026-W48".into());
+                    st.reflect_last_at = Some(now);
+                },
+            )
+            .await
             .unwrap();
-        let reloaded = read_persisted_state(&path).unwrap();
-        assert_eq!(reloaded.correct_last_report.as_deref(), Some("2026-W48"));
-        assert!(reloaded.reflect_last_at.is_some());
-        let _ = fs::remove_dir_all(&dir);
+        let reloaded = RoutineStore::new(db);
+        reloaded.hydrate_from_db().await.unwrap();
+        let snap = reloaded.snapshot();
+        assert_eq!(snap.correct_last_report.as_deref(), Some("2026-W48"));
+        assert!(snap.reflect_last_at.is_some());
     }
 
     #[tokio::test]
@@ -865,9 +935,9 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("t3-routines-http-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let cfg = ServerConfig {
+        let cfg = t3_core::ServerConfig {
             data_dir: dir.clone(),
-            ..ServerConfig::default()
+            ..t3_core::ServerConfig::default()
         };
         let state = crate::ServerState::new(cfg.clone(), "http://127.0.0.1:0".into()).unwrap();
         let app = crate::router(state);
@@ -930,8 +1000,11 @@ mod tests {
             .unwrap();
         assert!(reflect["last_at"].is_string());
 
-        // 4. Reload RoutineStore from same data_dir and verify persistence
-        let reloaded = RoutineStore::load_or_init(&cfg);
+        // 4. Reload RoutineStore from same SQLite DB and verify persistence (no routines.json)
+        assert!(!dir.join("routines.json").exists());
+        let reopened_db = SqliteStore::open(cfg.db_path(), cfg.storage.clone()).unwrap();
+        let reloaded = RoutineStore::new(reopened_db);
+        reloaded.hydrate_from_db().await.unwrap();
         assert!(reloaded.snapshot().reflect_last_at.is_some());
 
         let _ = fs::remove_dir_all(&dir);

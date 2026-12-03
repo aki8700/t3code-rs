@@ -96,7 +96,7 @@ pub(crate) fn can_omit_mcp_fallback(
             RuntimeMode::FullAccess | RuntimeMode::AutoAcceptEdits
         ),
         ProviderId::Codex | ProviderId::OpenCode => runtime_mode == RuntimeMode::FullAccess,
-        ProviderId::GeminiApp | ProviderId::Mock | ProviderId::Unknown(_) => false,
+        ProviderId::GeminiApp | ProviderId::Mock => false,
     }
 }
 

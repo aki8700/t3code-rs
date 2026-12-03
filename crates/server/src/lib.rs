@@ -46,6 +46,14 @@ pub use t3_store::orchestration_stats;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct ServerState {
     pub coordinator: RunCoordinator,
@@ -61,6 +69,7 @@ pub struct ServerState {
     mcp: Arc<McpServer<RunCoordinator>>,
     daemon_lock: Arc<DaemonLock>,
     task_board_cache: routes::TaskBoardSnapshotCache,
+    _wake_scheduler: Option<Arc<AbortOnDrop>>,
 }
 
 impl ServerState {
@@ -76,8 +85,8 @@ impl ServerState {
         let daemon_lock = Arc::new(acquire_daemon_lock(&config.data_dir)?);
         let store = SqliteStore::open(config.db_path(), config.storage.clone())?;
         let recovered = store.recover_interrupted_runs()?;
-        let settings = settings::SettingsStore::load_or_init(&config);
-        let routines = routines::RoutineStore::load_or_init(&config);
+        let settings = settings::SettingsStore::load_or_init(&config)?;
+        let routines = routines::RoutineStore::new(store.clone());
         let injection = McpInjectionSpec {
             binary_path: std::env::current_exe().map_err(internal_io)?,
             server_url,
@@ -99,6 +108,9 @@ impl ServerState {
             limits_cache.clone(),
             settings.clone(),
         );
+        let wake_scheduler = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|_| Arc::new(AbortOnDrop(coordinator.spawn_wake_scheduler())));
         let state = Self {
             mcp: Arc::new(McpServer::new(coordinator.clone())),
             coordinator,
@@ -113,6 +125,7 @@ impl ServerState {
             limits_cache,
             shells: shell::ActiveShells::default(),
             task_board_cache: routes::TaskBoardSnapshotCache::default(),
+            _wake_scheduler: wake_scheduler,
         };
         Ok((state, recovered))
     }

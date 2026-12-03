@@ -513,7 +513,7 @@ fn default_worker_effort(provider: &ProviderId, worker_name: &str, brief: &str) 
                 "standard"
             }
         }
-        ProviderId::Mock | ProviderId::Unknown(_) => return None,
+        ProviderId::Mock => return None,
     };
     Some(level.to_owned())
 }

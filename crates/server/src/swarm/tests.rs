@@ -12,7 +12,6 @@ use super::{
 use chrono::{DateTime, Utc};
 use t3_core::*;
 use t3_mcp::OrchestratorBackend;
-use t3_store::SwarmWakeDeliveryRow;
 use uuid::Uuid;
 
 #[test]
@@ -30,17 +29,6 @@ fn failed_wake_redelivery_intersects_both_mode_ceilings() {
 fn coalesced_wake_keeps_deepest_post_depth() {
     assert_eq!(coalesced_wake_depth(2, 8), 8);
     assert_eq!(coalesced_wake_depth(8, 2), 8);
-}
-
-#[test]
-fn unknown_provider_without_model_returns_error_without_panicking() {
-    let default = ModelSelection::default();
-    let provider = ProviderId::Unknown("future-provider".into());
-    let result = std::panic::catch_unwind(|| {
-        worker_model(&default, Some(provider), None, None, "worker", "check")
-    });
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_err());
 }
 
 #[test]
@@ -786,14 +774,6 @@ async fn cancelled_max_depth_wake_does_not_suppress_wakes_after_restart() {
 
     // Interrupt cancels the queued wake while keeping the member alive.
     state.coordinator.interrupt(coordinator.id).await.unwrap();
-    assert!(
-        state
-            .store
-            .list_swarm_wake_deliveries(coordinator.id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
     drop(state);
 
     // Restart with a fresh coordinator and store instance.
@@ -813,56 +793,6 @@ async fn cancelled_max_depth_wake_does_not_suppress_wakes_after_restart() {
             .any(|message| message.text.contains("wake depth limit")),
         "cancelled max-depth wake must not hold subsequent wakes: {:?}",
         board.messages
-    );
-}
-
-#[tokio::test]
-async fn stale_persisted_max_depth_delivery_is_pruned_on_load_after_restart() {
-    let dir = SwarmTestDir::new();
-    let config = test_server_config(&dir.0);
-    let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
-    let (coordinator, _worker, _board_id) = setup_swarm_pair(&state, &dir.0).await;
-
-    // Simulate a stale persisted row whose run is neither active nor queued.
-    state
-        .store
-        .upsert_swarm_wake_delivery(SwarmWakeDeliveryRow {
-            thread_id: coordinator.id,
-            run_id: Uuid::new_v4(),
-            from_seq: 0,
-            to_seq: 1,
-            redeliveries: 0,
-            wake_depth: MAX_WAKE_DEPTH,
-            mode_ceiling: None,
-        })
-        .await
-        .unwrap();
-    drop(state);
-
-    let restarted = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
-    let (board, result) = restarted
-        .coordinator
-        .post_message_outcome(coordinator.id, None, "@coder please resume".into())
-        .await
-        .unwrap();
-    restarted.coordinator.interrupt_all().await;
-
-    assert_eq!(result.woken, vec!["coder".to_owned()]);
-    assert!(
-        !board
-            .messages
-            .iter()
-            .any(|message| message.text.contains("wake depth limit")),
-        "stale persisted delivery must be pruned on load: {:?}",
-        board.messages
-    );
-    assert!(
-        restarted
-            .store
-            .list_swarm_wake_deliveries(coordinator.id)
-            .await
-            .unwrap()
-            .is_empty()
     );
 }
 
