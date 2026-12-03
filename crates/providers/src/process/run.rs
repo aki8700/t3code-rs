@@ -20,7 +20,7 @@ use std::{
 use t3_core::{
     protocol::StreamEvent,
     traits::{CoreError, CoreResult},
-    types::{ProviderId, TurnItemKind},
+    types::{HarnessKind, ProviderId, TurnItemKind},
 };
 #[cfg(unix)]
 use tokio::sync::watch;
@@ -36,6 +36,7 @@ pub(crate) struct TurnProcessConfig<'a> {
     pub(crate) input: Input,
     pub(crate) secret: Option<&'a str>,
     pub(crate) tool_profile: t3_core::McpToolProfile,
+    pub(crate) harness_kind: HarnessKind,
     pub(crate) idle_timeout: Duration,
 }
 
@@ -53,8 +54,14 @@ impl<'a> TurnProcessConfig<'a> {
             input,
             secret,
             tool_profile,
+            harness_kind: HarnessKind::Standard,
             idle_timeout: configured_idle_timeout(),
         }
+    }
+
+    pub(crate) fn with_harness_kind(mut self, harness_kind: HarnessKind) -> Self {
+        self.harness_kind = harness_kind;
+        self
     }
 }
 
@@ -91,6 +98,7 @@ async fn run_turn_inner(
         input,
         secret,
         tool_profile,
+        harness_kind,
         idle_timeout,
     } = config;
     cmd.stdin(if matches!(input, Input::None) {
@@ -248,6 +256,7 @@ async fn run_turn_inner(
                     stop_process: reader_stop_tx,
                     idle_timeout,
                     tool_profile,
+                    harness_kind,
                 },
             ),
             read_tail_watching_limit(

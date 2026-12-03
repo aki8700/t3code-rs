@@ -6,6 +6,7 @@ mod adapter;
 mod catalog;
 mod cli_drivers;
 mod failure_classifier;
+mod freehand;
 mod mock;
 mod parsers;
 mod process;
@@ -21,6 +22,7 @@ pub use failure_classifier::{
     FailureClass, FailureClassifier, classify_harness_failure, classify_provider_failure,
     classify_rate_limit, format_delegated_error, format_run_error, format_worker_error,
 };
+pub use freehand::{is_frontier_model, resolve_harness};
 pub use mock::MockDriver;
 #[cfg(unix)]
 pub use process::startup::with_spawn_hook;
@@ -107,6 +109,7 @@ fn test_request(provider: ProviderId) -> t3_core::traits::TurnRequest {
         resume_session_id: None,
         attachments: Vec::new(),
         mcp_injection: None,
+        harness_kind: t3_core::types::HarnessKind::Standard,
     }
 }
 

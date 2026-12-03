@@ -811,6 +811,42 @@ pub struct ProviderHealth {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum HarnessPolicy {
+    #[default]
+    Auto,
+    Freehand,
+    Standard,
+}
+
+impl HarnessPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Freehand => "freehand",
+            Self::Standard => "standard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Freehand,
+    #[default]
+    Standard,
+}
+
+impl HarnessKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Freehand => "freehand",
+            Self::Standard => "standard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum McpToolProfile {
     #[default]
     Base,
@@ -1081,6 +1117,27 @@ mod tests {
                 .len(),
             21
         );
+    }
+
+    #[test]
+    fn harness_policy_and_kind_defaults_and_serde_roundtrip() {
+        assert_eq!(HarnessPolicy::default(), HarnessPolicy::Auto);
+        assert_eq!(HarnessKind::default(), HarnessKind::Standard);
+        for (policy, wire) in [
+            (HarnessPolicy::Auto, "\"auto\""),
+            (HarnessPolicy::Freehand, "\"freehand\""),
+            (HarnessPolicy::Standard, "\"standard\""),
+        ] {
+            assert_eq!(serde_json::to_string(&policy).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<HarnessPolicy>(wire).unwrap(), policy);
+        }
+        for (kind, wire) in [
+            (HarnessKind::Freehand, "\"freehand\""),
+            (HarnessKind::Standard, "\"standard\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<HarnessKind>(wire).unwrap(), kind);
+        }
     }
 
     #[test]

@@ -152,6 +152,7 @@ async fn stdout_accepts_a_line_at_the_limit_and_an_unterminated_final_line() {
             stop_process: stop,
             idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
             tool_profile: t3_core::McpToolProfile::Orchestrator,
+            harness_kind: t3_core::HarnessKind::Standard,
         },
     )
     .await
@@ -319,4 +320,110 @@ fn detect_fatal_stderr_limit_matches_opencode_case_insensitively() {
         detect_fatal_stderr_limit(ProviderId::Codex, "Free usage limit reached"),
         None
     );
+}
+
+#[tokio::test]
+async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
+    let mut lines = String::new();
+    for idx in 0..4 {
+        let call = json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("fail-{idx}"),
+                    "name": "Bash",
+                    "input": {"command": "make check"}
+                }]
+            }
+        });
+        let result = json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": format!("fail-{idx}"),
+                    "is_error": true,
+                    "content": "compilation failed"
+                }]
+            }
+        });
+        lines.push_str(&format!("{call}\n{result}\n"));
+    }
+
+    for (harness_kind, expect_soft_warn) in [
+        (t3_core::HarnessKind::Standard, true),
+        (t3_core::HarnessKind::Freehand, false),
+    ] {
+        // Streaming providers deliver soft warnings via stdin steer when available.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+        let (close, _) = oneshot::channel();
+        let (stop, _) = oneshot::channel();
+        let outcome = read_events(
+            lines.as_bytes(),
+            StreamReadContext {
+                provider: ProviderId::Claude,
+                secret: None,
+                tx: &tx,
+                steer: Some(&steer_tx),
+                control_requests: &ControlRequests::default(),
+                close_stdin: close,
+                stop_process: stop,
+                idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
+                tool_profile: t3_core::McpToolProfile::Orchestrator,
+                harness_kind,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ReadOutcome::Stopped(ref msg) if msg.starts_with("tool_failure_loop:")),
+            "hard stop must remain active for {harness_kind:?}"
+        );
+        assert_eq!(
+            steer_rx.try_recv().is_ok(),
+            expect_soft_warn,
+            "{harness_kind:?}"
+        );
+
+        // Non-streaming providers fall back to SystemNotice on the event channel.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (close, _) = oneshot::channel();
+        let (stop, _) = oneshot::channel();
+        let outcome = read_events(
+            lines.as_bytes(),
+            StreamReadContext {
+                provider: ProviderId::Claude,
+                secret: None,
+                tx: &tx,
+                steer: None,
+                control_requests: &ControlRequests::default(),
+                close_stdin: close,
+                stop_process: stop,
+                idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
+                tool_profile: t3_core::McpToolProfile::Orchestrator,
+                harness_kind,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ReadOutcome::Stopped(ref msg) if msg.starts_with("tool_failure_loop:")),
+            "hard stop must remain active for {harness_kind:?}"
+        );
+        let mut saw_notice = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                StreamEvent::Item {
+                    kind: TurnItemKind::SystemNotice,
+                    ..
+                }
+            ) {
+                saw_notice = true;
+            }
+        }
+        assert_eq!(saw_notice, expect_soft_warn, "{harness_kind:?}");
+    }
 }

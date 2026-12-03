@@ -1,4 +1,4 @@
-use crate::types::{FollowUpBehavior, ModelSelection, ProviderId};
+use crate::types::{FollowUpBehavior, HarnessPolicy, ModelSelection, ProviderId};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -110,6 +110,8 @@ pub struct RuntimeSettings {
     pub fallback_models: Vec<ModelSelection>,
     pub verify_max_auto_fixes: u32,
     pub auto_compact_enabled: bool,
+    #[serde(default)]
+    pub harness_policy: HarnessPolicy,
 }
 
 impl Default for RuntimeSettings {
@@ -122,6 +124,7 @@ impl Default for RuntimeSettings {
             fallback_models: Vec::new(),
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
             auto_compact_enabled: false,
+            harness_policy: HarnessPolicy::Auto,
         }
     }
 }
@@ -143,6 +146,8 @@ pub struct RuntimeSettingsPatch {
     pub verify_max_auto_fixes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_policy: Option<HarnessPolicy>,
 }
 
 impl RuntimeSettings {
@@ -201,6 +206,9 @@ impl RuntimeSettings {
         if let Some(auto_compact_enabled) = patch.auto_compact_enabled {
             candidate.auto_compact_enabled = auto_compact_enabled;
         }
+        if let Some(harness_policy) = patch.harness_policy {
+            candidate.harness_policy = harness_policy;
+        }
         candidate.validate()?;
         *self = candidate;
         Ok(())
@@ -229,6 +237,9 @@ pub struct ServerConfig {
     /// Opt-in automatic context compaction before turns when utilization and economics qualify.
     #[serde(default)]
     pub auto_compact_enabled: bool,
+    /// Dual-harness policy (`auto`, `freehand`, or `standard`).
+    #[serde(default)]
+    pub harness_policy: HarnessPolicy,
     /// Opt-in SwiftCUA macOS Computer Use MCP injection (`cua mcp`) for supported providers.
     #[serde(default)]
     pub computer_use_enabled: bool,
@@ -258,6 +269,7 @@ impl Default for ServerConfig {
             fallback_models: Vec::new(),
             verify_max_auto_fixes: default_verify_max_auto_fixes(),
             auto_compact_enabled: false,
+            harness_policy: HarnessPolicy::Auto,
             computer_use_enabled: false,
             task_board_helper: None,
         }
@@ -290,6 +302,7 @@ impl ServerConfig {
             fallback_models: self.fallback_models.clone(),
             verify_max_auto_fixes: self.verify_max_auto_fixes,
             auto_compact_enabled: self.auto_compact_enabled,
+            harness_policy: self.harness_policy,
         }
     }
 
@@ -301,6 +314,7 @@ impl ServerConfig {
         self.fallback_models = s.fallback_models.clone();
         self.verify_max_auto_fixes = s.verify_max_auto_fixes;
         self.auto_compact_enabled = s.auto_compact_enabled;
+        self.harness_policy = s.harness_policy;
     }
 
     pub fn resolved_cua_bin(&self) -> Option<PathBuf> {
@@ -609,6 +623,7 @@ mod tests {
             }]),
             verify_max_auto_fixes: Some(10),
             auto_compact_enabled: Some(true),
+            harness_policy: Some(HarnessPolicy::Freehand),
         })
         .unwrap();
 

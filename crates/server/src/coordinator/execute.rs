@@ -19,6 +19,7 @@ impl RunCoordinator {
             verify_dead_ends,
             fallback_attempts,
             mcp_token,
+            harness_kind,
             swarm,
             workspace_dir,
             verify_command,
@@ -178,6 +179,7 @@ impl RunCoordinator {
             && result.is_ok()
             && matches!(outcome.terminal, Some((RunStatus::Completed, _)))
             && writes_workspace
+            && should_run_verify_loop(harness_kind)
             && let Some(cmd) = verify_command
                 .as_deref()
                 .map(str::trim)
@@ -842,6 +844,7 @@ impl RunCoordinator {
                         resume_session_id: Some(plan.session_id.clone()),
                         attachments: Vec::new(),
                         mcp_injection: None,
+                        harness_kind: request.harness_kind,
                     };
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     let worker = driver.run_turn(compact_req, tx);

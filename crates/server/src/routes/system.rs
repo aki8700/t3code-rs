@@ -48,6 +48,7 @@ async fn meta(
         "version": VERSION, "auth_identity": identity, "telemetry_enabled": TELEMETRY_ENABLED,
         "privacy": audit_privacy(&effective_cfg), "follow_up_behavior": settings.follow_up_behavior,
         "default_model": settings.default_model,
+        "harness_policy": settings.harness_policy,
     }))
 }
 

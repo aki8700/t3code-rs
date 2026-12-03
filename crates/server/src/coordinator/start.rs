@@ -106,7 +106,14 @@ impl RunCoordinator {
         } else {
             self.attachments(thread.id, &attachment_ids).await?
         };
-        let enable_mcp = driver.supports_mcp();
+        let harness_kind = t3_providers::resolve_harness(
+            self.0.settings.get().harness_policy,
+            &selection.provider,
+            &selection.model,
+        );
+        let board = self.get_board(thread.id).await?;
+        let is_swarm = board.is_some() || thread.relationship.as_deref() == Some("swarm-worker");
+        let enable_mcp = should_inject_mcp(driver.supports_mcp(), harness_kind, is_swarm);
         let (mcp_token, mcp_injection) = if enable_mcp {
             let token = self.0.tokens.register(ActiveMcpToken {
                 thread_id: thread.id,
@@ -133,7 +140,7 @@ impl RunCoordinator {
             mcp_injection.is_some(),
             previous_mcp_error,
         );
-        let (swarm, swarm_sections) = if let Some(board) = self.get_board(thread.id).await? {
+        let (swarm, swarm_sections) = if let Some(board) = board {
             let omit_resumed_roster = if let Some(session_id) = resume_session_id.as_deref() {
                 let current_hash = crate::swarm::swarm_roster_hash(
                     &crate::swarm::resumed_roster_text(&board, thread.id),
@@ -197,6 +204,7 @@ impl RunCoordinator {
             resume_session_id: resume_session_id.clone(),
             attachments,
             mcp_injection,
+            harness_kind,
         };
         let run = store
             .start_queued_run(run_id, selection.clone(), resume_session_id.clone())
@@ -292,6 +300,7 @@ impl RunCoordinator {
             verify_dead_ends: queued.input.verify_dead_ends,
             fallback_attempts: queued.input.fallback_attempts,
             mcp_token,
+            harness_kind,
             swarm,
             workspace_dir,
             verify_command: project.verify_command,

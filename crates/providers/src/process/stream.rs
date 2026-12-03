@@ -20,7 +20,7 @@ use std::{
 use t3_core::{
     protocol::StreamEvent,
     traits::CoreError,
-    types::{ProviderId, TurnItemKind},
+    types::{HarnessKind, ProviderId, TurnItemKind},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -118,6 +118,18 @@ pub(super) struct StreamReadContext<'a> {
     pub(super) stop_process: oneshot::Sender<()>,
     pub(super) idle_timeout: Duration,
     pub(super) tool_profile: t3_core::McpToolProfile,
+    pub(super) harness_kind: HarnessKind,
+}
+
+fn emit_soft_budget_warning(
+    harness_kind: HarnessKind,
+    steer: Option<&mpsc::UnboundedSender<StdinMsg>>,
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+    msg: &str,
+) {
+    if harness_kind != HarnessKind::Freehand {
+        warn_agent(steer, tx, msg);
+    }
 }
 
 pub(super) async fn read_events(
@@ -134,6 +146,7 @@ pub(super) async fn read_events(
         mut stop_process,
         idle_timeout,
         tool_profile,
+        harness_kind,
     } = ctx;
     let mut lines = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -164,7 +177,7 @@ pub(super) async fn read_events(
         if !awaiting_approval && !matches!(terminal, Some(StreamEvent::Completed { .. })) {
             match budget.check_wall_clock() {
                 BudgetAction::None => {}
-                BudgetAction::Warn(msg) => warn_agent(steer, tx, &msg),
+                BudgetAction::Warn(msg) => emit_soft_budget_warning(harness_kind, steer, tx, &msg),
                 BudgetAction::Stop(msg) => {
                     let _ = stop_process.send(());
                     return Ok(ReadOutcome::Stopped(msg.into()));
@@ -279,7 +292,9 @@ pub(super) async fn read_events(
                     };
                     match failure_action {
                         ToolFailureAction::Warn => {
-                            warn_agent_of_tool_failure(steer, tx);
+                            if harness_kind != HarnessKind::Freehand {
+                                warn_agent_of_tool_failure(steer, tx);
+                            }
                         }
                         ToolFailureAction::Stop => {
                             let _ = stop_process.send(());
@@ -312,7 +327,9 @@ pub(super) async fn read_events(
                     };
                     match budget_action {
                         BudgetAction::None => {}
-                        BudgetAction::Warn(msg) => warn_agent(steer, tx, &msg),
+                        BudgetAction::Warn(msg) => {
+                            emit_soft_budget_warning(harness_kind, steer, tx, &msg)
+                        }
                         BudgetAction::Stop(msg) => {
                             let _ = stop_process.send(());
                             return Ok(ReadOutcome::Stopped(msg.into()));
