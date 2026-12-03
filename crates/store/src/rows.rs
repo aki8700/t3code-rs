@@ -245,3 +245,25 @@ pub(super) fn trimmed_optional(value: Option<String>) -> Option<String> {
 pub(super) fn preserved_nonblank_optional(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
 }
+
+pub(super) fn immediate_tx<T>(
+    connection: &mut Connection,
+    operation: impl FnOnce(&rusqlite::Transaction<'_>) -> CoreResult<T>,
+) -> CoreResult<T> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let value = operation(&transaction)?;
+    transaction.commit().map_err(storage_error)?;
+    Ok(value)
+}
+
+pub(super) fn readonly_tx<T>(
+    connection: &Connection,
+    operation: impl FnOnce(&rusqlite::Transaction<'_>) -> CoreResult<T>,
+) -> CoreResult<T> {
+    let snapshot = connection.unchecked_transaction().map_err(storage_error)?;
+    let value = operation(&snapshot)?;
+    snapshot.commit().map_err(storage_error)?;
+    Ok(value)
+}

@@ -82,29 +82,26 @@ impl Store for SqliteStore {
 
     async fn delete_project(&self, id: Uuid) -> CoreResult<()> {
         self.with_writer(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            require_change(
-                transaction.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()]),
-                "project",
-                id,
-            )?;
-            transaction
-                .execute(&format!("DELETE FROM blob_store WHERE {ORPHAN_BLOBS}"), [])
-                .map_err(storage_error)?;
-            transaction.commit().map_err(storage_error)
+            immediate_tx(connection, |transaction| {
+                require_change(
+                    transaction.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()]),
+                    "project",
+                    id,
+                )?;
+                transaction
+                    .execute(&format!("DELETE FROM blob_store WHERE {ORPHAN_BLOBS}"), [])
+                    .map_err(storage_error)?;
+                Ok(())
+            })
         })
         .await
     }
 
     async fn create_thread(&self, thread: Thread) -> CoreResult<Thread> {
         self.with_writer(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            insert_thread(&transaction, &thread)?;
-            transaction.commit().map_err(storage_error)?;
+            immediate_tx(connection, |transaction| {
+                insert_thread(transaction, &thread)
+            })?;
             Ok(thread)
         })
         .await
@@ -213,25 +210,24 @@ impl Store for SqliteStore {
 
     async fn update_thread_title(&self, id: Uuid, title: String) -> CoreResult<()> {
         self.with_writer(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            let key = id.to_string();
-            require_change(
-                transaction.execute(
-                    "UPDATE threads SET title = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![key, title, timestamp(Utc::now())],
-                ),
-                "thread",
-                id,
-            )?;
-            transaction
-                .execute(
-                    "UPDATE fts_entries SET title = ?2 WHERE thread_id = ?1 AND item_id IS NULL",
-                    params![key, title],
-                )
-                .map_err(storage_error)?;
-            transaction.commit().map_err(storage_error)
+            immediate_tx(connection, |transaction| {
+                let key = id.to_string();
+                require_change(
+                    transaction.execute(
+                        "UPDATE threads SET title = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![key, title, timestamp(Utc::now())],
+                    ),
+                    "thread",
+                    id,
+                )?;
+                transaction
+                    .execute(
+                        "UPDATE fts_entries SET title = ?2 WHERE thread_id = ?1 AND item_id IS NULL",
+                        params![key, title],
+                    )
+                    .map_err(storage_error)?;
+                Ok(())
+            })
         })
         .await
     }
@@ -282,27 +278,27 @@ impl Store for SqliteStore {
         error_message: Option<String>,
     ) -> CoreResult<()> {
         self.with_writer(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage_error)?;
-            require_change(
-                transaction.execute(
-                    "UPDATE runs SET status = ?2, provider_session_id = COALESCE(?3, provider_session_id),
-                        input_tokens = ?4, output_tokens = ?5, cache_read_tokens = ?6,
-                        cache_creation_tokens = ?7, reasoning_tokens = ?8, duration_ms = ?9,
-                        error_message = ?10, completed_at = ?11 WHERE id = ?1",
-                    params![
-                        run_id.to_string(), encode(&status)?, provider_session_id,
-                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                        reasoning_tokens, duration_ms, error_message, timestamp(Utc::now()),
-                    ],
-                ),
-                "run",
-                run_id,
-            )?;
-            transaction.execute("DELETE FROM queued_run_inputs WHERE run_id = ?1", [run_id.to_string()])
-                .map_err(storage_error)?;
-            transaction.commit().map_err(storage_error)
+            immediate_tx(connection, |transaction| {
+                require_change(
+                    transaction.execute(
+                        "UPDATE runs SET status = ?2, provider_session_id = COALESCE(?3, provider_session_id),
+                            input_tokens = ?4, output_tokens = ?5, cache_read_tokens = ?6,
+                            cache_creation_tokens = ?7, reasoning_tokens = ?8, duration_ms = ?9,
+                            error_message = ?10, completed_at = ?11 WHERE id = ?1",
+                        params![
+                            run_id.to_string(), encode(&status)?, provider_session_id,
+                            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                            reasoning_tokens, duration_ms, error_message, timestamp(Utc::now()),
+                        ],
+                    ),
+                    "run",
+                    run_id,
+                )?;
+                transaction
+                    .execute("DELETE FROM queued_run_inputs WHERE run_id = ?1", [run_id.to_string()])
+                    .map_err(storage_error)?;
+                Ok(())
+            })
         })
         .await
     }
@@ -341,46 +337,46 @@ impl Store for SqliteStore {
         before_ordinal: Option<i64>,
     ) -> CoreResult<(Vec<TurnItem>, bool, usize)> {
         self.with_reader(move |connection| {
-            let snapshot = connection.unchecked_transaction().map_err(storage_error)?;
-            let thread_id = thread_id.to_string();
-            let total = snapshot
-                .query_row(
-                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
-                    [&thread_id],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            let last = before_ordinal.map_or(Some(i64::MAX), |ordinal| ordinal.checked_sub(1));
-            let mut items = query_all(
-                &snapshot,
-                "SELECT item.id, item.thread_id, item.run_id, item.ordinal, item.kind, item.summary,
-                    item.raw_bytes, item.compressed_bytes, item.created_at, item.payload_text,
-                    blob.raw_bytes, blob.zstd_data
-                 FROM turn_items AS item LEFT JOIN blob_store AS blob ON blob.hash = item.blob_hash
-                 WHERE item.thread_id = ?1 AND item.ordinal <= ?2
-                 ORDER BY item.ordinal DESC LIMIT ?3",
-                params![thread_id, last, sql_limit(limit)],
-                item_row,
-            )?;
-            let has_more = if items.len() == limit {
-                let older_than_page = items
-                    .last()
-                    .map_or(last, |item| item.ordinal.checked_sub(1));
-                snapshot
+            readonly_tx(connection, |snapshot| {
+                let thread_id = thread_id.to_string();
+                let total = snapshot
                     .query_row(
-                        "SELECT EXISTS (
-                            SELECT 1 FROM turn_items WHERE thread_id = ?1 AND ordinal <= ?2
-                        )",
-                        params![thread_id, older_than_page],
+                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
+                        [&thread_id],
                         |row| row.get(0),
                     )
-                    .map_err(storage_error)?
-            } else {
-                false
-            };
-            items.reverse();
-            snapshot.commit().map_err(storage_error)?;
-            Ok((items, has_more, total))
+                    .map_err(storage_error)?;
+                let last = before_ordinal.map_or(Some(i64::MAX), |ordinal| ordinal.checked_sub(1));
+                let mut items = query_all(
+                    snapshot,
+                    "SELECT item.id, item.thread_id, item.run_id, item.ordinal, item.kind, item.summary,
+                        item.raw_bytes, item.compressed_bytes, item.created_at, item.payload_text,
+                        blob.raw_bytes, blob.zstd_data
+                     FROM turn_items AS item LEFT JOIN blob_store AS blob ON blob.hash = item.blob_hash
+                     WHERE item.thread_id = ?1 AND item.ordinal <= ?2
+                     ORDER BY item.ordinal DESC LIMIT ?3",
+                    params![thread_id, last, sql_limit(limit)],
+                    item_row,
+                )?;
+                let has_more = if items.len() == limit {
+                    let older_than_page = items
+                        .last()
+                        .map_or(last, |item| item.ordinal.checked_sub(1));
+                    snapshot
+                        .query_row(
+                            "SELECT EXISTS (
+                                SELECT 1 FROM turn_items WHERE thread_id = ?1 AND ordinal <= ?2
+                            )",
+                            params![thread_id, older_than_page],
+                            |row| row.get(0),
+                        )
+                        .map_err(storage_error)?
+                } else {
+                    false
+                };
+                items.reverse();
+                Ok((items, has_more, total))
+            })
         })
         .await
     }
