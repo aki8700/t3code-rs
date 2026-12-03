@@ -308,76 +308,16 @@ impl OrchestratorBackend for RunCoordinator {
         options: t3_mcp::ThreadReadOptions,
     ) -> CoreResult<ThreadRead> {
         let thread = self.0.store.get_thread(thread_id).await?;
-        let max_bytes = options
-            .max_bytes
-            .map(|limit| limit.clamp(256, THREAD_READ_MAX_BYTES))
-            .unwrap_or(THREAD_READ_MAX_BYTES);
-        let mut warnings = Vec::new();
-        if let Some(expected_commit) = options
-            .expected_commit
-            .as_deref()
-            .map(str::trim)
-            .filter(|sha| !sha.is_empty())
-        {
-            let current_head = match self.workspace(&thread).await {
-                Ok(workspace) => super::handoff::workspace_head_sha(&workspace).await,
-                Err(_) => None,
-            };
-            if current_head.as_deref().is_some_and(|head| {
-                !head.starts_with(expected_commit) && !expected_commit.starts_with(head)
-            }) {
-                warnings.push("[stale-commit]".to_owned());
-            }
-        }
-
         if let Some(item_id) = options.item_id {
             let (offset, total_items) = self
-                .sql(move |db| {
-                    let total: usize = db.query_row(
-                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
-                        [thread_id.to_string()],
-                        |row| row.get(0),
-                    )?;
-                    let ordinal: Option<i64> =
-                        rusqlite::OptionalExtension::optional(db.query_row(
-                            "SELECT ordinal FROM turn_items WHERE id = ?1 AND thread_id = ?2",
-                            rusqlite::params![item_id.to_string(), thread_id.to_string()],
-                            |row| row.get(0),
-                        ))?;
-                    let Some(ordinal) = ordinal else {
-                        return Ok((None, total));
-                    };
-                    let offset: usize = db.query_row(
-                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
-                        rusqlite::params![thread_id.to_string(), ordinal],
-                        |row| row.get(0),
-                    )?;
-                    Ok((Some(offset), total))
-                })
+                .0
+                .store
+                .find_turn_item_offset(thread_id, item_id)
                 .await?;
             let Some(offset) = offset else {
-                if options.expected_hash.is_some() {
-                    warnings.push("[missing-item]".to_owned());
-                    return pack_thread_read(
-                        thread,
-                        Vec::new(),
-                        false,
-                        total_items,
-                        max_bytes,
-                        warnings,
-                    );
-                }
                 return Err(CoreError::NotFound("turn item".into()));
             };
             let items = self.0.store.list_turn_items(thread_id, 1, offset).await?;
-            if let (Some(expected_hash), Some(item)) =
-                (options.expected_hash.as_deref(), items.first())
-            {
-                let actual = super::handoff::item_payload_hash(&item.payload);
-                if !actual.starts_with(expected_hash) && !expected_hash.starts_with(&actual) {
-                    warnings.push("[mutated-item]".to_owned());
-                }
-            }
             let mut result = ThreadRead {
                 thread,
                 items,
@@ -385,72 +325,9 @@ impl OrchestratorBackend for RunCoordinator {
                 truncated: false,
                 original_bytes: 0,
                 next_before_ordinal: None,
-                warnings,
             };
             result.original_bytes = serialized_json_len(&result)?;
             return Ok(result);
-        }
-
-        if let Some(target_ordinal) = options.around_ordinal {
-            let (offset, total_items) = self
-                .sql(move |db| {
-                    let total: usize = db.query_row(
-                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
-                        [thread_id.to_string()],
-                        |row| row.get(0),
-                    )?;
-                    let exists: Option<i64> = rusqlite::OptionalExtension::optional(db.query_row(
-                        "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND ordinal = ?2",
-                        rusqlite::params![thread_id.to_string(), target_ordinal],
-                        |row| row.get(0),
-                    ))?;
-                    if exists.is_none() {
-                        return Ok((None, total));
-                    }
-                    let offset: usize = db.query_row(
-                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
-                        rusqlite::params![thread_id.to_string(), target_ordinal],
-                        |row| row.get(0),
-                    )?;
-                    Ok((Some(offset), total))
-                })
-                .await?;
-            let Some(offset) = offset else {
-                warnings.push("[missing-item]".to_owned());
-                return pack_thread_read(
-                    thread,
-                    Vec::new(),
-                    false,
-                    total_items,
-                    max_bytes,
-                    warnings,
-                );
-            };
-            let window = if options.limit == 0 {
-                1
-            } else {
-                options.limit.min(THREAD_READ_MAX_LIMIT)
-            };
-            let start = offset.saturating_sub(window / 2);
-            let items = self
-                .0
-                .store
-                .list_turn_items(thread_id, window, start)
-                .await?;
-            if let Some(expected_hash) = options.expected_hash.as_deref() {
-                match items.iter().find(|item| item.ordinal == target_ordinal) {
-                    Some(item) => {
-                        let actual = super::handoff::item_payload_hash(&item.payload);
-                        if !actual.starts_with(expected_hash) && !expected_hash.starts_with(&actual)
-                        {
-                            warnings.push("[mutated-item]".to_owned());
-                        }
-                    }
-                    None => warnings.push("[missing-item]".to_owned()),
-                }
-            }
-            let has_more = start > 0;
-            return pack_thread_read(thread, items, has_more, total_items, max_bytes, warnings);
         }
 
         let limit = if options.limit == 0 {
@@ -463,7 +340,7 @@ impl OrchestratorBackend for RunCoordinator {
             .store
             .list_turn_items_page(thread_id, limit, options.before_ordinal)
             .await?;
-        pack_thread_read(thread, items, has_more, total_items, max_bytes, warnings)
+        pack_thread_read(thread, items, has_more, total_items, THREAD_READ_MAX_BYTES)
     }
 
     async fn thread_send(
@@ -510,7 +387,6 @@ fn pack_thread_read(
     has_more: bool,
     total_items: usize,
     max_bytes: usize,
-    warnings: Vec<String>,
 ) -> CoreResult<ThreadRead> {
     let next_before = if has_more {
         items.first().map(|item| item.ordinal)
@@ -524,7 +400,6 @@ fn pack_thread_read(
         truncated: false,
         original_bytes: 0,
         next_before_ordinal: next_before,
-        warnings,
     };
     let original_bytes = serialized_json_len(&response)?;
     response.original_bytes = original_bytes;

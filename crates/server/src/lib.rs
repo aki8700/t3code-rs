@@ -6,7 +6,6 @@ mod assets;
 pub mod auth;
 mod compact;
 pub mod coordinator;
-mod database;
 mod export;
 mod gemini_app;
 mod limits;
@@ -41,9 +40,9 @@ use uuid::Uuid;
 
 pub use auth::AuthLayer;
 pub use coordinator::RunCoordinator;
-pub use database::orchestration_stats;
 pub use privacy::audit_privacy;
 pub use routes::router;
+pub use t3_store::orchestration_stats;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -194,7 +193,6 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
         },
         result = signal => {
             shutdown.send_replace(true);
-            // Drive both listeners while waiting for providers and in-flight requests.
             let drain = async {
                 tokio::time::timeout(Duration::from_secs(5), servers).await.unwrap_or(Ok(()))
             };
@@ -288,13 +286,6 @@ async fn resume_queued_runs_after_orphan_cleanup(
     coordinator.restore_quota_resumes(&pending_threads).await?;
     coordinator
         .resume_queued_runs_excluding(&pending_threads)
-        .await
-}
-
-/// Probes health for all configured CLI providers without starting the HTTP server.
-pub async fn provider_health(config: &ServerConfig) -> Vec<t3_core::ProviderHealth> {
-    t3_providers::ProviderRegistry::from_config(config)
-        .health_all()
         .await
 }
 
@@ -438,7 +429,7 @@ mod startup_tests {
         let first_startup = store.recover_interrupted_runs().unwrap();
         assert_eq!(first_startup.resumed, vec![run_id]);
         assert_eq!(first_startup.orphan_processes.len(), 1);
-        drop(store); // Simulate a crash after DB recovery but before process cleanup.
+        drop(store);
 
         let store = SqliteStore::open(config.db_path(), config.storage).unwrap();
         let next_startup = store.recover_interrupted_runs().unwrap();
@@ -447,9 +438,13 @@ mod startup_tests {
             first_startup.orphan_processes
         );
         let target = &next_startup.orphan_processes[0];
-        #[expect(unsafe_code, reason = "getuid has no preconditions")]
-        let uid = unsafe { libc::getuid() };
-        let snapshot = format!("{child_pid} {child_pid} {uid} {}", target.start_time);
+        let snapshot = format!(
+            "{} {} {} {}",
+            child_pid,
+            child_pid,
+            unsafe { libc::getuid() },
+            target.start_time
+        );
         let stopped = resume::stop_orphaned_processes_from_snapshot(
             next_startup.orphan_processes.clone(),
             &snapshot,

@@ -1,6 +1,4 @@
 use crate::coordinator::RunCoordinator;
-use chrono::Utc;
-use rusqlite::params;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -146,7 +144,6 @@ impl RunCoordinator {
                         .git
                         .remove_worktree(&ctx.parent_workspace, &ctx.child_worktree)
                         .await;
-                    // A dirty child is snapshotted on top of its merged head before removal.
                     let remove_res = remove_res.map(drop);
                     let branch_res = if remove_res.is_ok() && ctx.child_branch.starts_with("t3rs/")
                     {
@@ -158,20 +155,11 @@ impl RunCoordinator {
                     match (remove_res, branch_res, prune_res) {
                         (Ok(()), Ok(()), Ok(())) => {
                             cleaned_up = true;
-                            let cid = ctx.child.id.to_string();
-                            let now =
-                                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-                            if let Err(error) = self
-                                    .sql(move |db| {
-                                        db.execute(
-                                            "UPDATE threads SET worktree_path = NULL, branch = NULL, updated_at = ?2 WHERE id = ?1",
-                                            params![cid, now],
-                                        )
-                                    })
-                                    .await
-                                {
-                                    tracing::warn!(%error, child_id = %ctx.child.id, "Could not clear merged child worktree metadata");
-                                }
+                            if let Err(error) =
+                                self.0.store.clear_thread_worktree(ctx.child.id).await
+                            {
+                                tracing::warn!(%error, child_id = %ctx.child.id, "Could not clear merged child worktree metadata");
+                            }
                         }
                         (r, b, p) => {
                             let mut errs = Vec::new();
@@ -331,7 +319,6 @@ impl RunCoordinator {
                     .or_default()
                     .push((report.thread_id, report.worker.clone()));
             }
-            // Overlaps carry the signal; per-worker lists stay short so status calls stay small.
             report.changed_file_count = report.changed_files.len();
             report.changed_files.truncate(MAX_LISTED_CHANGED_FILES);
             worktrees.push(report);
