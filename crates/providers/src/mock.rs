@@ -388,7 +388,12 @@ mod tests {
         .join();
         assert!(driver.runs.is_poisoned());
 
-        assert!(!driver.send_steer(Uuid::new_v4(), "noop".into()).await.unwrap());
+        assert!(
+            !driver
+                .send_steer(Uuid::new_v4(), "noop".into())
+                .await
+                .unwrap()
+        );
         driver.interrupt(Uuid::new_v4()).await.unwrap();
 
         let mut req = test_request(ProviderId::Mock);
