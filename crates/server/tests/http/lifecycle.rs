@@ -3,8 +3,7 @@ use axum::http::Method;
 use serde_json::json;
 use std::time::Duration;
 use t3_core::{
-    AuthConfig, ProviderId, RunStatus, ServerConfig, Store, ThreadStatus, TurnItemKind,
-    WsServerMessage,
+    AuthConfig, ProviderId, RunStatus, ServerConfig, Store, ThreadStatus, WsServerMessage,
 };
 use t3_server::{ServerState, router};
 use uuid::Uuid;
@@ -31,32 +30,16 @@ async fn restart_recovers_stale_running_and_rate_limited_runs() {
     }
     drop(app);
     {
-        let db = rusqlite::Connection::open(cfg.db_path()).unwrap();
         for (id, status) in threads.iter().zip(["running", "rate-limited"]) {
-            let id = id.to_string();
-            let status = json!(status).to_string();
-            db.execute(
-                "UPDATE threads SET status = ?1 WHERE id = ?2",
-                [&status, &id],
-            )
-            .unwrap();
-            db.execute(
-                "UPDATE runs SET status = ?1, completed_at = NULL WHERE thread_id = ?2",
-                [&status, &id],
-            )
-            .unwrap();
+            t3_store::corrupt_test_thread_and_run_status(&cfg.db_path(), *id, status, true)
+                .unwrap();
         }
         // A run that ended rate limited is not in flight.
-        let ended = threads[3].to_string();
-        let limited = json!("rate-limited").to_string();
-        db.execute(
-            "UPDATE threads SET status = ?1 WHERE id = ?2",
-            [&limited, &ended],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE runs SET status = ?1 WHERE thread_id = ?2",
-            [&limited, &ended],
+        t3_store::corrupt_test_thread_and_run_status(
+            &cfg.db_path(),
+            threads[3],
+            "rate-limited",
+            false,
         )
         .unwrap();
     }
@@ -110,13 +93,12 @@ fn restart_resumes_an_interrupted_run_with_its_session() {
     crashed.shutdown_background();
     // The mock names a new session after the run, so give the provider session a distinct id to
     // tell a resume apart from a new session.
-    rusqlite::Connection::open(tmp.0.join("server").join("state.sqlite"))
-        .unwrap()
-        .execute(
-            "UPDATE threads SET provider_session_id = 'crashed-session' WHERE id = ?1",
-            [thread_id.to_string()],
-        )
-        .unwrap();
+    t3_store::set_thread_provider_session_id(
+        &tmp.0.join("server").join("state.sqlite"),
+        thread_id,
+        "crashed-session",
+    )
+    .unwrap();
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let state = tmp.state(AuthConfig::LocalOnly);
@@ -919,7 +901,8 @@ printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":
     .await;
     let swarm_limited = wait_for_runs(&app, swarm_thread, 1).await;
     assert_eq!(swarm_limited["runs"][0]["status"], "rate-limited");
-    let swarm_limited_run_id = swarm_limited["runs"][0]["id"].as_str().unwrap().to_owned();
+    let swarm_limited_run_id: Uuid =
+        serde_json::from_value(swarm_limited["runs"][0]["id"].clone()).unwrap();
 
     let held_workspace = tmp.0.join("held-workspace");
     std::fs::create_dir(&held_workspace).unwrap();
@@ -936,7 +919,8 @@ printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":
     .await;
     let held_detail = wait_for_runs(&app, held, 1).await;
     assert_eq!(held_detail["runs"][0]["status"], "queued");
-    let held_run_id = held_detail["runs"][0]["id"].as_str().unwrap().to_owned();
+    let held_run_id: Uuid =
+        serde_json::from_value(held_detail["runs"][0]["id"].clone()).unwrap();
 
     let independent_workspace = tmp.0.join("independent-workspace");
     std::fs::create_dir(&independent_workspace).unwrap();
@@ -973,47 +957,27 @@ printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":
     let older_limit_thread = create_parent(&app, &older_limit_workspace).await;
     drop(app);
 
-    let db = rusqlite::Connection::open(config.db_path()).unwrap();
+    let db_path = config.db_path();
     let older_reset = reset - 3;
     let older_ended = chrono::Utc::now();
-    db.execute(
-        "INSERT INTO runs (id,thread_id,ordinal,provider,model,status,prompt,error_message,started_at,completed_at)
-         VALUES (?1,?2,1,?3,?4,?5,'older quota fixture',?6,?7,?7)",
-        rusqlite::params![
-            Uuid::new_v4().to_string(),
-            older_limit_thread.to_string(),
-            json!(ProviderId::Claude).to_string(),
-            "claude-opus-5-5",
-            json!(RunStatus::RateLimited).to_string(),
-            format!("capacity: Opus limit (reset_at: {older_reset})"),
-            older_ended.to_rfc3339(),
-        ],
+    t3_store::insert_test_rate_limited_run(
+        &db_path,
+        Uuid::new_v4(),
+        older_limit_thread,
+        &ProviderId::Claude,
+        "claude-opus-5-5",
+        &format!("capacity: Opus limit (reset_at: {older_reset})"),
+        older_ended,
     )
     .unwrap();
-    let swarm_notice_count = || {
-        db.query_row(
-            "SELECT count(*) FROM swarm_messages WHERE sender='system' AND sender_run_id=?1",
-            [&swarm_limited_run_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap()
-    };
+    let swarm_notice_count =
+        || t3_store::count_system_swarm_notices_for_run(&db_path, swarm_limited_run_id).unwrap();
     assert_eq!(
         swarm_notice_count(),
         1,
         "one Swarm end notice exists before restart"
     );
-    let runs = |thread_id: Uuid| {
-        let mut stmt = db
-            .prepare("SELECT status,started_at FROM runs WHERE thread_id=?1 ORDER BY ordinal")
-            .unwrap();
-        stmt.query_map([thread_id.to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
-    };
+    let runs = |thread_id: Uuid| t3_store::list_run_statuses_and_starts(&db_path, thread_id).unwrap();
 
     let mut server = tokio::spawn(t3_server::serve(config));
     let target = tokio::time::timeout(Duration::from_secs(20), async {
@@ -1068,14 +1032,7 @@ printf '{{"type":"rate_limit_event","message":"%s","rate_limit_info":{{"status":
         2,
         "the queued Opus task starts once after reset"
     );
-    let notices: i64 = db
-        .query_row(
-            "SELECT count(*) FROM turn_items WHERE run_id=?1 AND kind=?2
-             AND json_type(payload_text,'$.held_until')='text'",
-            rusqlite::params![held_run_id, json!(TurnItemKind::SystemNotice).to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let notices = t3_store::count_held_until_notices_for_run(&db_path, held_run_id).unwrap();
     assert_eq!(
         notices, 1,
         "the non-Swarm wait notice is stored exactly once"
@@ -1128,8 +1085,7 @@ async fn busy_sqlite_on_finish_keeps_notified_memory_and_db_consistent() {
     .expect("slow run did not emit an assistant delta");
 
     // Hold a separate SQLite write transaction so finish_run_and_thread hits SQLITE_BUSY.
-    let blocker = rusqlite::Connection::open(config.db_path()).unwrap();
-    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let blocker = t3_store::TestWriteBlocker::begin_immediate(&config.db_path()).unwrap();
 
     let mut saw_persist_error = false;
     let mut saw_terminal_run_event = false;
@@ -1184,8 +1140,7 @@ async fn busy_sqlite_on_finish_keeps_notified_memory_and_db_consistent() {
     .await
     .expect("timed out waiting for persist failure error event");
 
-    blocker.execute_batch("ROLLBACK;").unwrap();
-    drop(blocker);
+    blocker.rollback().unwrap();
 
     assert!(
         saw_persist_error,
