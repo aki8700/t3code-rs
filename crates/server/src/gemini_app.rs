@@ -890,11 +890,13 @@ async fn wait_for_answer(
     loop {
         let snapshot = desktop.snapshot_query(None).await?;
         let controls = nodes(&snapshot);
-        if prompt_count(&controls, prompt) > prior_matches
-            && let Some(question) = controls.iter().rposition(|node| {
-                node["role"] == "AXHeading" && matches_prompt(&node["description"], prompt)
-            })
-        {
+        if prompt_count(&controls, prompt) > prior_matches {
+            let question = controls
+                .iter()
+                .rposition(|node| {
+                    node["role"] == "AXHeading" && matches_prompt(&node["description"], prompt)
+                })
+                .unwrap();
             let reply = &controls[question + 1..];
             if let Some(retry) = retry_card(reply) {
                 stable = StableAnswer::default();
