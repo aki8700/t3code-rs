@@ -124,6 +124,78 @@ fn a_later_running_batch_does_not_skip_an_earlier_unacked_batch() {
 }
 
 #[test]
+fn codex_worker_budget_is_in_first_and_resumed_prompts() {
+    let board_id = Uuid::new_v4();
+    let coordinator = member(
+        "coordinator",
+        SwarmRole::Coordinator,
+        SwarmMemberState::Working,
+    );
+    let worker = member("coder", SwarmRole::Worker, SwarmMemberState::Working);
+    let reviewer = member("auditor", SwarmRole::Reviewer, SwarmMemberState::Working);
+    let board = SwarmBoardSnapshot {
+        board_id,
+        coordinator_thread_id: coordinator.thread_id,
+        title: "budget".into(),
+        members: vec![coordinator.clone(), worker.clone(), reviewer.clone()],
+        messages: Vec::new(),
+        head_seq: 0,
+    };
+    for (thread_id, provider, has_budget) in [
+        (worker.thread_id, ProviderId::Codex, true),
+        (reviewer.thread_id, ProviderId::OpenCode, true),
+        (coordinator.thread_id, ProviderId::Codex, false),
+        (worker.thread_id, ProviderId::GeminiApp, false),
+        (worker.thread_id, ProviderId::Mock, false),
+    ] {
+        for resumed in [false, true] {
+            for (hard_tools, hard_wall, override_budget) in [(30, 1200, false), (42, 1500, true)] {
+                let (_, sections) = SwarmTurn::prepare_sections_with_lookup(
+                    &board,
+                    thread_id,
+                    provider.clone(),
+                    resumed,
+                    SwarmPromptOptions {
+                        omit_mcp_fallback: true,
+                        omit_resumed_roster: true,
+                    },
+                    |key| match key {
+                        "T3_WORKER_HARD_TOOL_BUDGET" if override_budget => {
+                            Some(hard_tools.to_string())
+                        }
+                        "T3_WORKER_HARD_WALL_SECS" if override_budget => {
+                            Some(hard_wall.to_string())
+                        }
+                        _ => None,
+                    },
+                )
+                .unwrap();
+                let prompt = assemble_turn_prompt(None, Some(&sections), None, "brief", false);
+                assert_eq!(prompt.contains("Turn budget"), has_budget, "{prompt}");
+                if has_budget {
+                    assert!(
+                        prompt.contains(&format!("{hard_tools} tool calls or {hard_wall} seconds")),
+                        "{prompt}"
+                    );
+                    assert!(
+                        prompt.contains("resets each turn")
+                            && prompt.contains("post partial progress"),
+                        "{prompt}"
+                    );
+                    assert!(
+                        !sections
+                            .static_prefix
+                            .as_deref()
+                            .unwrap_or("")
+                            .contains("Turn budget")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn preserves_user_prompt_prefix_and_uses_stable_board_marker() {
     let board_id = Uuid::new_v4();
     let thread_id = Uuid::new_v4();
@@ -590,6 +662,7 @@ fn worker_initial_prompt_recommends_code_index_and_partial_notice_sanitizes_ment
         RunStatus::Cancelled,
         Some("turn budget exceeded"),
         Some(&noisy_partial),
+        false,
     );
     assert!(msg.contains("partial: "));
     assert!(msg.contains("(at)worker-2"));
@@ -707,6 +780,118 @@ async fn setup_swarm_pair(
         .await
         .unwrap();
     (coordinator, worker, board.board_id)
+}
+
+#[tokio::test]
+async fn budget_stop_board_post_uses_latest_assistant_and_recorded_file_changes() {
+    let dir = SwarmTestDir::new();
+    let state =
+        crate::ServerState::new(test_server_config(&dir.0), "http://127.0.0.1".into()).unwrap();
+    let (coordinator, worker, _) = setup_swarm_pair(&state, &dir.0).await;
+    let run_id = Uuid::new_v4();
+    state
+        .store
+        .create_run(Run {
+            id: run_id,
+            thread_id: worker.id,
+            ordinal: 1,
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            effort: None,
+            status: RunStatus::Failed,
+            prompt: "Implement the fix".into(),
+            provider_session_id: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            error_message: None,
+            started_at: Utc::now(),
+            completed_at: Some(Utc::now()),
+        })
+        .await
+        .unwrap();
+    let progress = format!(
+        "Updated the parser @coder. Next verify UTF-8. {}",
+        "あ".repeat(1600)
+    );
+    let items = [
+        (TurnItemKind::UserMessage, "Implement the fix"),
+        (TurnItemKind::FileChange, "src/parser.rs"),
+        (TurnItemKind::AssistantMessage, "Earlier status"),
+        (TurnItemKind::AssistantMessage, progress.as_str()),
+    ]
+    .into_iter()
+    .chain(std::iter::repeat_n(
+        (TurnItemKind::ToolCall, "code_grep"),
+        40,
+    ));
+    for (kind, text) in items {
+        state
+            .store
+            .append_turn_item(NewTurnItem {
+                thread_id: worker.id,
+                run_id,
+                kind,
+                summary: Some(text.into()),
+                payload: serde_json::Value::Null,
+                searchable_text: None,
+            })
+            .await
+            .unwrap();
+    }
+    let guard = state.coordinator.lock_thread(worker.id).await;
+    state
+        .coordinator
+        .notify_worker_ended_silently(
+            &guard,
+            worker.id,
+            run_id,
+            RunStatus::Failed,
+            Some("turn budget exceeded: 30 tool calls reached hard limit of 30"),
+        )
+        .await
+        .unwrap();
+    drop(guard);
+    let board = state
+        .coordinator
+        .get_board(coordinator.id)
+        .await
+        .unwrap()
+        .unwrap();
+    state.coordinator.interrupt_all().await;
+    let notice = board
+        .messages
+        .iter()
+        .find(|message| message.sender == "system")
+        .unwrap();
+    assert!(
+        notice.text.contains("stopped on turn budget"),
+        "{}",
+        notice.text
+    );
+    assert!(
+        notice
+            .text
+            .contains("Updated the parser (at)coder. Next verify UTF-8."),
+        "{}",
+        notice.text
+    );
+    assert!(
+        notice.text.contains("File changes recorded: yes"),
+        "{}",
+        notice.text
+    );
+    assert!(
+        !notice.text.contains("code_grep") && !notice.text.contains("Earlier status"),
+        "{}",
+        notice.text
+    );
+    assert_eq!(mentions_in(&notice.text), vec!["coordinator".to_owned()]);
+    assert!(notice.text.len() <= MAX_MESSAGE_BYTES);
+    validate_text(&notice.text).unwrap();
 }
 
 #[tokio::test]
