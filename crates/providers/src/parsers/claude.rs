@@ -53,7 +53,7 @@ impl Parser {
                 if let Some(usage) = usage {
                     push_usage_fields(out, ProviderId::Claude, usage);
                 }
-                stream_json_result_without_usage(event, out);
+                complete_json_result(event, out);
             }
             "error" | "failed" | "rate_limit" | "rate_limited" => out.push(error_event(event)),
             "rate_limit_event"

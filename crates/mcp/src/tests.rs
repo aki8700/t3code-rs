@@ -357,6 +357,10 @@ fn tool_argument_fields_match_the_declared_schemas() {
                 thread_id,
                 limit,
                 before_ordinal,
+                around_ordinal,
+                expected_hash,
+                expected_commit,
+                max_bytes,
                 item_id
             }),
         ),

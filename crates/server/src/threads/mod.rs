@@ -1,3 +1,5 @@
+mod context;
+mod git;
 mod handoff;
 mod orchestrator;
 mod worktree;

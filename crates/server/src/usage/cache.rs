@@ -137,12 +137,12 @@ impl UsageScanCache {
         offset: i32,
         refresh: bool,
     ) -> CoreResult<UsageResponse> {
-        if refresh
+        let needs_refresh = refresh
             || self
                 .snapshot
                 .as_ref()
-                .is_none_or(|snapshot| snapshot.stamp.elapsed() >= SNAPSHOT_TTL)
-        {
+                .is_none_or(|snapshot| snapshot.stamp.elapsed() >= SNAPSHOT_TTL);
+        if needs_refresh {
             let mut seen = HashSet::new();
             if let Some(home) = home {
                 self.scan(home, ".claude", "projects", ProviderId::Claude, &mut seen);
@@ -157,7 +157,9 @@ impl UsageScanCache {
                 reports: HashMap::new(),
             });
         }
-        let snapshot = self.snapshot.as_mut().expect("usage snapshot initialized");
+        let snapshot = self.snapshot.as_mut().ok_or_else(|| {
+            t3_core::CoreError::Internal("usage snapshot missing after refresh".into())
+        })?;
         Ok(snapshot
             .reports
             .entry((days, offset))

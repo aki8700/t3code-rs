@@ -16,7 +16,7 @@ pub(crate) async fn index() -> Response {
 }
 
 pub(crate) async fn task_board() -> Response {
-    asset("task-board.html")
+    asset("index.html")
 }
 
 pub(crate) async fn named(Path(name): Path<String>) -> Response {

@@ -10,6 +10,7 @@ mod tests {
         for url in [
             "file:///tmp/example",
             "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
             "-flag",
             "//example.com",
             "https:example.com",
@@ -41,6 +42,10 @@ mod tests {
             "http://localhost:/path",
             "http://127.1:3774",
             "http://[::1]:3774",
+            "http://0.0.0.0:3774",
+            "http://192.168.1.10:3774",
+            "http://10.0.0.1:3774",
+            "http://127.0.0.2:3774",
         ] {
             assert!(app_url(raw).is_none(), "{raw}");
         }
@@ -61,6 +66,7 @@ mod tests {
             "http://127.0.0.1:3775/",
             "http://localhost:3774/",
             "http://127.0.0.1:3774@example.com/",
+            "http://192.168.1.10:3774/",
         ] {
             assert_eq!(
                 navigation(raw, &app),
@@ -70,9 +76,14 @@ mod tests {
         for raw in [
             "file:///tmp/index.html",
             "javascript:void(0)",
+            "javascript:alert(document.cookie)",
+            "data:text/html,<script>alert(1)</script>",
+            "data:application/octet-stream;base64,AA==",
+            "blob:https://example.com/uuid",
             "about:srcdoc",
         ] {
-            assert_eq!(navigation(raw, &app), Navigation::Block);
+            assert_eq!(navigation(raw, &app), Navigation::Block, "{raw}");
+            assert!(app_url(raw).is_none(), "{raw}");
         }
 
         let remote = Url::parse("https://example.com/").unwrap().origin();

@@ -412,7 +412,7 @@ async fn mock_rest_mcp_worktrees_handoff_search_compression_and_attachments() {
             .unwrap()
     };
     let response = request(&app, upload(content.clone())).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::CREATED);
     let attachment: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(attachment["thread_id"], json!(id));

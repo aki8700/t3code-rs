@@ -21,7 +21,7 @@ impl Rollup {
         self.cost += cost;
         self.tokens.add(sample.tokens);
         self.sessions.insert(session);
-        self.requests += 1;
+        self.requests = self.requests.saturating_add(1);
     }
 
     fn totals(&self) -> Totals {
@@ -102,7 +102,7 @@ pub(super) fn aggregate<'a>(
         let hour = local_now
             .date()
             .and_hms_opt(local_now.hour(), 0, 0)
-            .expect("hour is valid")
+            .unwrap_or(local_now)
             .and_utc()
             - offset;
         (hour - Duration::hours(23), Duration::hours(1), 24, "hour")
@@ -110,11 +110,11 @@ pub(super) fn aggregate<'a>(
         let midnight = local_now
             .date()
             .and_hms_opt(0, 0, 0)
-            .expect("midnight is valid")
+            .unwrap_or(local_now)
             .and_utc()
             - offset;
         (
-            midnight - Duration::days(i64::from(days - 1)),
+            midnight - Duration::days(i64::from(days.saturating_sub(1))),
             Duration::days(1),
             days,
             "day",

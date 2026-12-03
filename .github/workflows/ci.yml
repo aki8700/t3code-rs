@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -33,11 +34,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting (rustfmt)
-        run: cargo fmt --all -- --check
+        shell: bash
+        run: |
+          set -o pipefail
+          printf '%s\n' "Check formatting (rustfmt)" > /tmp/ci-failed-step.txt
+          cargo fmt --all -- --check 2>&1 | tee /tmp/ci-step.log
 
       - name: Verify Info.plist version matches Cargo.toml
+        shell: bash
         run: |
-          python3 - <<'PY'
+          set -o pipefail
+          printf '%s\n' "Verify Info.plist version matches Cargo.toml" > /tmp/ci-failed-step.txt
+          python3 - <<'PY' 2>&1 | tee /tmp/ci-step.log
           import plistlib
           import re
           import tomllib
@@ -93,19 +101,98 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Cache eslint dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/t3code-lint-web
+          key: lint-web-${{ runner.os }}-${{ hashFiles('scripts/lint-web.sh') }}
+
       - name: Frontend JS syntax & static check
-        run: node scripts/check-web.mjs
+        shell: bash
+        run: |
+          set -o pipefail
+          printf '%s\n' "Frontend JS syntax & static check" > /tmp/ci-failed-step.txt
+          node scripts/check-web.mjs 2>&1 | tee /tmp/ci-step.log
 
       - name: Frontend undefined and unused identifiers (eslint)
-        run: scripts/lint-web.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          printf '%s\n' "Frontend undefined and unused identifiers (eslint)" > /tmp/ci-failed-step.txt
+          LINT_WEB_DEPS="$HOME/.cache/t3code-lint-web" scripts/lint-web.sh 2>&1 | tee /tmp/ci-step.log
 
       - name: Clippy lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -o pipefail
+          printf '%s\n' "Clippy lint" > /tmp/ci-failed-step.txt
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/ci-step.log
 
       - name: Run tests
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          printf '%s\n' "Run tests" > /tmp/ci-failed-step.txt
+          cargo test --workspace 2>&1 | tee /tmp/ci-step.log
 
       - name: Frontend & Script tests
+        shell: bash
         run: |
-          node --test web/js/*.test.mjs
-          python3 -m unittest scripts/test_harness_metrics.py
+          set -o pipefail
+          printf '%s\n' "Frontend & Script tests" > /tmp/ci-failed-step.txt
+          {
+            node --test web/js/*.test.mjs
+            python3 -m unittest scripts/test_harness_metrics.py
+          } 2>&1 | tee /tmp/ci-step.log
+
+      - name: Publish failure summary
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+
+          step = Path("/tmp/ci-failed-step.txt").read_text(encoding="utf-8", errors="replace").strip() if Path("/tmp/ci-failed-step.txt").exists() else "unknown"
+          raw = Path("/tmp/ci-step.log").read_text(encoding="utf-8", errors="replace") if Path("/tmp/ci-step.log").exists() else ""
+          ansi = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+          lines = [ansi.sub("", line) for line in raw.splitlines()]
+
+          interesting = []
+          patterns = re.compile(r"(error(\[|:)|FAILED|panicked at|Diff in |assertion|left:|right:|^\s*--> )")
+          for idx, line in enumerate(lines):
+              if patterns.search(line):
+                  start = max(0, idx - 1)
+                  end = min(len(lines), idx + 4)
+                  for j in range(start, end):
+                      if j not in interesting:
+                          interesting.append(j)
+          if interesting:
+              excerpt = "\n".join(lines[i] for i in interesting[:120])
+          else:
+              excerpt = "\n".join(lines[-80:])
+
+          if len(excerpt) > 3200:
+              excerpt = excerpt[-3200:]
+
+          sha_short = (os.environ.get("HEAD_SHA") or "")[:7]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          body = (
+              f"### CI Failure Summary (`{sha_short}`)\n\n"
+              f"- **Failed step**: `{step}`\n"
+              f"- **Run**: {run_url}\n\n"
+              f"```text\n{excerpt or '(no log captured)'}\n```\n"
+          )
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(body + "\n")
+
+          pr = os.environ.get("PR_NUMBER", "").strip()
+          if pr:
+              subprocess.run(["gh", "pr", "comment", pr, "--body", body], check=False)
+          PY
