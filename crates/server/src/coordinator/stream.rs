@@ -405,34 +405,43 @@ impl RunCoordinator {
     pub(super) fn hold_provider(&self, hold: ProviderHold) {
         let until = hold.until;
         tracing::warn!(provider = hold.provider.as_str(), model = ?hold.model, %until, "Holding queued runs until the provider limit resets");
-        if !self.0.holds.record(hold) {
+        if !self.0.holds.record(hold.clone()) {
             return;
         }
-        let coordinator = Arc::downgrade(&self.0);
-        let wait =
-            (until - Utc::now()).to_std().unwrap_or_default() + std::time::Duration::from_secs(1);
+        let scope_key = match &hold.model {
+            Some(model) => format!("{}:{model}", hold.provider.as_str()),
+            None => format!("{}:*", hold.provider.as_str()),
+        };
+        let persisted = t3_core::ProviderHold {
+            scope_key,
+            provider: hold.provider,
+            model: hold.model,
+            until: hold.until,
+            reason: hold.reason,
+        };
+        let store = self.0.store.clone();
+        let scheduler = self.0.scheduler.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            if let Some(coordinator) = coordinator.upgrade()
-                && let Err(error) = RunCoordinator(coordinator).resume_queued_runs().await
-            {
-                tracing::warn!(%error, "Could not resume runs held for a provider limit");
+            if let Err(error) = store.upsert_provider_hold(persisted).await {
+                tracing::warn!(%error, "Could not persist provider hold");
             }
+            scheduler.notify();
         });
+        self.0.scheduler.notify();
     }
 
     /// Releases a provider hold early, e.g. after its quota was reset by a credit.
     pub(crate) async fn release_provider_hold(&self, provider: ProviderId) {
-        let released_at = Utc::now();
         if let Err(error) = self
             .0
             .store
-            .record_provider_hold_release(&provider, released_at)
+            .delete_provider_holds_for_provider(&provider)
             .await
         {
-            tracing::warn!(%error, provider = provider.as_str(), "Could not persist provider hold release");
+            tracing::warn!(%error, provider = provider.as_str(), "Could not delete persisted provider hold");
         }
         self.0.holds.release(provider);
+        self.0.scheduler.notify();
         if let Err(error) = self.resume_queued_runs().await {
             tracing::warn!(%error, "Could not resume runs after releasing a provider hold");
         }
