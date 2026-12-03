@@ -1,20 +1,17 @@
 //! Resume a terminal quota-limited swarm turn, including after a daemon restart.
 use super::*;
 use chrono::{DateTime, Duration, Local, NaiveTime, TimeZone};
-use rusqlite::OptionalExtension;
 use tokio::sync::oneshot;
 
 pub(super) const CONTEXT_NOTICE: &str = "利用枠のリセット予定を記録しました";
 const RESUME: &str = "[system] 利用枠が戻ったので再開します。";
 pub(super) type Timers = StdMutex<HashMap<Uuid, (Uuid, oneshot::Sender<()>)>>;
-type PersistedProviderHold = (String, String, String, String);
 
 pub(super) fn deadline(message: &str, ended: DateTime<Utc>) -> DateTime<Utc> {
     message_deadline(message, ended.with_timezone(&Local)).unwrap_or(ended + Duration::minutes(30))
 }
 
 fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<DateTime<Utc>> {
-    // Prefer the absolute timestamp appended by the driver or persisted at completion.
     for (offset, key) in message.rmatch_indices("reset_at") {
         let tail = &message[offset + key.len()..];
         let raw = tail
@@ -72,37 +69,8 @@ fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<Da
 
 impl RunCoordinator {
     async fn restore_provider_holds(&self) -> CoreResult<()> {
-        let (rows, releases): (Vec<PersistedProviderHold>, HashMap<String, DateTime<Utc>>) = self
-            .sql(|db| {
-                let mut releases = HashMap::new();
-                let mut release_query =
-                    db.prepare("SELECT provider, released_at FROM provider_hold_releases")?;
-                for row in release_query.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })? {
-                    let (provider, released_at) = row?;
-                    let released_at = DateTime::parse_from_rfc3339(&released_at)
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
-                        .with_timezone(&Utc);
-                    releases.insert(provider, released_at);
-                }
-                let mut query = db.prepare(
-                    "SELECT provider, model, error_message, completed_at FROM runs
-                     WHERE completed_at IS NOT NULL AND
-                       (status=?1 OR (status=?2 AND error_message GLOB 'usage_limit:*'))",
-                )?;
-                let rows = query
-                    .query_map(
-                        rusqlite::params![
-                            json!(RunStatus::RateLimited).to_string(),
-                            json!(RunStatus::Failed).to_string()
-                        ],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok((rows, releases))
-            })
-            .await?;
+        let releases = self.0.store.load_provider_hold_releases().await?;
+        let rows = self.0.store.list_rate_limited_runs().await?;
         for (provider, model, error, ended) in rows {
             let ended_at = DateTime::parse_from_rfc3339(&ended)
                 .map_err(|error| CoreError::Storage(error.to_string()))?
@@ -257,19 +225,10 @@ impl RunCoordinator {
         thread_id: Uuid,
         run_id: Uuid,
     ) -> CoreResult<ResumeContext> {
-        let ordinal: Option<i64> = self
-            .sql(move |db| {
-                db.query_row(
-                    "SELECT ordinal FROM turn_items WHERE run_id=?1 AND (kind=?2 OR (kind=?3 AND summary=?4))
-                     ORDER BY (kind=?3) DESC, ordinal LIMIT 1",
-                    [
-                        run_id.to_string(),
-                        json!(TurnItemKind::UserMessage).to_string(),
-                        json!(TurnItemKind::SystemNotice).to_string(), CONTEXT_NOTICE.into(),
-                    ],
-                    |row| row.get(0),
-                ).optional()
-            })
+        let ordinal = self
+            .0
+            .store
+            .quota_prompt_context_ordinal(run_id, CONTEXT_NOTICE)
             .await?;
         let Some(ordinal) = ordinal else {
             return Ok(ResumeContext::default());
@@ -287,32 +246,12 @@ impl RunCoordinator {
         }
     }
 
-    // Only the latest run may resume. Also repair missing notices for superseded turns
-    // on startup if shutdown interrupted their finalization after the durable quota notice.
     async fn limited_turns(&self, thread_id: Option<Uuid>) -> CoreResult<Vec<LimitedTurn>> {
-        let encoded: Vec<String> = self.sql(move |db| {
-            let mut query = db.prepare(
-                "SELECT json_object('thread_id', m.thread_id, 'role', m.role, 'name', m.name,
-                        'board_id', m.board_id, 'id', r.id, 'status', json(r.status),
-                        'ended', r.completed_at, 'error', coalesce(r.error_message, ''), 'prompt', r.prompt,
-                        'model_selection', json_object('provider', json(r.provider), 'model', r.model, 'effort', r.effort),
-                        'latest', r.id=latest.id)
-                 FROM swarm_members m JOIN threads t ON t.id=m.thread_id
-                 JOIN runs latest ON latest.id=(
-                     SELECT id FROM runs WHERE thread_id=m.thread_id ORDER BY ordinal DESC LIMIT 1)
-                 JOIN runs r ON r.thread_id=m.thread_id
-                 WHERE (?3 IS NULL OR m.thread_id=?3) AND t.archived=0 AND m.state<>'killed'
-                   AND r.completed_at IS NOT NULL
-                   AND (r.status=?1 OR (r.status=?2 AND r.error_message GLOB 'usage_limit:*'))
-                   AND (r.id=latest.id OR (?3 IS NULL AND NOT EXISTS (
-                       SELECT 1 FROM swarm_messages WHERE board_id=m.board_id AND sender='system' AND sender_run_id=r.id)
-                       AND EXISTS (SELECT 1 FROM turn_items WHERE run_id=r.id AND kind=?4 AND summary=?5)))"
-            )?;
-            query.query_map(rusqlite::params![
-                json!(RunStatus::RateLimited).to_string(), json!(RunStatus::Failed).to_string(),
-                thread_id.map(|id| id.to_string()), json!(TurnItemKind::SystemNotice).to_string(), CONTEXT_NOTICE
-            ], |row| row.get(0))?.collect()
-        }).await?;
+        let encoded = self
+            .0
+            .store
+            .list_limited_swarm_turns(thread_id, CONTEXT_NOTICE)
+            .await?;
         encoded
             .iter()
             .map(|text| {
@@ -322,8 +261,6 @@ impl RunCoordinator {
     }
 
     pub(crate) async fn restore_quota_resumes(&self, excluded: &HashSet<Uuid>) -> CoreResult<()> {
-        // Startup calls this before accepting requests. Every timer also rechecks the
-        // persisted run identity under the thread lock at dispatch.
         self.restore_provider_holds().await?;
         for run in self.limited_turns(None).await? {
             let _guard = self.lock_thread(run.thread_id).await;
@@ -354,24 +291,11 @@ impl RunCoordinator {
         until: DateTime<Utc>,
     ) -> CoreResult<()> {
         let signature = format!("worker {name} ended ({status:?}) without posting");
-        // Older t3d versions wrote the silent-worker notice without a sender_run_id.
         let present = self
-            .sql(move |db| {
-                db.query_row(
-                    "SELECT 1 FROM swarm_messages WHERE board_id=?1 AND sender='system'
-             AND (sender_run_id=?2 OR (sender_run_id IS NULL AND created_at>=?3 AND instr(text,?4)>0)) LIMIT 1",
-                    rusqlite::params![
-                        board_id.to_string(),
-                        run_id.to_string(),
-                        ended.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-                        signature
-                    ],
-                    |_| Ok(()),
-                )
-                .optional()
-            })
-            .await?
-            .is_some();
+            .0
+            .store
+            .has_quota_notice(board_id, run_id, ended, &signature)
+            .await?;
         if !present {
             self.0
                 .store
@@ -496,24 +420,16 @@ mod tests {
             .await
             .unwrap();
         let run_id = Uuid::new_v4();
-        let db = rusqlite::Connection::open(state.config.db_path()).unwrap();
-        db.execute(
-            "INSERT INTO runs (id, thread_id, ordinal, provider, model, status, prompt,
-                               error_message, started_at, completed_at)
-             VALUES (?1, ?2, 1, ?3, ?4, ?5, 'quota', ?6, ?7, ?8)",
-            rusqlite::params![
-                run_id.to_string(),
-                thread_id.to_string(),
-                json!(ProviderId::Mock).to_string(),
-                "mock",
-                json!(RunStatus::RateLimited).to_string(),
-                "usage_limit: reset_at: 2030-11-30T01:00:00Z",
-                now.to_rfc3339(),
-                now.to_rfc3339(),
-            ],
+        t3_store::insert_test_rate_limited_run(
+            &state.config.db_path(),
+            run_id,
+            thread_id,
+            &ProviderId::Mock,
+            "mock",
+            "usage_limit: reset_at: 2030-11-30T01:00:00Z",
+            now,
         )
         .unwrap();
-        drop(db);
 
         state
             .coordinator
@@ -569,18 +485,16 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let db = rusqlite::Connection::open(state.config.db_path()).unwrap();
-            db.execute(
-                "INSERT INTO runs (id,thread_id,ordinal,provider,model,status,prompt,error_message,started_at,completed_at)
-                 VALUES (?1,?2,1,?3,?4,?5,'quota',?6,?7,?7)",
-                rusqlite::params![
-                    Uuid::new_v4().to_string(), thread_id.to_string(),
-                    json!(provider).to_string(), model,
-                    json!(RunStatus::RateLimited).to_string(),
-                    format!("{model} limit: reset_at: 2030-11-30T01:00:00Z"),
-                    now.to_rfc3339(),
-                ],
-            ).unwrap();
+            t3_store::insert_test_rate_limited_run(
+                &state.config.db_path(),
+                Uuid::new_v4(),
+                thread_id,
+                &provider,
+                model,
+                &format!("{model} limit: reset_at: 2030-11-30T01:00:00Z"),
+                now,
+            )
+            .unwrap();
         }
 
         fn selection(provider: ProviderId, model: &str) -> ModelSelection {
@@ -723,24 +637,14 @@ mod tests {
             drop(state);
         }
 
-        let db = rusqlite::Connection::open(config.db_path()).unwrap();
-        db.execute_batch("DROP TABLE provider_hold_releases")
-            .unwrap();
-        drop(db);
+        t3_store::drop_provider_hold_releases_table(&config.db_path()).unwrap();
         let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
-        let db = rusqlite::Connection::open(state.config.db_path()).unwrap();
-        let table_exists: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_hold_releases')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let table_exists =
+            t3_store::has_provider_hold_releases_table(&state.config.db_path()).unwrap();
         assert!(
             table_exists,
             "opening an existing pre-change database creates the release table"
         );
-        drop(db);
         drop(state);
     }
 
