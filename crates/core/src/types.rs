@@ -992,6 +992,20 @@ mod tests {
             21
         );
     }
+
+    #[test]
+    fn swarm_worker_role_defaults_to_worker_and_roundtrips() {
+        assert_eq!(SwarmWorkerRole::default(), SwarmWorkerRole::Worker);
+        assert_eq!(SwarmWorkerRole::Worker.as_str(), "worker");
+        assert_eq!(SwarmWorkerRole::Reviewer.as_str(), "reviewer");
+        let spec: SwarmWorkerSpec =
+            serde_json::from_str(r#"{"name":"coder","brief":"implement"}"#).unwrap();
+        assert_eq!(spec.role, SwarmWorkerRole::Worker);
+        let rev: SwarmWorkerSpec =
+            serde_json::from_str(r#"{"name":"auditor","brief":"review","role":"reviewer"}"#)
+                .unwrap();
+        assert_eq!(rev.role, SwarmWorkerRole::Reviewer);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1029,6 +1043,23 @@ pub struct SwarmBoardSnapshot {
     pub head_seq: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmWorkerRole {
+    #[default]
+    Worker,
+    Reviewer,
+}
+
+impl SwarmWorkerRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SwarmWorkerSpec {
     pub name: String,
@@ -1038,4 +1069,6 @@ pub struct SwarmWorkerSpec {
     pub effort: Option<String>,
     #[serde(default)]
     pub isolation: IsolationMode,
+    #[serde(default)]
+    pub role: SwarmWorkerRole,
 }
