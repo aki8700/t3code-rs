@@ -836,9 +836,7 @@ impl TestWriteBlocker {
     }
 
     pub fn rollback(self) -> CoreResult<()> {
-        self.0
-            .execute_batch("ROLLBACK;")
-            .map_err(storage_error)
+        self.0.execute_batch("ROLLBACK;").map_err(storage_error)
     }
 }
 
