@@ -10,7 +10,7 @@ mod local;
 mod platform;
 
 use args::{Cli, Command};
-use config::{legacy_source, read_config};
+use config::read_config;
 use display::{
     format_diff_output, format_limits_table, format_merge_result, format_monitor_table,
     format_threads_table, merge_has_conflict,
@@ -216,22 +216,6 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
             let report = store.gc_storage(&cfg.attachments_dir(), apply).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             gc_orphan_worktrees(&store, &cfg.worktrees_dir(), apply).await;
-        }
-        Command::ImportProjects { from, data_dir } => {
-            let cfg = local_config(data_dir);
-            let from = legacy_source(from, &cfg.db_path())?;
-            let count = local_store(Some(cfg.data_dir))?
-                .import_projects_from_t3_sqlite(&from)
-                .await?;
-            println!("Imported {count} project(s).");
-        }
-        Command::ImportHistory { from, data_dir } => {
-            let cfg = local_config(data_dir);
-            let from = legacy_source(from, &cfg.db_path())?;
-            let report = local_store(Some(cfg.data_dir))?
-                .import_history_from_t3_sqlite(&from)
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::AuditPrivacy { config } => {
             let report = t3_server::audit_privacy(&read_config(config.as_deref())?);

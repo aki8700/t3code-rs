@@ -5,7 +5,10 @@ use uuid::Uuid;
 pub(super) const DEFAULT_URL: &str = "http://127.0.0.1:3774";
 
 #[derive(Parser)]
-#[command(version, about = "Run and manage a local t3code-rs server")]
+#[command(
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("T3_BUILD_REVISION"), ")"),
+    about = "Run and manage a local t3code-rs server"
+)]
 pub(super) struct Cli {
     #[command(subcommand)]
     pub(super) command: Command,
@@ -140,20 +143,6 @@ pub(super) enum Command {
         /// Remove unreferenced storage. Stop the server first.
         #[arg(long)]
         apply: bool,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-    },
-    /// Read only project records from a legacy T3 SQLite database.
-    ImportProjects {
-        #[arg(long)]
-        from: Option<PathBuf>,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-    },
-    /// Import history from a read-only legacy T3 SQLite database.
-    ImportHistory {
-        #[arg(long)]
-        from: Option<PathBuf>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },

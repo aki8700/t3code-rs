@@ -30,7 +30,6 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
             ("neon", Tier3Arch),
         ],
         Mock => &[("mock-fast", Tier0FreeLocal)],
-        _ => &[],
     };
     entries
         .iter()
@@ -79,7 +78,6 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
         }
         ProviderId::GeminiApp => 0, // The app does not expose a context limit.
         ProviderId::Mock => 200_000,
-        _ => 0,
     }
 }
 
@@ -90,7 +88,6 @@ fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
         ProviderId::OpenCode => &["low", "medium", "high", "max"],
         ProviderId::GeminiApp => &["low", "standard", "high", "app"],
         ProviderId::Mock => &[],
-        _ => &[],
     };
     ModelSpec {
         provider: provider.clone(),

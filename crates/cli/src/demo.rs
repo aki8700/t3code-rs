@@ -7,8 +7,8 @@ use std::{
 };
 use t3_core::{
     InteractionMode, ModelSelection, NewTurnItem, ProviderId, Run, RunStatus, RuntimeMode,
-    ServerConfig, Store, SwarmMember, SwarmMemberState, SwarmRole, Thread, ThreadStatus,
-    TurnItemKind,
+    RuntimeSettings, ServerConfig, Store, SwarmMember, SwarmMemberState, SwarmRole, Thread,
+    ThreadStatus, TurnItemKind,
 };
 use t3_store::SqliteStore;
 use uuid::Uuid;
@@ -62,11 +62,14 @@ pub(crate) async fn run_demo(
         port,
         data_dir: sandbox.data_dir.clone(),
         enabled_providers: vec![ProviderId::Mock],
-        default_model: ModelSelection {
-            provider: ProviderId::Mock,
-            model: "mock".into(),
-            effort: None,
-            agent: None,
+        runtime: RuntimeSettings {
+            default_model: ModelSelection {
+                provider: ProviderId::Mock,
+                model: "mock".into(),
+                effort: None,
+                agent: None,
+            },
+            ..RuntimeSettings::default()
         },
         ..ServerConfig::default()
     };

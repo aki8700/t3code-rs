@@ -53,7 +53,6 @@ impl Parser {
             }
             ProviderId::OpenCode => first_string(event, &["sessionID", "session_id"]),
             ProviderId::GeminiApp | ProviderId::Mock => None,
-            _ => None,
         };
         if let Some(session) = session.filter(|session| !session.is_empty())
             && self.session.as_deref() != Some(session)
@@ -68,7 +67,6 @@ impl Parser {
             ProviderId::Codex => self.codex(event, &mut out),
             ProviderId::OpenCode => self.opencode(event, &mut out),
             ProviderId::GeminiApp | ProviderId::Mock => {}
-            _ => {}
         }
         out
     }
