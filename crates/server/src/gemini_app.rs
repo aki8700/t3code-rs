@@ -351,13 +351,11 @@ impl Desktop<'_> {
                 && scoped.as_ref().is_ok_and(|state| !snapshot_complete(state));
             let scoped = if retry_truncated_primary {
                 saw_truncated = true;
-                self.snapshot().await
+                self.snapshot().await?
             } else {
-                scoped
+                scoped?
             };
-            let Ok(state) = scoped else {
-                continue;
-            };
+            let state = scoped;
             let controls = nodes(&state);
             let complete = snapshot_complete(&state);
             saw_truncated |= !complete;
@@ -1036,6 +1034,60 @@ impl StableAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incomplete_scoped_window_is_read_again_before_clicking() {
+        use std::os::unix::fs::PermissionsExt;
+        for (scenario, expected_error) in [
+            ("scoped_truncated_once", None),
+            (
+                "scoped_truncated_always",
+                Some("画面を完全に取得できません"),
+            ),
+            (
+                "scoped_truncated_window_changed",
+                Some("操作対象のウインドウが変わりました"),
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("gemini-cua-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let bin = dir.join("cua.py");
+            let state_file = bin.with_extension("json");
+            std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                &state_file,
+                json!({
+                    "scenario":scenario,"busy":1,"sidebar":true,"chat":0,"draft":"",
+                    "sent":"","menu":false,"retried":false,"model":"hydrogen",
+                    "conversations":[[]],"submitted":[]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut desktop = Desktop {
+                bin: &bin,
+                window: None,
+            };
+            let result = desktop.chat_window().await;
+            let persisted: Value =
+                serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            if let Some(expected_error) = expected_error {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(expected_error), "{scenario}: {error}");
+            } else {
+                let state = result.unwrap();
+                assert!(snapshot_complete(&state));
+                assert!(composer(&state).is_some());
+                assert!(chat_controls(&nodes(&state)));
+            }
+            assert_eq!(persisted["clicks"].as_u64().unwrap_or(0), 0, "{scenario}");
+            assert_eq!(persisted["scoped_reads"], 2, "{scenario}");
+            assert_eq!(persisted["sidebar"], true, "{scenario}");
+        }
+    }
 
     #[test]
     fn options_parse_accepts_valid_flags_and_double_dash() {

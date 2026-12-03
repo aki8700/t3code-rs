@@ -17,6 +17,12 @@ def button(i, identifier, label="", selected=False):
                 states=["enabled", "selected"] if selected else ["enabled"])
 
 if method == "getAppState":
+    scoped_reads = 0
+    if "windowId" in args and s.get("scenario") in (
+        "scoped_truncated_once", "scoped_truncated_always", "scoped_truncated_window_changed"
+    ):
+        scoped_reads = s["scoped_reads"] = s.get("scoped_reads", 0) + 1
+        path.write_text(json.dumps(s))
     if not s["busy"]:
         s["busy"] = 1
         path.write_text(json.dumps(s))
@@ -45,15 +51,27 @@ if method == "getAppState":
         children = [item for child in node.get("children", []) if (item := filtered(child, query))]
         if children or any(query in str(node.get(k) or "") for k in ["role", "identifier", "description", "value"]):
             return dict(node, children=children)
+    scoped_truncated = scoped_reads == 1 or (
+        scoped_reads > 0 and s.get("scenario") == "scoped_truncated_always"
+    )
+    if scoped_truncated:
+        controls = [node for node in controls if node.get("identifier") in (
+            "sidebar_toggle", "sidebar_header_search"
+        )]
     q = args.get("query")
     if q:
         controls = [item for node in controls if (item := filtered(node, q))]
-    print(json.dumps({"state":{"info":{"window":{"id":1}},"accessibility":{"nodes":controls}}}))
+    window_id = 2 if scoped_reads > 1 and s.get("scenario") == "scoped_truncated_window_changed" else 1
+    state = {"info":{"window":{"id":window_id}},"accessibility":{"nodes":controls}}
+    if scoped_truncated:
+        state["accessibility"]["truncated"] = True
+    print(json.dumps({"state":state}))
 elif method == "setValue":
     assert args["elementIndex"] == 3
     s["draft"] = args["value"]
     print('{"accepted":true}')
 elif method == "click":
+    s["clicks"] = s.get("clicks", 0) + 1
     i = args["elementIndex"]
     if i == 1: s["menu"] = True
     elif i == 2: s["sidebar"] = not s["sidebar"]
