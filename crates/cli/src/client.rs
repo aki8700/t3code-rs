@@ -834,7 +834,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_success_handles_non_2xx_json_text_and_empty_bodies() {
         let nested_url = spawn_mock_http_response(
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 29\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"bad\"}}",
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"bad\"}}",
         )
         .await;
         let err = list_threads(&nested_url, None, false, 10)
