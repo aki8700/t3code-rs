@@ -232,8 +232,6 @@ pub(super) fn parse_idle_timeout(val: Option<&str>) -> Duration {
 }
 
 pub(super) fn configured_idle_timeout() -> Duration {
-    let raw = std::env::var(IDLE_TIMEOUT_ENV)
-        .ok()
-        .or_else(|| std::env::var(LEGACY_IDLE_STDOUT_TIMEOUT_ENV).ok());
+    let raw = std::env::var(IDLE_TIMEOUT_ENV).ok();
     parse_idle_timeout(raw.as_deref())
 }

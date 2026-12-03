@@ -150,17 +150,6 @@ pub fn format_delegated_error(provider: ProviderId, model: &str, run_error: &str
     format_worker_error(class, provider, model, reset_at, message)
 }
 
-/// Account-level exhaustion (weekly or plan quota) cannot be cleared by waiting a few minutes.
-pub fn is_quota_exhausted(message: &str) -> bool {
-    is_usage_limit(&normalize(message), ProviderId::Mock)
-}
-
-/// Returns true when a rate-limit event should not be retried on the same model.
-pub fn is_hard_rate_limit(retry_after_secs: u64, message: &str) -> bool {
-    retry_after_secs > MAX_RETRY_AFTER_SECS
-        || classify_rate_limit(ProviderId::Mock, message, None) == FailureClass::UsageLimit
-}
-
 fn normalize(message: &str) -> String {
     message
         .to_ascii_lowercase()
@@ -555,30 +544,5 @@ mod tests {
                 Some(StreamEvent::RateLimited { .. })
             ));
         }
-    }
-
-    #[test]
-    fn quota_detection_is_case_insensitive() {
-        assert!(is_quota_exhausted("WEEKLY cap"));
-        assert!(is_quota_exhausted("Usage Limit"));
-        assert!(is_quota_exhausted("You've HIT YOUR LIMIT"));
-        assert!(is_quota_exhausted("Account QUOTA exceeded"));
-        assert!(!is_quota_exhausted("rate limited, retry shortly"));
-    }
-
-    #[test]
-    fn hard_rate_limit_triggers_on_long_wait_or_quota_exhaustion() {
-        assert!(!is_hard_rate_limit(0, "temporary rate limit"));
-        assert!(!is_hard_rate_limit(
-            MAX_RETRY_AFTER_SECS,
-            "temporary rate limit"
-        ));
-        assert!(is_hard_rate_limit(
-            MAX_RETRY_AFTER_SECS + 1,
-            "temporary rate limit"
-        ));
-        assert!(is_hard_rate_limit(0, "Weekly usage limit reached"));
-        assert!(is_hard_rate_limit(15, "You've hit your limit"));
-        assert!(is_hard_rate_limit(30, "Quota exceeded"));
     }
 }
