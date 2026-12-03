@@ -9,3 +9,4 @@
 /swift-cua/.build*
 /swift-cua/build/
 /swift-cua/.devhome/
+__pycache__/
