@@ -17,12 +17,11 @@
   .topbar { padding-left: 12px; gap: 6px; }
   html.t3-desktop .topbar, html.t3-desktop .app[data-sb] .topbar { padding-left: 78px; }
   html.t3-desktop .sb-open { margin-left: 0; }
-  .tb-actions .lbl, .wide-only, .proj-pill, .branch-pill, .crumb { display: none !important; }
+  .tb-actions .lbl, .wide-only, .proj-pill, .branch-pill, .crumb-parent { display: none !important; }
+  .crumb-project > span:not(.iw):not(.sep) { max-width: 100px; }
   .tbtn { padding: 0 8px; min-width: 30px; justify-content: center; }
   #btn-children { gap: 3px; }
   .main[data-view="hero"] .proj-pill { display: inline-flex !important; }
-  .timeline { padding: 16px 14px; font-size: 14.5px; }
-  .dock { padding-left: 10px; padding-right: 10px; }
   .hero-keys { display: none; }
   .s-body { padding-left: 11px; }
   .sbytes { display: none; }
@@ -56,12 +55,15 @@
   .tbtn .diff-badge { font-size: 10px; }
 }
 @media (pointer: coarse) {
+  .sb-tools .ibtn { width: 40px; height: 40px; }
+  .sb-tools { padding-left: 8px; padding-right: 8px; }
   #prompt, .inp, .mp-search, .srch-input, .title-edit { font-size: 16px; }
   .ibtn, .ibtn.sm, .ibtn.xs, .round-btn { width: 40px; height: 40px; }
   .btn, .btn.sm, .btn.xs, .tbtn, .chip-btn, .model-pill, .seg button, .seg.mini button, .mp-effort .seg button { min-height: 40px; }
   .chip-btn, .model-pill { min-width: 40px; justify-content: center; }
   .tbtn { min-width: 40px; justify-content: center; }
-  .inp, .inp.sm, .switch, .brand, .bubble-toggle, .link.notice-open, .load-older, .ckpt, .jump { min-height: 40px; }
+  .inp, .inp.sm, .switch, .brand, .bubble-toggle, .link.notice-open, .load-older, .ckpt, .jump,
+  .hero-project-select, .hero-options > summary { min-height: 40px; }
   .foot-row, .usage-row, .menu-item, .mp-row, .pg-toggle, .more, .add-project, .empty-toggle, .proj-chip, .recent-chip { min-height: 40px; }
   .mp-pills button, .cb-head button, .steps-more, .title-btn, .att-file, .fchip, .sw-chip, .swarm-cta, .preset-card, .sw-post-row .inp { min-height: 40px; }
   .sw-post-row .inp { font-size: 16px; }

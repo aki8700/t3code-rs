@@ -39,6 +39,7 @@ export const ICONS = {
   palette: '<path d="M12 3a9 9 0 1 0 0 18c1.2 0 2-.9 2-2 0-.6-.2-1-.6-1.4-.3-.4-.6-.8-.6-1.4 0-1.1.9-2 2-2h2.4c2.1 0 3.8-1.7 3.8-3.8C21 6 17 3 12 3z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10.5" cy="7.5" r="1"/><circle cx="15" cy="7.8" r="1"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   folderPlus: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   clip: '<path d="M21 11l-9 9a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8"/>',
   stop: '<rect class="fill" x="7" y="7" width="10" height="10" rx="2"/>',
   arrowUp: '<path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/>',
@@ -54,6 +55,7 @@ export const ICONS = {
   check: '<path d="M5 12.500l4.500 4.500L19 7.500"/>',
   chevron: '<path d="M9 6l6 6-6 6"/>',
   chevDown: '<path d="M6 9l6 6 6-6"/>',
+  ellipsis: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   terminal: '<path d="M5 7l5 5-5 5M12.500 17H19"/>',
   tool: '<path d="M14.700 6.300a4 4 0 0 0 5 5L11 20a2.100 2.100 0 0 1-3-3l8.700-8.700a4 4 0 0 0-5-5l2.600 2.600-.600 3-3 .600-2.600-2.600a4 4 0 0 0 5 5"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/>',
@@ -257,10 +259,10 @@ export function wireDesktop() {
   });
 }
 
-export const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', 'open-code': 'OpenCode', mock: 'Mock' };
-export const PROVIDER_FALLBACK = ['claude', 'codex', 'open-code'];
+export const PROVIDER_LABEL = { claude: 'Claude', codex: 'Codex', 'open-code': 'OpenCode', opencode: 'OpenCode', antigravity: 'Antigravity', 'gemini-app': 'Gemini for Mac', mock: 'Mock' };
+export const PROVIDER_FALLBACK = ['claude', 'codex', 'antigravity', 'open-code'];
 export const provLabel = (p) => PROVIDER_LABEL[p] || p || '?';
-export const provClass = (p) => `p-${p || 'mock'}`;
+export const provClass = (p) => `p-${p === 'opencode' ? 'open-code' : p || 'mock'}`;
 export const provDot = (p, extra = '') => h('span', { class: `pdot ${provClass(p)} ${extra}`, title: provLabel(p) });
 export const TIERS = {
   0: { label: 'Tier 0 無料/ローカル' },

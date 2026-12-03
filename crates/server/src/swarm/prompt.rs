@@ -96,7 +96,11 @@ pub(crate) fn can_omit_mcp_fallback(
             RuntimeMode::FullAccess | RuntimeMode::AutoAcceptEdits
         ),
         ProviderId::Codex | ProviderId::OpenCode => runtime_mode == RuntimeMode::FullAccess,
-        ProviderId::GeminiApp | ProviderId::Mock | ProviderId::Unknown(_) => false,
+        // agy loads t3rs from its own registry, so injection alone does not guarantee it.
+        ProviderId::Antigravity
+        | ProviderId::GeminiApp
+        | ProviderId::Mock
+        | ProviderId::Unknown(_) => false,
     }
 }
 

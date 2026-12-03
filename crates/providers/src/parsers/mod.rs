@@ -5,6 +5,7 @@ use t3_core::{
     types::{ProviderId, TurnItemKind},
 };
 
+mod antigravity;
 mod claude;
 mod codex;
 mod opencode;
@@ -52,6 +53,9 @@ impl Parser {
                 string(event, "thread_id").filter(|_| kind(event) == "thread.started")
             }
             ProviderId::OpenCode => first_string(event, &["sessionID", "session_id"]),
+            ProviderId::Antigravity => {
+                string(event, "conversation_id").filter(|_| string(event, "event") == Some("init"))
+            }
             ProviderId::GeminiApp | ProviderId::Mock => None,
             _ => None,
         };
@@ -65,6 +69,7 @@ impl Parser {
         }
         match self.provider {
             ProviderId::Claude => self.claude(event, &mut out),
+            ProviderId::Antigravity => self.antigravity(event, &mut out),
             ProviderId::Codex => self.codex(event, &mut out),
             ProviderId::OpenCode => self.opencode(event, &mut out),
             ProviderId::GeminiApp | ProviderId::Mock => {}

@@ -338,6 +338,86 @@ printf '%s\n' '{"type":"turn.completed"}'
     assert_eq!(call(id).await.status(), StatusCode::UNAUTHORIZED);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_opt_in_injects_run_token_and_revokes_it_on_completion() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let driver = tmp.0.join("fixture-agy");
+    std::fs::write(
+        &driver,
+        r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = --version ]; then printf '%s\n' 'agy 1.5.20'; exit 0; fi
+test -n "${T3_SERVER_URL:-}"
+test -n "${T3_THREAD_ID:-}"
+test -n "${T3_MCP_TOKEN:-}"
+printf '%s' "$T3_MCP_TOKEN" > mcp-token
+printf '%s\n' '{"event":"init","conversation_id":"fixture-agy"}'
+printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"active"}}'
+while [ ! -f release ]; do sleep 0.02; done
+printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","status":"SUCCESS","response":"complete"}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = ServerConfig {
+        data_dir: tmp.0.join("server"),
+        enabled_providers: vec![ProviderId::Mock, ProviderId::Antigravity],
+        ..Default::default()
+    };
+    config.providers.antigravity_bin = driver;
+    let state = ServerState::new(config, "http://127.0.0.1:3774".into()).unwrap();
+    let mut events = state.coordinator.subscribe();
+    let app = router(state);
+    let defaults = json_req(&app, Method::GET, "/api/settings", None).await;
+    assert_eq!(defaults["settings"]["antigravity_mcp_enabled"], false);
+    let enabled = json_req(
+        &app,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"antigravity_mcp_enabled":true})),
+    )
+    .await;
+    assert_eq!(enabled["settings"]["antigravity_mcp_enabled"], true);
+    let id = create_parent(&app, &tmp.0).await;
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{id}/messages"),
+        Some(json!({
+            "prompt":"fixture",
+            "model_selection":{"provider":"antigravity","model":"gemini-4-hydrogen-medium"}
+        })),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(events.recv().await.unwrap(), WsServerMessage::Delta { thread_id, .. } if thread_id == id) {
+                break;
+            }
+        }
+    }).await.unwrap();
+    let token = std::fs::read_to_string(tmp.0.join("mcp-token")).unwrap();
+    let call = || {
+        request(
+            &app,
+            Request::post("/mcp")
+                .extension(ConnectInfo(SocketAddr::new(LOCAL, 49152)))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-t3-thread-id", id.to_string())
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                ))
+                .unwrap(),
+        )
+    };
+    assert_eq!(call().await.status(), StatusCode::OK);
+    std::fs::write(tmp.0.join("release"), []).unwrap();
+    wait_for_thread(&mut events, id, ThreadStatus::Completed).await;
+    assert_eq!(call().await.status(), StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn thread_detail_returns_context_and_items_breakdown() {
     let tmp = TempDir::new();

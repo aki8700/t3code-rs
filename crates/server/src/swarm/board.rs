@@ -513,7 +513,8 @@ fn default_worker_effort(provider: &ProviderId, worker_name: &str, brief: &str) 
                 "standard"
             }
         }
-        ProviderId::Mock | ProviderId::Unknown(_) => return None,
+        // Antigravity model IDs can already encode the effort.
+        ProviderId::Antigravity | ProviderId::Mock | ProviderId::Unknown(_) => return None,
     };
     Some(level.to_owned())
 }

@@ -604,7 +604,7 @@ impl RunCoordinator {
             let reason = error.clone().unwrap_or_default();
             self.hold_provider(ProviderHold {
                 provider: outcome.provider.clone(),
-                model: model_scoped(&outcome.model, &reason).then(|| outcome.model.clone()),
+                model: limit_model(&outcome.provider, &outcome.model, &reason),
                 until,
                 reason,
             });

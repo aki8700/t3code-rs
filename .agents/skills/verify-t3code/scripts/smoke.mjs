@@ -184,7 +184,7 @@ opencode_bin = "disabled/opencode"
   await capture("01-home");
   result.stage = "register project";
   const button = (name) => page.getByRole("button", { name, exact: true });
-  await button("+ プロジェクト追加").click();
+  await button("プロジェクトを追加").click();
   const dialog = page.getByRole("dialog", { name: "プロジェクト", exact: true });
   await dialog.getByRole("textbox", { name: "名前", exact: true }).fill(project);
   await dialog.getByRole("textbox", { name: "ワークスペースのパス", exact: true }).fill(workspace);

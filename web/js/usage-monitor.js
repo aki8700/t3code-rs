@@ -177,6 +177,7 @@ export function createUsageMonitor({
     const origFixes = normNum(orig.verify_max_auto_fixes, 2);
     const origResume = orig.auto_resume_limited_threads !== false;
     const origAutoCompact = orig.auto_compact_enabled === true;
+    const origAntigravityMcp = orig.antigravity_mcp_enabled === true;
     const origRetries = Math.min(2, normNum(orig.rate_limit_max_retries, 2));
 
     let behavior = origBehavior;
@@ -191,6 +192,7 @@ export function createUsageMonitor({
     const retriesInp = h('input', { class: 'inp num', type: 'number', min: 0, max: 2, step: 1, inputmode: 'numeric', value: String(origRetries), 'aria-label': '容量エラー時の最大リトライ回数' });
     const resumeChk = h('input', { type: 'checkbox', checked: origResume, 'aria-label': 'レート制限時の自動再開' });
     const autoCompactChk = h('input', { type: 'checkbox', checked: origAutoCompact, 'aria-label': 'ターン前の自動圧縮' });
+    const agyMcpChk = h('input', { type: 'checkbox', checked: origAntigravityMcp, 'aria-label': 'Antigravity CLI で T3 MCP を有効にする' });
 
     // Ordered fallback models: provider select + model id input to add, ↑ / ↓ / 削除 per row.
     const fbList = h('div', { class: 'fb-list' });
@@ -218,10 +220,66 @@ export function createUsageMonitor({
       },
     });
 
-    openModal('ランタイム設定', (body, close) => {
+    openModal('ランタイム設定', (body, close, dlg) => {
       const go = h('button', { class: 'btn primary', type: 'submit', text: '保存' });
-      body.append(h('form', {
-        class: 'form',
+      const sections = [
+        {
+          id: 'settings-general', label: '一般',
+          content: [
+            field('既定モデル', h('div', { class: 'mp-embed' }, picker.el)),
+            field('実行中メッセージの既定動作', behaviorSeg, '実行中に新しいメッセージを送ったときの動作。割り込みは現在のターンを止めて指示を送り、キューはターン終了後に送ります。'),
+          ],
+        },
+        {
+          id: 'settings-automation', label: '自動化',
+          content: [
+            field('検証失敗時の自動修正上限', fixesInp, '検証が失敗したときに自動で修正を試みる回数の上限（0〜10）。'),
+            field('レート制限時の自動再開', h('label', { class: 'switch' }, resumeChk, h('i')), 'レート制限で停止したスレッドを自動で再開します。'),
+            field('ターン前の自動圧縮', h('label', { class: 'switch' }, autoCompactChk, h('i')), 'コンテキスト使用率が高く採算が合うときにターン開始前で自動圧縮します。既定は無効です。'),
+            field('容量エラー時の最大リトライ回数', retriesInp, '一時的な容量制限だけを同じプロバイダで最大 2 回再試行します。アカウントのクォータ上限は再試行しません。'),
+          ],
+        },
+        {
+          id: 'settings-providers', label: 'プロバイダ',
+          content: [
+            field('Antigravity CLI の T3 MCP', h('label', { class: 'switch' }, agyMcpChk, h('i')), '有効にすると実行中の Antigravity CLI に限り、MCP 接続情報を環境変数で渡します。'),
+            field('クォータ枯渇時のフォールバックモデル', h('div', { class: 'stack' }, fbList, h('div', { class: 'fb-add' }, fbProv, fbModel, fbAdd)), 'プロバイダのクォータが枯渇したときに上から順に試します。'),
+          ],
+        },
+      ].map(({ id, label, content }) => ({
+        id,
+        label,
+        button: h('button', {
+          type: 'button', class: 'settings-nav-item', 'aria-current': id === 'settings-general' ? 'page' : null,
+          onclick: (event) => {
+            sections.forEach(({ id: sectionId, button }) => button.setAttribute('aria-current', sectionId === id ? 'page' : 'false'));
+            document.getElementById(id)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+            event.currentTarget.blur();
+          },
+        }, iconEl(id === 'settings-general' ? 'tool' : id === 'settings-automation' ? 'refresh' : 'bot'), h('span', { text: label })),
+        el: h('section', { id, class: 'settings-group', tabindex: '-1', 'aria-labelledby': `${id}-title` },
+          h('h2', { id: `${id}-title`, text: label }), ...content),
+      }));
+      const search = h('input', { class: 'inp settings-search', type: 'search', placeholder: '設定を検索', 'aria-label': '設定を検索' });
+      const navItems = h('nav', { class: 'settings-nav-list', 'aria-label': '設定セクション' }, sections.map(({ button }) => button));
+      const noResults = h('p', { class: 'settings-no-results', text: '設定が見つかりません', role: 'status', hidden: true });
+      const contentNoResults = h('p', { class: 'settings-no-results', text: '設定が見つかりません', role: 'status', hidden: true });
+      search.addEventListener('input', () => {
+        const query = search.value.trim().toLocaleLowerCase();
+        let visible = false;
+        for (const section of sections) {
+          const matches = !query || `${section.label} ${section.el.textContent}`.toLocaleLowerCase().includes(query);
+          section.el.hidden = !matches;
+          section.button.hidden = !matches;
+          visible ||= matches;
+        }
+        noResults.hidden = visible;
+        contentNoResults.hidden = visible;
+      });
+      const sidebar = h('aside', { class: 'settings-sidebar' }, search,
+        h('div', { class: 'settings-nav-group' }, h('h3', { text: 'Runtime' }), navItems, noResults));
+      const form = h('form', {
+        class: 'form settings-form',
         onsubmit: async (e) => {
           e.preventDefault(); if (e.submitter !== go) return;
           go.disabled = true;
@@ -233,6 +291,7 @@ export function createUsageMonitor({
           if (fixes !== origFixes) patch.verify_max_auto_fixes = fixes;
           if (resumeChk.checked !== origResume) patch.auto_resume_limited_threads = resumeChk.checked;
           if (autoCompactChk.checked !== origAutoCompact) patch.auto_compact_enabled = autoCompactChk.checked;
+          if (agyMcpChk.checked !== origAntigravityMcp) patch.antigravity_mcp_enabled = agyMcpChk.checked;
           const retries = Math.min(2, normNum(retriesInp.value, origRetries));
           if (retries !== origRetries) patch.rate_limit_max_retries = retries;
           if (JSON.stringify(fallbacks) !== JSON.stringify(origFallbacks)) patch.fallback_models = fallbacks;
@@ -252,17 +311,22 @@ export function createUsageMonitor({
             renderComposer();
           } catch (err) { go.disabled = false; toast(`保存に失敗: ${err.message}`, 'err'); }
         },
-      },
-      field('既定モデル', h('div', { class: 'mp-embed' }, picker.el)),
-      field('実行中メッセージの既定動作', behaviorSeg, '実行中に新しいメッセージを送ったときの動作。割り込みは現在のターンを止めて指示を送り、キューはターン終了後に送ります。'),
-      field('検証失敗時の自動修正上限', fixesInp, '検証が失敗したときに自動で修正を試みる回数の上限（0〜10）。'),
-      field('レート制限時の自動再開', h('label', { class: 'switch' }, resumeChk, h('i'), h('span', { text: 'レート制限で停止したスレッドを自動で再開する' }))),
-      field('ターン前の自動圧縮', h('label', { class: 'switch' }, autoCompactChk, h('i'), h('span', { text: 'コンテキスト使用率が高く採算が合うときにターン開始前で自動圧縮する（既定は無効）' }))),
-      field('容量エラー時の最大リトライ回数', retriesInp, '一時的な容量制限だけを同じプロバイダで最大 2 回再試行します。アカウントのクォータ上限は再試行しません。'),
-      field('クォータ枯渇時のフォールバックモデル', h('div', { class: 'stack' }, fbList, h('div', { class: 'fb-add' }, fbProv, fbModel, fbAdd)), 'プロバイダのクォータが枯渇したときに上から順に試します。'),
-      h('div', { class: 'actions' }, go)));
-      setTimeout(() => picker.search.focus(), 0);
-    }, { cls: 'form-modal' });
+      });
+      form.append(
+        h('main', { class: 'settings-main' },
+          h('div', { class: 'settings-page-scroll' }, contentNoResults,
+            h('div', { class: 'settings-form-content' }, ...sections.map(({ el }) => el)))),
+        h('div', { class: 'settings-save' }, go),
+      );
+      body.replaceChildren(form);
+      const dialog = dlg || body.closest?.('dialog');
+      if (dialog) dialog.insertBefore(sidebar, body);
+    }, {
+      cls: 'settings-modal',
+      head: (close) => h('div', { class: 'settings-titlebar' },
+        h('div', { class: 'settings-breadcrumb' }, h('span', { text: '設定' }), h('span', { class: 'sep', text: '/' }), h('span', { text: 'Runtime' })),
+        ibtn('close', '閉じる', close)),
+    });
   }
 
   // ───────────────────────── usage: data (T3 Code UsagePage) ─────────────────────────
@@ -340,7 +404,8 @@ export function createUsageMonitor({
     const id = uId(state.compose.sel?.provider || curThread()?.model_selection?.provider);
     const p = state.limits.data?.providers.find((x) => x.id === id);
     const now = Date.now();
-    const live = p?.windows.filter((w) => !limitIsReset(w, now)) || [];
+    // Model groups in the CLI response do not identify the selected model.
+    const live = p?.source === 'antigravity-cli' ? [] : p?.windows.filter((w) => !limitIsReset(w, now)) || [];
     // among used-up windows the one that blocks longest matters; otherwise the tightest one
     const out = live.filter((w) => w.remaining <= 0).sort((a, b) => b.resetsAt - a.resetsAt)[0];
     const w = out || live.filter((x) => x.remaining <= LIMIT_CRITICAL).sort((a, b) => a.remaining - b.remaining)[0];
@@ -790,7 +855,7 @@ export function createUsageMonitor({
       range.textContent = '';
       setBusy(busy, '上限を再取得');
       const checked = d ? new Date(d.checkedAt || l.fetchedAt) : null;
-      foot.textContent = `Claude / Codex の上限は各 CLI の公式インターフェース経由で取得しています（認証ファイルの直接読取なし）。テレメトリ送信はありません${checked ? ` · 最終確認 ${checked.toLocaleTimeString('ja-JP', { hour12: false })}` : ''}`;
+      foot.textContent = `取得元はプロバイダごとに表示します${checked ? ` · 最終確認 ${checked.toLocaleTimeString('ja-JP', { hour12: false })}` : ''}`;
       // countdowns have minute resolution, so an unchanged minute needs no rebuild
       const st = [d, l.error, u.metric, !d && busy, l.redeeming, Math.floor(Date.now() / 60000)];
       if (st.every((v, i) => v === drawn[i])) return;

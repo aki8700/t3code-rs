@@ -1,3 +1,4 @@
+mod antigravity;
 mod cache;
 mod claude;
 mod cli;
@@ -123,6 +124,7 @@ pub enum LimitSource {
     ClaudeCli,
     CodexAppServer,
     CodexSessionLog,
+    AntigravityCli,
     Runtime,
     None,
 }
@@ -202,6 +204,7 @@ fn provider_key(provider: ProviderId) -> &'static str {
         ProviderId::Codex => "codex",
         ProviderId::Unknown(_) => "unknown",
         ProviderId::OpenCode => "open-code",
+        ProviderId::Antigravity => "antigravity",
         ProviderId::GeminiApp => "gemini-app",
         ProviderId::Mock => "mock",
     }
@@ -222,6 +225,7 @@ fn provider_label(provider: ProviderId) -> &'static str {
         ProviderId::Codex => "Codex",
         ProviderId::Unknown(_) => "Unknown provider",
         ProviderId::OpenCode => "OpenCode",
+        ProviderId::Antigravity => "Antigravity",
         ProviderId::GeminiApp => "Gemini for Mac",
         ProviderId::Mock => "Mock",
     }

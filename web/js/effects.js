@@ -608,17 +608,19 @@ export function createEffects({ store }) {
     if (box.querySelector('input.title-edit') && box.dataset.id === t?.id) return; // don't clobber an inline rename
     box.dataset.id = t?.id || '';
     const project = projectById(t ? t.project_id : S.projectId);
-    const badge = project ? h('span', { class: 'proj-pill', title: project.workspace_root }, monogram(project, 'sm'), h('span', { text: project.title })) : null;
+    const projectCrumb = h('span', { class: 'crumb crumb-project', title: project?.workspace_root || 'プロジェクトなし' },
+      iconEl('folder'), h('span', { text: project?.title || 'プロジェクトなし' }), h('span', { class: 'sep', text: '/' }));
     if (!t) {
-      box.replaceChildren(...[h('span', { class: 'tb-draft', text: S.boardView ? 'タスクボード' : (S.threadId ? '' : '新規スレッド') }), (S.threadId || S.boardView) ? null : badge].filter(Boolean));
+      const title = h('span', { class: 'tb-draft', text: S.boardView ? 'タスクボード' : (S.threadId ? '' : '新規スレッド') });
+      box.replaceChildren(...(S.boardView || S.threadId ? [title] : [projectCrumb, title]));
       return;
     }
     const parent = t.parent_thread_id ? threadById(t.parent_thread_id) : null;
     box.replaceChildren(...[
-      t.parent_thread_id ? h('button', { class: 'crumb', type: 'button', title: '親スレッドを開く', onclick: () => openThread(t.parent_thread_id) },
+      projectCrumb,
+      t.parent_thread_id ? h('button', { class: 'crumb crumb-parent', type: 'button', title: '親スレッドを開く', onclick: () => openThread(t.parent_thread_id) },
         h('span', { text: clip(parent ? cleanTitle(parent.title) : t.parent_thread_id.slice(0, 8), 20) }), h('span', { class: 'sep', text: '/' })) : null,
       h('button', { type: 'button', id: 'thread-title', class: 'title-btn', title: 'クリックして名前を変更', text: cleanTitle(t.title), onclick: renameInline }),
-      badge,
       t.branch ? h('span', { class: 'branch-pill', title: t.worktree_path ? `worktree: ${t.worktree_path}` : 'ブランチ' }, iconEl('fork'), h('span', { text: t.branch }), t.worktree_path ? h('em', { text: 'worktree' }) : null) : null,
       ['idle', 'completed'].includes(t.status) ? null : h('span', { class: `status-pill s-${t.status}`, text: statusLabel(t.status) }),
     ].filter(Boolean));
@@ -721,22 +723,35 @@ export function createEffects({ store }) {
     const hero = $('#hero'); const extra = $('#hero-extra');
     if (S.threadId) { hero.replaceChildren(); extra.replaceChildren(); return; }
     const project = projectById(S.projectId);
-    hero.replaceChildren(...[
-      h('h1', { text: '何を作りますか？' }),
-      h('p', { class: 'hero-sub' }, project ? [h('b', { text: project.title }), h('span', { class: 'path', text: project.workspace_root })] : 'まずプロジェクト（作業ディレクトリ）を追加してください'),
-      h('div', { class: 'proj-chips', role: 'radiogroup', 'aria-label': 'プロジェクト' },
-        Object.values(orderedProjects()).flat().map((p) => h('button', {
-          type: 'button', role: 'radio', class: `proj-chip${p.id === S.projectId ? ' on' : ''}`, 'aria-checked': String(p.id === S.projectId), title: p.workspace_root, dataset: { project: p.id },
-          onclick: () => {
-            dispatch({ type: 'SET_PROJECT', projectId: p.id });
-            ls.set('t3.project', p.id);
-            loadWorkspaceMeta(p.id);
-            dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(p.id) } });
-            renderSidebar(); renderHeader(); renderHero(); renderComposer(); ta().focus();
-          },
-        }, monogram(p, 'sm'), h('span', { text: p.title }))),
-        h('button', { type: 'button', class: 'proj-chip add', onclick: projectDialog }, iconEl('plus'), h('span', { text: '追加' }))),
-    ]);
+    const projects = Object.values(orderedProjects()).flat();
+    const projectPicker = h('button', {
+      type: 'button', class: 'hero-project-select', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+      'aria-label': project ? `プロジェクト: ${project.title}` : 'プロジェクトを選択',
+      onclick: (event) => {
+        const picker = h('div', { class: 'menu hero-project-menu', role: 'menu', 'aria-label': 'プロジェクトを選択' },
+          projects.map((p) => h('button', {
+            type: 'button', role: 'menuitemradio', class: `menu-item${p.id === S.projectId ? ' on' : ''}`,
+            'aria-checked': String(p.id === S.projectId), title: p.workspace_root,
+            onclick: () => {
+              closePopover();
+              if (p.id === S.projectId) return;
+              dispatch({ type: 'SET_PROJECT', projectId: p.id });
+              ls.set('t3.project', p.id);
+              loadWorkspaceMeta(p.id);
+              dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(p.id) } });
+              renderSidebar(); renderHeader(); renderHero(); renderComposer(); ta().focus();
+            },
+          }, monogram(p, 'sm'), h('span', { text: p.title }), p.id === S.projectId ? iconEl('check', 'tick') : null)),
+          h('button', { type: 'button', role: 'menuitem', class: 'menu-item', onclick: () => { closePopover(); projectDialog(); } },
+            iconEl('plus'), h('span', { text: 'プロジェクトを追加' })));
+        openPopover(event.currentTarget, picker, { cls: 'menu-pop hero-project-pop', align: 'center' });
+      },
+    }, project ? monogram(project, 'sm') : iconEl('folder'),
+    h('span', { class: 'hero-project-name', text: project?.title || (projects.length ? 'プロジェクトを選択' : 'プロジェクトを追加') }),
+    iconEl('chevron', 'hero-project-chevron'));
+    hero.replaceChildren(
+      h('h1', { text: '何に取り組みますか？' }),
+      h('p', { class: 'hero-project-row' }, projectPicker));
     const { presetsEl, baseRowEl } = buildWorkModePresets({
       h,
       iconEl,
@@ -752,7 +767,10 @@ export function createEffects({ store }) {
       dispatch,
       insertSwarmCommand,
     });
-    extra.replaceChildren(presetsEl, baseRowEl, h('div', { id: 'hero-recent' }));
+    const optionsOpen = extra.querySelector('.hero-options')?.open;
+    extra.replaceChildren(h('details', { class: 'hero-options', open: optionsOpen || undefined },
+      h('summary', {}, 'オプション', iconEl('chevron', 'hero-options-chevron')),
+      h('div', { class: 'hero-options-body' }, presetsEl, baseRowEl, h('div', { id: 'hero-recent' }))));
     renderHeroRecent();
   }
   function renderHeroRecent() {
@@ -1570,12 +1588,10 @@ export function createEffects({ store }) {
       } finally { btn.disabled = false; }
     };
     $('#btn-add-project').onclick = projectDialog;
-    $('#btn-search').onclick = searchDialog;
     $('#btn-sb-search').onclick = searchDialog;
     $('#btn-usage').onclick = () => usageDialog();
     $('#btn-routine').onclick = () => routines.routineDialog();
     $('#btn-settings').onclick = () => settingsDialog();
-    $('#btn-top-usage').onclick = () => usageDialog();
     $('#btn-monitor').onclick = () => monitorDialog();
     $('#stat-pill').onclick = (e) => usageDialog(e.target.closest('[data-utab]')?.dataset.utab || 'model');
     renderUsagePill();
@@ -1632,7 +1648,26 @@ export function createEffects({ store }) {
     wireRailResizer();
     $('#btn-fork').onclick = forkDialog;
     $('#btn-delegate').onclick = delegateDialog;
-    $('#btn-children').onclick = (e) => childrenMenu(e.currentTarget);
+    const headerMore = $('#header-more');
+    const headerMoreButton = headerMore.querySelector('summary');
+    $('#btn-children').onclick = () => childrenMenu(headerMoreButton);
+    headerMore.addEventListener('click', (e) => {
+      if (!e.target.closest('button, a')) return;
+      headerMore.open = false;
+      if (headerMore.contains(document.activeElement) && document.activeElement !== headerMoreButton) {
+        headerMoreButton.focus();
+      }
+    });
+    headerMore.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !headerMore.open) return;
+      headerMore.open = false;
+      headerMoreButton.focus();
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    document.addEventListener('click', (e) => {
+      if (!headerMore.contains(e.target)) headerMore.open = false;
+    });
     $('#btn-stop').onclick = interrupt;
     $('#btn-jump').onclick = () => scrollBottom(true);
     $('#btn-model').onclick = (e) => openModelPopover(e.currentTarget);

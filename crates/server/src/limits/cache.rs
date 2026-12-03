@@ -13,8 +13,9 @@ use uuid::Uuid;
 
 use super::{
     CodexResetError, ConsumeResetCreditResponse, LimitSource, LimitStatus, ProviderUsageLimits,
-    UsageLimitWindow, UsageLimitsResponse, WindowKind, consume_codex_reset_credit_rpc, iso,
-    parse_provider_key, probe_claude, probe_codex, provider_key, provider_label, unavailable,
+    UsageLimitWindow, UsageLimitsResponse, WindowKind, antigravity::probe_antigravity,
+    consume_codex_reset_credit_rpc, iso, parse_provider_key, probe_claude, probe_codex,
+    provider_key, provider_label, unavailable,
 };
 
 const LIMITS_CACHE_TTL: StdDuration = StdDuration::from_secs(60);
@@ -385,11 +386,12 @@ async fn probe_all(
 
     let wants_claude = order.contains(&ProviderId::Claude);
     let wants_codex = order.contains(&ProviderId::Codex);
+    let wants_antigravity = order.contains(&ProviderId::Antigravity);
     let claude_bin = config.providers.claude_bin.clone();
     let codex_bin = config.providers.codex_bin.clone();
     let home_owned = home.map(Path::to_path_buf);
 
-    let (claude_res, codex_res) = tokio::join!(
+    let (claude_res, codex_res, antigravity_res) = tokio::join!(
         async {
             if wants_claude {
                 Some(probe_claude(&claude_bin, now).await)
@@ -400,6 +402,13 @@ async fn probe_all(
         async {
             if wants_codex {
                 Some(probe_codex(&codex_bin, home_owned.as_deref(), now).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if wants_antigravity {
+                Some(probe_antigravity(&config.providers.antigravity_bin, now).await)
             } else {
                 None
             }
@@ -415,6 +424,13 @@ async fn probe_all(
             }),
             ProviderId::Codex => codex_res.clone().unwrap_or_else(|| {
                 unavailable(provider.clone(), now, "Codex CLI の確認に失敗しました")
+            }),
+            ProviderId::Antigravity => antigravity_res.clone().unwrap_or_else(|| {
+                unavailable(
+                    provider.clone(),
+                    now,
+                    "Antigravity CLI の確認に失敗しました",
+                )
             }),
             ProviderId::OpenCode => ProviderUsageLimits {
                 provider: provider_key(provider.clone()).into(),
@@ -432,7 +448,8 @@ async fn probe_all(
             },
             ProviderId::Unknown(_) | ProviderId::GeminiApp | ProviderId::Mock => continue,
         };
-        if item.windows.is_empty()
+        if provider != ProviderId::Antigravity
+            && item.windows.is_empty()
             && let Some(rt) = active_rt.get(&provider)
         {
             item.status = LimitStatus::Ok;

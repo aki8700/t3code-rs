@@ -405,6 +405,14 @@ fn tool_argument_fields_match_the_declared_schemas() {
     for (name, fields) in expected {
         assert_schema_keys(listed_schema(&listed, name), fields, name);
     }
+    let worker_provider_enum =
+        &listed_schema(&listed, "swarm_add_worker")["properties"]["provider"]["enum"];
+    assert!(
+        worker_provider_enum
+            .as_array()
+            .unwrap()
+            .contains(&json!("antigravity"))
+    );
     assert_schema_keys(
         &listed_schema(&listed, "thread_fork")["properties"]["target_model"],
         fields!(ModelSelection {
