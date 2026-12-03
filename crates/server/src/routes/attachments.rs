@@ -35,7 +35,7 @@ async fn upload(
     State(state): State<ServerState>,
     Query(query): Query<UploadQuery>,
     mut multipart: Multipart,
-) -> Result<Json<Attachment>, UploadError> {
+) -> ApiResult<(StatusCode, Json<Attachment>)> {
     let mut file = None;
     let mut thread_id = query.thread_id;
     while let Some(mut field) = multipart.next_field().await.map_err(multipart_error)? {
@@ -58,7 +58,9 @@ async fn upload(
                 let mut bytes = Vec::new();
                 while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
                     if chunk.len() > MAX_BYTES - bytes.len() {
-                        return Err(UploadError::TooLarge);
+                        return Err(ApiError::payload_too_large(format!(
+                            "attachment exceeds maximum size of {MAX_BYTES} bytes"
+                        )));
                     }
                     bytes.extend_from_slice(&chunk);
                 }
@@ -70,7 +72,7 @@ async fn upload(
     }
     let (filename, mime_type, bytes) = file.ok_or_else(|| invalid("file is required"))?;
     if let Some(id) = thread_id {
-        state.store.get_thread(id).await.map_err(api_error)?;
+        state.store.get_thread(id).await?;
     }
     let hash = blake3::hash(&bytes).to_hex().to_string();
     let dir = state.config.attachments_dir();
@@ -96,9 +98,8 @@ async fn upload(
             storage_path,
             created_at: Utc::now(),
         })
-        .await
-        .map_err(api_error)?;
-    Ok(Json(attachment))
+        .await?;
+    Ok((StatusCode::CREATED, Json(attachment)))
 }
 
 async fn save_blob(dir: &FsPath, target: &FsPath, bytes: &[u8]) -> io::Result<()> {
@@ -243,38 +244,20 @@ fn valid_mime(value: &str) -> Option<String> {
     })
 }
 
-enum UploadError {
-    Api(ApiError),
-    Multipart(MultipartError),
-    TooLarge,
+fn invalid(message: &str) -> ApiError {
+    CoreError::InvalidArgument(message.into()).into()
 }
 
-impl IntoResponse for UploadError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::Api(error) => error.into_response(),
-            Self::Multipart(error) => (
-                error.status(),
-                Json(serde_json::json!({"error": error.body_text()})),
-            )
-                .into_response(),
-            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-        }
-    }
+fn io_error(error: io::Error) -> ApiError {
+    storage_io(error).into()
 }
 
-fn invalid(message: &str) -> UploadError {
-    api_error(CoreError::InvalidArgument(message.into()))
-}
-
-fn io_error(error: io::Error) -> UploadError {
-    api_error(storage_io(error))
-}
-
-fn api_error(error: CoreError) -> UploadError {
-    UploadError::Api(error.into())
-}
-
-fn multipart_error(error: MultipartError) -> UploadError {
-    UploadError::Multipart(error)
+fn multipart_error(error: MultipartError) -> ApiError {
+    let status = error.status();
+    let code = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        "payload_too_large"
+    } else {
+        "invalid_multipart"
+    };
+    ApiError::from_status(status, code, error.body_text())
 }
