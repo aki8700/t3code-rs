@@ -154,6 +154,7 @@ impl RunCoordinator {
                     result = &mut worker => break result,
                 }
             };
+            // A terminal event may already be queued when the shutdown signal wins.
             while let Ok(event) = rx.try_recv() {
                 if let Err(error) = self.event(thread_id, run_id, event, &mut outcome).await {
                     result = Err(error);
@@ -163,6 +164,9 @@ impl RunCoordinator {
             result
         };
         drop(mcp_token);
+        // The provider worker has returned, so its attempt groups have gone through the
+        // driver's process cleanup. Rows from retries and terminal failures are no longer
+        // restart cleanup targets either.
         if let Err(error) = self.0.store.clear_run_orphan_processes(run_id).await {
             tracing::warn!(%error, %run_id, "Could not clear finished provider process tracking");
         }
@@ -170,6 +174,7 @@ impl RunCoordinator {
         let mut verify_failure: Option<settle::VerifyFailure> = None;
         let mut verify_cancelled = false;
         let mut verify_failed_error: Option<String> = None;
+        let mut gate_audit_findings = Vec::new();
         if !*cancellation.borrow()
             && result.is_ok()
             && matches!(outcome.terminal, Some((RunStatus::Completed, _)))
@@ -186,6 +191,15 @@ impl RunCoordinator {
                 .flatten();
             let tree_changed = pre_tree.is_some() && post_tree != pre_tree;
             if outcome.had_file_changes || verify_fix_depth > 0 || tree_changed {
+                let diff = match (pre_tree.as_deref(), post_tree.as_deref()) {
+                    (Some(pre), Some(post)) => {
+                        GitManager::diff_trees(&workspace_dir, pre, post, false).await
+                    }
+                    _ => GitManager::diff_summary(&workspace_dir, false).await,
+                };
+                if let Ok(diff) = diff {
+                    gate_audit_findings = crate::verify::audit_gate_integrity(&diff.files);
+                }
                 match crate::shell::run_shell_cancellable(
                     &workspace_dir,
                     crate::shell::ShellExecRequest {
@@ -289,6 +303,9 @@ impl RunCoordinator {
             .as_ref()
             .map(|turn| turn.actions(&outcome.assistant))
             .unwrap_or_default();
+        // Only multi-member actions and silent-worker notifications need board
+        // serialization. Take the board before a member so reciprocal wakes
+        // cannot deadlock. An existing post for this run cannot disappear.
         let mut may_notify = false;
         let board_id = if let Some(turn) = &swarm {
             if let Some(name) = &turn.worker_name {
@@ -301,6 +318,7 @@ impl RunCoordinator {
             }
             (may_notify || !actions.is_empty()).then_some(turn.board_id)
         } else if thread.relationship.as_deref() == Some("swarm-worker") {
+            // Membership can become visible after this turn was prepared.
             match self.get_board(thread_id).await {
                 Ok(board) => {
                     may_notify = board.is_some();
@@ -328,6 +346,8 @@ impl RunCoordinator {
                 .active()
                 .get(&thread_id)
                 .is_some_and(|r| !r.stop_requested);
+        // Persist a provider-reported terminal limit even if shutdown races finalization.
+        // Other in-flight turns keep their session and inputs for crash recovery.
         let terminal_limit =
             settle::is_terminal_limit(outcome.terminal.as_ref(), outcome.failure_class);
         if shutting_down_run && !terminal_limit {
@@ -369,6 +389,7 @@ impl RunCoordinator {
             verify_max_auto_fixes: self.0.settings.get().verify_max_auto_fixes.min(10) as u8,
             verify_failure,
             verify_failed_error,
+            gate_audit_findings,
             fallback_attempts,
             fallback_candidate,
         });
@@ -433,6 +454,8 @@ impl RunCoordinator {
                 {
                     outcome.reset_at = Some(until.to_rfc3339());
                 }
+                // Preserve the effective modes and delivery depth even when coalescing
+                // rewrote the original queued prompt or the daemon restarts before reset.
                 if let Err(failure) = self
                     .append(NewTurnItem {
                         thread_id,
@@ -572,6 +595,7 @@ impl RunCoordinator {
         };
         self.settle_live_state(thread_id, run_id, outcome.session)
             .await;
+        // Before any wake below (parent, coordinator) so a woken run on this provider is held.
         if let Some(until) = outcome.limited_until.filter(|until| *until > Utc::now())
             && (status == RunStatus::RateLimited
                 || (status == RunStatus::Failed
@@ -710,6 +734,8 @@ impl RunCoordinator {
                 status: thread_status,
             });
         }
+        // Keep the old entry until the successor is installed, so a project
+        // deletion cannot slip between the two runs.
         let next = if accepting_runs {
             self.start_next(&guard, thread.project_id, None).await
         } else {
@@ -811,8 +837,7 @@ impl RunCoordinator {
                         thread_id,
                         run_id: compact_run_id,
                         workspace_dir: workspace_dir.to_path_buf(),
-                        prompt: "/compact".into(),
-                        claude_slash_context: None,
+                        prompt: PromptPayload::text("/compact"),
                         model_selection: request.model_selection.clone(),
                         runtime_mode: request.runtime_mode,
                         interaction_mode: request.interaction_mode,
@@ -911,10 +936,10 @@ impl RunCoordinator {
                                 })
                                 .await;
                             request.resume_session_id = None;
-                            request.prompt = format!(
+                            request.prompt = PromptPayload::text(format!(
                                 "Context from the previous run:\n{summary}\n\nCurrent request:\n{}",
-                                request.prompt
-                            );
+                                request.prompt.as_str()
+                            ));
                             Ok(())
                         }
                         Err(error) => Err(error),

@@ -1,5 +1,7 @@
 //! HTTP, WebSocket, and MCP services for t3code-rs.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod assets;
 pub mod auth;
 mod compact;
@@ -154,14 +156,13 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
         .map_err(internal_io)?
         .unwrap_or(public_address);
     let (state, recovered) = ServerState::recover(config, format!("http://{mcp_address}"))?;
-    let stopped = resume::stop_orphaned_processes(recovered.orphan_processes).await;
-    for process in stopped {
-        state.store.clear_orphan_cleanup(process).await?;
-    }
-    prune_known_project_snapshots(&state.store).await;
+    let state = StartupRecovery::new(state, recovered)
+        .stop_orphans_and_prune()
+        .await?
+        .resume_queued_runs()
+        .await?;
     let coordinator = state.coordinator.clone();
     let _daemon_lock = state.daemon_lock.clone();
-    resume_queued_runs_after_orphan_cleanup(&coordinator, &state.store).await?;
     let _sleep_guard = sleep_guard::spawn(coordinator.clone());
     let (shutdown, stop) = watch::channel(false);
     let public = axum::serve(
@@ -192,6 +193,7 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
         },
         result = signal => {
             shutdown.send_replace(true);
+            // Drive both listeners while waiting for providers and in-flight requests.
             let drain = async {
                 tokio::time::timeout(Duration::from_secs(5), servers).await.unwrap_or(Ok(()))
             };
@@ -229,6 +231,49 @@ fn storage_io(error: io::Error) -> CoreError {
 
 fn internal_io(error: io::Error) -> CoreError {
     CoreError::Internal(error.to_string())
+}
+
+pub struct PendingOrphanCleanup;
+pub struct OrphansStopped;
+
+/// Typestate wrapper enforcing that orphaned provider processes are stopped
+/// and snapshot retention is pruned before queued runs are resumed.
+pub struct StartupRecovery<Stage> {
+    state: ServerState,
+    orphan_processes: Vec<t3_store::OrphanProcess>,
+    _stage: std::marker::PhantomData<Stage>,
+}
+
+impl StartupRecovery<PendingOrphanCleanup> {
+    pub fn new(state: ServerState, recovered: RecoveredRuns) -> Self {
+        Self {
+            state,
+            orphan_processes: recovered.orphan_processes,
+            _stage: std::marker::PhantomData,
+        }
+    }
+
+    pub async fn stop_orphans_and_prune(self) -> CoreResult<StartupRecovery<OrphansStopped>> {
+        // Keep cleanup targets persisted until process-group termination is confirmed.
+        let stopped = resume::stop_orphaned_processes(self.orphan_processes).await;
+        for process in stopped {
+            self.state.store.clear_orphan_cleanup(process).await?;
+        }
+        prune_known_project_snapshots(&self.state.store).await;
+        Ok(StartupRecovery {
+            state: self.state,
+            orphan_processes: Vec::new(),
+            _stage: std::marker::PhantomData,
+        })
+    }
+}
+
+impl StartupRecovery<OrphansStopped> {
+    pub async fn resume_queued_runs(self) -> CoreResult<ServerState> {
+        resume_queued_runs_after_orphan_cleanup(&self.state.coordinator, &self.state.store)
+            .await?;
+        Ok(self.state)
+    }
 }
 
 async fn resume_queued_runs_after_orphan_cleanup(
@@ -393,7 +438,7 @@ mod startup_tests {
         let first_startup = store.recover_interrupted_runs().unwrap();
         assert_eq!(first_startup.resumed, vec![run_id]);
         assert_eq!(first_startup.orphan_processes.len(), 1);
-        drop(store);
+        drop(store); // Simulate a crash after DB recovery but before process cleanup.
 
         let store = SqliteStore::open(config.db_path(), config.storage).unwrap();
         let next_startup = store.recover_interrupted_runs().unwrap();
