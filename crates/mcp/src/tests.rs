@@ -246,7 +246,8 @@ fn rpc_call(name: &str, arguments: Value) -> Value {
 /// field without listing it here (and in the schema) fails to compile.
 macro_rules! fields {
     ($ty:ident { $($field:ident),+ }) => {{
-        let _ = |$ty { $($field: _),+ }: $ty| {};
+        #[allow(clippy::unneeded_wildcard_pattern)]
+        let _ = |$ty { $($field: _,)+ .. }: $ty| {};
         vec![$(stringify!($field)),+]
     }};
 }
@@ -272,10 +273,6 @@ fn tool_argument_fields_match_the_declared_schemas() {
                  input: _,
              }| {};
     let swarm = |input: Vec<&'static str>| [vec!["thread_id"], input].concat();
-    let with_idempotency = |mut fields: Vec<&'static str>| {
-        fields.push("idempotency_key");
-        fields
-    };
     let mut fork = fields!(ForkArgs {
         thread_id,
         options,
@@ -287,30 +284,24 @@ fn tool_argument_fields_match_the_declared_schemas() {
     fork.extend(fields!(ForkOptions {
         title,
         target_model,
-        handoff_summary,
-        handoff
+        handoff_summary
     }));
-    fork.push("idempotency_key");
     let mut expected = vec![
         ("orchestrator_capabilities", vec![]),
         ("pause_all", fields!(PauseAllInput { paused })),
         ("swarm_status", fields!(SwarmStatus { thread_id })),
         (
             "swarm_add_worker",
-            with_idempotency(swarm(fields!(SwarmWorkerSpec {
+            swarm(fields!(SwarmWorkerSpec {
                 name,
                 brief,
                 provider,
                 model,
                 effort,
-                isolation,
-                role
-            }))),
+                isolation
+            })),
         ),
-        (
-            "swarm_post_message",
-            with_idempotency(swarm(fields!(SwarmPost { text, handoff }))),
-        ),
+        ("swarm_post_message", swarm(fields!(SwarmPost { text }))),
         (
             "swarm_read_board",
             swarm(fields!(SwarmRead {
@@ -322,7 +313,7 @@ fn tool_argument_fields_match_the_declared_schemas() {
         ("swarm_kill_worker", swarm(fields!(SwarmKill { name }))),
         (
             "delegate_task",
-            with_idempotency(fields!(DelegateArgs {
+            fields!(DelegateArgs {
                 parent_thread_id,
                 title,
                 task,
@@ -334,7 +325,7 @@ fn tool_argument_fields_match_the_declared_schemas() {
                 mode,
                 runtime_mode,
                 interaction_mode
-            })),
+            }),
         ),
         ("task_status", fields!(TaskArgs { task_id })),
         ("task_cancel", fields!(TaskArgs { task_id })),
@@ -347,12 +338,12 @@ fn tool_argument_fields_match_the_declared_schemas() {
         ),
         (
             "task_merge",
-            with_idempotency(fields!(TaskMergeArgs {
+            fields!(TaskMergeArgs {
                 child_thread_id,
                 parent_thread_id,
                 commit_message,
                 cleanup
-            })),
+            }),
         ),
         (
             "thread_list",
@@ -377,11 +368,11 @@ fn tool_argument_fields_match_the_declared_schemas() {
         ),
         (
             "thread_send",
-            with_idempotency(fields!(SendArgs {
+            fields!(SendArgs {
                 thread_id,
                 prompt,
                 behavior
-            })),
+            }),
         ),
         ("thread_fork", fork),
         ("orch_stats", vec![]),
@@ -900,7 +891,7 @@ fn default_routing_hints_cover_all_core_roles_and_roundtrip() {
     let hints = default_routing_hints();
     assert_eq!(hints.len(), 4);
     assert_eq!(hints[0].task_type, "explore/read");
-    assert_eq!(hints[1].recommended_provider, "t3d gemini");
+    assert_eq!(hints[1].recommended_provider, "/gemini");
     assert_eq!(hints[3].recommended_provider, "muse-handoff");
 
     let caps = Capabilities {
