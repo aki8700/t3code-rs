@@ -176,6 +176,32 @@ pub(super) enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Ask Gemini for Mac directly via deterministic code-based accessibility automation.
+    Gemini {
+        /// Prompt text to send (omit when using --prompt-file).
+        prompt: Option<String>,
+        /// Read prompt text from a file path, or '-' for stdin.
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        /// Gemini model name (hydrogen, argon, neon, auto).
+        #[arg(long, default_value = "hydrogen")]
+        model: String,
+        /// Thinking effort level (low, standard, high, app).
+        #[arg(long)]
+        effort: Option<String>,
+        /// Existing Gemini conversation identifier to continue.
+        #[arg(long)]
+        conversation: Option<String>,
+        /// Path to SwiftCUA `cua` binary (overrides config auto-detection).
+        #[arg(long)]
+        cua_bin: Option<PathBuf>,
+        /// Config file path used to resolve cua_bin when --cua-bin is omitted.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit JSON with answer, conversation, model, and effort.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]

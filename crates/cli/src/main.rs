@@ -18,7 +18,10 @@ use export::write_private_file;
 use local::{gc_orphan_worktrees, local_config, local_store, print_stats};
 use platform::{print_plist, print_tunnel};
 use serde_json::Value;
-use std::process::ExitCode;
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use t3_core::Store;
 use t3_store::SqliteStore;
 
@@ -234,8 +237,103 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
         }
         Command::CfTunnel { hostname, port } => print_tunnel(&hostname, port)?,
         Command::LaunchdPlist { port, config } => print_plist(port, config)?,
+        Command::Gemini {
+            prompt,
+            prompt_file,
+            model,
+            effort,
+            conversation,
+            cua_bin,
+            config,
+            json,
+        } => {
+            run_gemini(GeminiCliArgs {
+                prompt,
+                prompt_file,
+                model,
+                effort,
+                conversation,
+                cua_bin,
+                config_path: config,
+                json,
+            })
+            .await?;
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+struct GeminiCliArgs {
+    prompt: Option<String>,
+    prompt_file: Option<PathBuf>,
+    model: String,
+    effort: Option<String>,
+    conversation: Option<String>,
+    cua_bin: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    json: bool,
+}
+
+async fn run_gemini(args: GeminiCliArgs) -> CliResult<()> {
+    let prompt_text = resolve_gemini_prompt(args.prompt, args.prompt_file.as_deref())?;
+    let bin = match args.cua_bin {
+        Some(path) => path,
+        None => read_config(args.config_path.as_deref())?
+            .resolved_cua_bin()
+            .ok_or_else(|| {
+                error::CliError::Config(
+                    "SwiftCUA `cua` binary was not found; pass --cua-bin or configure cua_bin"
+                        .into(),
+                )
+            })?,
+    };
+    if !bin.is_file() {
+        return Err(error::CliError::Config(format!(
+            "SwiftCUA `cua` binary does not exist at {}",
+            bin.display()
+        )));
+    }
+    let resp = t3_server::gemini_app::ask_direct(t3_server::gemini_app::GeminiCliRequest {
+        cua_bin: &bin,
+        prompt: &prompt_text,
+        model: Some(&args.model),
+        effort: args.effort.as_deref(),
+        conversation: args.conversation.as_deref(),
+    })
+    .await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!("{}", resp.answer);
+    }
+    Ok(())
+}
+
+fn resolve_gemini_prompt(prompt: Option<String>, prompt_file: Option<&Path>) -> CliResult<String> {
+    use std::io::Read;
+    let text = match (prompt, prompt_file) {
+        (Some(_), Some(_)) => {
+            return Err(error::CliError::Config(
+                "pass either a positional prompt or --prompt-file, not both".into(),
+            ));
+        }
+        (None, None) => {
+            return Err(error::CliError::Config(
+                "missing prompt; pass a positional prompt or --prompt-file".into(),
+            ));
+        }
+        (Some(text), None) => text,
+        (None, Some(path)) if path == Path::new("-") => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)?,
+    };
+    if text.trim().is_empty() {
+        return Err(error::CliError::Config("prompt cannot be empty".into()));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]

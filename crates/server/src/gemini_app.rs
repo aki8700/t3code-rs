@@ -26,6 +26,37 @@ pub(crate) struct Request {
     prompt: String,
 }
 
+pub struct GeminiCliRequest<'a> {
+    pub cua_bin: &'a Path,
+    pub prompt: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub conversation: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GeminiCliResponse {
+    pub answer: String,
+    pub conversation: String,
+    pub model: String,
+    pub effort: String,
+}
+
+pub async fn ask_direct(req: GeminiCliRequest<'_>) -> CoreResult<GeminiCliResponse> {
+    validate_prompt(req.prompt)?;
+    ask_app(
+        req.cua_bin,
+        Options {
+            prompt: req.prompt,
+            model: req.model,
+            effort: req.effort,
+            new: false,
+        },
+        Conversation::Direct(req.conversation),
+    )
+    .await
+}
+
 pub(crate) async fn ask(
     state: &ServerState,
     id: Uuid,
@@ -39,7 +70,7 @@ pub(crate) async fn ask(
     }
     let started_at = Utc::now();
     let started = Instant::now();
-    let (answer, selection) = ask_app(&state.config, &state.store, id, options).await?;
+    let (answer, selection) = ask_thread(&state.config, &state.store, id, options).await?;
     let model = &selection.model;
     let effort = selection.effort.as_deref().unwrap_or("app");
     let mut result = shell::ShellExecOutput {
@@ -113,7 +144,7 @@ impl ProviderDriver for Driver {
             effort: req.model_selection.effort.as_deref(),
             new: false,
         };
-        let (answer, _) = ask_app(&self.config, &self.store, req.thread_id, options).await?;
+        let (answer, _) = ask_thread(&self.config, &self.store, req.thread_id, options).await?;
         let _ = tx.send(StreamEvent::Completed {
             final_text: Some(answer),
         });
@@ -126,7 +157,7 @@ impl ProviderDriver for Driver {
     }
 }
 
-async fn ask_app(
+async fn ask_thread(
     cfg: &ServerConfig,
     store: &SqliteStore,
     id: Uuid,
@@ -138,11 +169,34 @@ async fn ask_app(
     let bin = cfg
         .resolved_cua_bin()
         .ok_or_else(|| failure("SwiftCUA をインストールしてください"))?;
+    let reply = ask_app(&bin, options, Conversation::Thread { store, id }).await?;
+    Ok((
+        reply.answer,
+        ModelSelection {
+            provider: ProviderId::GeminiApp,
+            model: reply.model,
+            effort: Some(reply.effort),
+            agent: None,
+        },
+    ))
+}
+
+enum Conversation<'a> {
+    Direct(Option<&'a str>),
+    Thread { store: &'a SqliteStore, id: Uuid },
+}
+
+async fn ask_app(
+    bin: &Path,
+    options: Options<'_>,
+    conversation: Conversation<'_>,
+) -> CoreResult<GeminiCliResponse> {
     let _guard = SESSION.lock().await;
-    let bin = bin.as_path();
     let prompt = options.prompt;
-    let mut desktop = Desktop { bin, window: None };
-    let saved = store.gemini_app_session(id).await?;
+    let saved = match conversation {
+        Conversation::Direct(_) => None,
+        Conversation::Thread { store, id } => store.gemini_app_session(id).await?,
+    };
     let model = options
         .model
         .or_else(|| saved.as_ref().map(|entry| entry.1.as_str()))
@@ -157,14 +211,29 @@ async fn ask_app(
                 .unwrap_or("low")
         }
     });
-    let resume = saved
-        .as_ref()
-        .filter(|_| !options.new)
-        .map(|entry| entry.0.as_str());
-    let (conversation, prior_matches) = send(&mut desktop, prompt, resume, model, effort).await?;
-    store
-        .bind_gemini_app_session(id, conversation, model.into(), effort.into())
-        .await?;
+    let resume = match conversation {
+        Conversation::Direct(resume) => {
+            validate_selection(&ModelSelection {
+                provider: ProviderId::GeminiApp,
+                model: model.to_owned(),
+                effort: Some(effort.to_owned()),
+                agent: None,
+            })?;
+            resume
+        }
+        Conversation::Thread { .. } => saved
+            .as_ref()
+            .filter(|_| !options.new)
+            .map(|entry| entry.0.as_str()),
+    };
+    let mut desktop = Desktop { bin, window: None };
+    let (conversation_id, prior_matches) =
+        send(&mut desktop, prompt, resume, model, effort).await?;
+    if let Conversation::Thread { store, id } = conversation {
+        store
+            .bind_gemini_app_session(id, conversation_id.clone(), model.into(), effort.into())
+            .await?;
+    }
     if resume.is_none() {
         desktop.sidebar(false).await?;
     }
@@ -177,15 +246,12 @@ async fn ask_app(
     // The accessibility text drops long code blocks (a diff came back as its
     // prose only), so prefer the app's own Markdown copy of the finished reply.
     let answer = copy_answer(&desktop).await.unwrap_or(answer);
-    Ok((
+    Ok(GeminiCliResponse {
         answer,
-        ModelSelection {
-            provider: ProviderId::GeminiApp,
-            model: model.into(),
-            effort: Some(effort.into()),
-            agent: None,
-        },
-    ))
+        conversation: conversation_id,
+        model: model.into(),
+        effort: effort.into(),
+    })
 }
 
 /// Presses the newest 回答をコピー button and reads the Markdown from the clipboard,
@@ -325,6 +391,8 @@ impl Desktop<'_> {
         let primary = initial
             .pointer("/state/info/window/id")
             .and_then(Value::as_u64);
+        let primary_was_ready = snapshot_complete(&initial) && chat_controls(&nodes(&initial));
+        let mut saw_truncated = !snapshot_complete(&initial);
         let candidates = initial.pointer("/state/windows").and_then(Value::as_array);
         let others = candidates
             .into_iter()
@@ -342,14 +410,26 @@ impl Desktop<'_> {
             .filter(|id| Some(*id) != primary);
         for id in primary.into_iter().chain(others) {
             self.window = Some(id);
-            let Ok(state) = self.snapshot().await else {
-                continue;
+            let scoped = self.snapshot().await;
+            let retry_truncated_primary = Some(id) == primary
+                && primary_was_ready
+                && scoped.as_ref().is_ok_and(|state| !snapshot_complete(state));
+            let scoped = if retry_truncated_primary {
+                saw_truncated = true;
+                self.snapshot().await?
+            } else {
+                scoped?
             };
+            let state = scoped;
             let controls = nodes(&state);
-            if chat_controls(&controls) {
+            let complete = snapshot_complete(&state);
+            saw_truncated |= !complete;
+            if chat_controls(&controls) && (complete || composer(&state).is_some()) {
                 return Ok(state);
             }
-            if let Some(sidebar) = button(&controls, "sidebar_toggle")
+            if !complete
+                && !retry_truncated_primary
+                && let Some(sidebar) = button(&controls, "sidebar_toggle")
                 && button(&controls, "sidebar_header_search").is_some()
             {
                 // An expanded history can exhaust SwiftCUA's snapshot deadline.
@@ -357,7 +437,13 @@ impl Desktop<'_> {
                 return self.wait_for(chat_controls).await;
             }
         }
-        Err(failure("Gemini のチャット画面を開いてください"))
+        if saw_truncated {
+            Err(failure(
+                "Gemini の画面を完全に取得できません。欠けた目印: 入力欄、モデル選択、送信状態",
+            ))
+        } else {
+            Err(failure("Gemini のチャット画面を開いてください"))
+        }
     }
 
     async fn wait_for(&self, ready: impl Fn(&[&Value]) -> bool) -> CoreResult<Value> {
@@ -384,17 +470,52 @@ impl Desktop<'_> {
         )))
     }
 
+    async fn wait_for_new_chat(&self) -> CoreResult<Value> {
+        let mut last = String::new();
+        for _ in 0..4 {
+            let state = self.snapshot_query(Some("AXButton")).await?;
+            let controls = nodes(&state);
+            if is_new_chat_ready(&state, &controls) {
+                return Ok(state);
+            }
+            last = describe(&state, &controls);
+            sleep(Duration::from_millis(250)).await;
+        }
+        Err(failure(&format!(
+            "Gemini の新規チャット画面を確認できません（最後の画面: {last}）"
+        )))
+    }
+
+    async fn press_key(&self, key: &str) -> CoreResult<()> {
+        self.action("pressKey", json!({"key": key})).await
+    }
+
     async fn sidebar(&self, open: bool) -> CoreResult<Value> {
         let state = self.snapshot().await?;
         let controls = nodes(&state);
         if button(&controls, "sidebar_header_search").is_some() == open {
             return Ok(state);
         }
-        let toggle = button(&controls, "sidebar_toggle")
-            .ok_or_else(|| failure("サイドバーを操作できません"))?;
-        self.press_node(toggle).await?;
-        self.wait_for(|controls| button(controls, "sidebar_header_search").is_some() == open)
-            .await
+        if let Some(toggle) = button(&controls, "sidebar_toggle") {
+            self.press_node(toggle).await?;
+            return self
+                .wait_for(|controls| button(controls, "sidebar_header_search").is_some() == open)
+                .await;
+        }
+        if !snapshot_complete(&state) {
+            for key in ["Control+Command+s", "Command+Option+s"] {
+                if self.press_key(key).await.is_ok()
+                    && let Ok(next) = self
+                        .wait_for(|controls| {
+                            button(controls, "sidebar_header_search").is_some() == open
+                        })
+                        .await
+                {
+                    return Ok(next);
+                }
+            }
+        }
+        Err(failure("サイドバーを操作できません"))
     }
 
     async fn choose_model(&self, model: &str, effort: &str) -> CoreResult<()> {
@@ -530,6 +651,40 @@ fn button<'a>(nodes: &[&'a Value], id: &str) -> Option<&'a Value> {
     nodes.iter().copied().find(|node| {
         node["role"] == "AXButton" && node["identifier"] == id && has_state(node, "enabled")
     })
+}
+
+fn new_chat_button<'a>(nodes: &[&'a Value]) -> Option<&'a Value> {
+    if let Some(found) = button(nodes, "newChat_button") {
+        return Some(found);
+    }
+    nodes.iter().copied().find(|node| {
+        node["role"] == "AXButton"
+            && has_state(node, "enabled")
+            && [node["description"].as_str(), node["title"].as_str()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .any(|label| {
+                    matches!(label, "新しいチャット" | "チャットを新規作成")
+                        || label.eq_ignore_ascii_case("new chat")
+                        || label.eq_ignore_ascii_case("start new chat")
+                })
+    })
+}
+
+fn has_conversation_content(nodes: &[&Value]) -> bool {
+    nodes
+        .iter()
+        .any(|node| matches!(node["role"].as_str(), Some("AXHeading" | "AXRow")))
+}
+
+fn is_new_chat_ready(state: &Value, nodes: &[&Value]) -> bool {
+    button(nodes, "tempChat_button").is_some()
+        || (snapshot_complete(state) && chat_controls(nodes) && !has_conversation_content(nodes))
+}
+
+fn snapshot_complete(state: &Value) -> bool {
+    state.pointer("/state/accessibility/truncated") != Some(&Value::Bool(true))
 }
 
 fn chat_controls(nodes: &[&Value]) -> bool {
@@ -756,15 +911,7 @@ fn selected_conversation<'a>(nodes: &[&'a Value]) -> Option<&'a str> {
         .and_then(|node| node["identifier"].as_str())
 }
 
-async fn empty_composer(desktop: &Desktop<'_>) -> CoreResult<u64> {
-    if button(
-        &nodes(&desktop.snapshot_query(Some("stop_button")).await?),
-        "stop_button",
-    )
-    .is_some()
-    {
-        return Err(failure("別の回答を生成中です"));
-    }
+async fn composer_without_foreign_draft(desktop: &Desktop<'_>) -> CoreResult<u64> {
     let state = desktop.snapshot_query(Some("AXTextArea")).await?;
     let field = composer(&state).ok_or_else(|| {
         failure(&format!(
@@ -794,6 +941,18 @@ async fn empty_composer(desktop: &Desktop<'_>) -> CoreResult<u64> {
     index(field)
 }
 
+async fn empty_composer(desktop: &Desktop<'_>) -> CoreResult<u64> {
+    if button(
+        &nodes(&desktop.snapshot_query(Some("stop_button")).await?),
+        "stop_button",
+    )
+    .is_some()
+    {
+        return Err(failure("別の回答を生成中です"));
+    }
+    composer_without_foreign_draft(desktop).await
+}
+
 fn prompt_count(controls: &[&Value], prompt: &str) -> usize {
     controls
         .iter()
@@ -812,7 +971,7 @@ async fn send(
     // An open history sidebar makes SwiftCUA's snapshot hit its deadline before the
     // chat pane (122 nodes, truncated, no composer; closed: 47 nodes in 0.2 s).
     desktop.sidebar(false).await?;
-    empty_composer(desktop).await?;
+    composer_without_foreign_draft(desktop).await?;
     if let Some(conversation) = resume {
         let sidebar = desktop.sidebar(true).await?;
         let rows = nodes(&sidebar);
@@ -827,13 +986,28 @@ async fn send(
     } else {
         let current = desktop.sidebar(false).await?;
         let controls = nodes(&current);
-        if button(&controls, "tempChat_button").is_none() {
-            let new = button(&controls, "newChat_button")
-                .ok_or_else(|| failure("新規チャットのボタンが見つかりません"))?;
-            desktop.press_node(new).await?;
-            desktop
-                .wait_for(|controls| button(controls, "tempChat_button").is_some())
-                .await?;
+        if !is_new_chat_ready(&current, &controls) {
+            if let Some(new) = new_chat_button(&controls) {
+                desktop.press_node(new).await?;
+            } else if let Ok(sidebar) = desktop.sidebar(true).await {
+                let sidebar_controls = nodes(&sidebar);
+                let new = new_chat_button(&sidebar_controls);
+                if let Some(new) = new {
+                    desktop.press_node(new).await?;
+                } else {
+                    let queried = desktop.snapshot_query(Some("AXButton")).await?;
+                    let queried_controls = nodes(&queried);
+                    let new = new_chat_button(&queried_controls)
+                        .ok_or_else(|| failure("新規チャットのボタンが見つかりません"))?;
+                    desktop.press_node(new).await?;
+                }
+                desktop.sidebar(false).await?;
+            } else if !snapshot_complete(&current) {
+                desktop.press_key("Command+n").await?;
+            } else {
+                return Err(failure("新規チャットのボタンが見つかりません"));
+            }
+            desktop.wait_for_new_chat().await?;
         }
     }
     desktop.choose_model(model, effort).await?;
@@ -1012,6 +1186,60 @@ impl StableAnswer {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incomplete_scoped_window_is_read_again_before_clicking() {
+        use std::os::unix::fs::PermissionsExt;
+        for (scenario, expected_error) in [
+            ("scoped_truncated_once", None),
+            (
+                "scoped_truncated_always",
+                Some("画面を完全に取得できません"),
+            ),
+            (
+                "scoped_truncated_window_changed",
+                Some("操作対象のウインドウが変わりました"),
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("gemini-cua-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let bin = dir.join("cua.py");
+            let state_file = bin.with_extension("json");
+            std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                &state_file,
+                json!({
+                    "scenario":scenario,"busy":1,"sidebar":true,"chat":0,"draft":"",
+                    "sent":"","menu":false,"retried":false,"model":"hydrogen",
+                    "conversations":[[]],"submitted":[]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut desktop = Desktop {
+                bin: &bin,
+                window: None,
+            };
+            let result = desktop.chat_window().await;
+            let persisted: Value =
+                serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            if let Some(expected_error) = expected_error {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(expected_error), "{scenario}: {error}");
+            } else {
+                let state = result.unwrap();
+                assert!(snapshot_complete(&state));
+                assert!(composer(&state).is_some());
+                assert!(chat_controls(&nodes(&state)));
+            }
+            assert_eq!(persisted["clicks"].as_u64().unwrap_or(0), 0, "{scenario}");
+            assert_eq!(persisted["scoped_reads"], 2, "{scenario}");
+            assert_eq!(persisted["sidebar"], true, "{scenario}");
+        }
+    }
+
     #[test]
     fn options_parse_accepts_valid_flags_and_double_dash() {
         let opts = Options::parse("--model hydrogen --effort high hello world").unwrap();
@@ -1063,6 +1291,118 @@ mod tests {
         assert!(effort_option(&refs, "low").is_some());
         assert!(effort_option(&refs, "standard").is_some());
         assert!(effort_option(&refs, "high").is_some());
+    }
+
+    #[test]
+    fn new_chat_button_matches_identifier_and_localized_labels() {
+        let by_id =
+            json!({"role": "AXButton", "identifier": "newChat_button", "states": ["enabled"]});
+        let by_ja =
+            json!({"role": "AXButton", "description": "新しいチャット", "states": ["enabled"]});
+        let by_ja_alt =
+            json!({"role": "AXButton", "description": "チャットを新規作成", "states": ["enabled"]});
+        let by_en = json!({"role": "AXButton", "title": " New Chat ", "states": ["enabled"]});
+        let by_en_alt =
+            json!({"role": "AXButton", "description": "Start new chat", "states": ["enabled"]});
+        let disabled =
+            json!({"role": "AXButton", "description": "新しいチャット", "states": ["disabled"]});
+        assert_eq!(new_chat_button(&[&by_ja, &by_id]), Some(&by_id));
+        assert_eq!(new_chat_button(&[&disabled, &by_ja]), Some(&by_ja));
+        assert_eq!(new_chat_button(&[&by_ja_alt]), Some(&by_ja_alt));
+        assert_eq!(new_chat_button(&[&by_en]), Some(&by_en));
+        assert_eq!(new_chat_button(&[&by_en_alt]), Some(&by_en_alt));
+        assert_eq!(new_chat_button(&[&disabled]), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ask_direct_opens_sidebar_to_press_new_chat_when_toolbar_button_is_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gemini-cua-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("cua.py");
+        let state_file = bin.with_extension("json");
+        std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &state_file,
+            json!({
+                "scenario":"sidebar_new_chat","busy":1,"sidebar":false,"chat":0,"draft":"",
+                "sent":"previous question","menu":false,"retried":true,"model":"hydrogen",
+                "conversations":[["previous question"]],"submitted":[]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resp = ask_direct(GeminiCliRequest {
+            cua_bin: &bin,
+            prompt: "1+1",
+            model: Some("hydrogen"),
+            effort: Some("high"),
+            conversation: None,
+        })
+        .await
+        .unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(persisted["submitted"], json!(["1+1"]));
+        assert_eq!(persisted["chat"], 1);
+        assert_eq!(resp.conversation, "sidebar.conversation.1");
+        assert!(resp.answer.contains("回答"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ask_direct_recovers_from_truncated_long_conversation_when_toolbar_is_cut_off() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gemini-cua-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("cua.py");
+        let state_file = bin.with_extension("json");
+        std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &state_file,
+            json!({
+                "scenario":"truncated_long_chat","busy":1,"sidebar":false,"chat":0,"draft":"",
+                "sent":"previous long chat","menu":false,"retried":true,"model":"hydrogen",
+                "generating_chat0":true,
+                "conversations":[["previous long chat"]],"submitted":[]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resp = ask_direct(GeminiCliRequest {
+            cua_bin: &bin,
+            prompt: "1+1",
+            model: Some("hydrogen"),
+            effort: Some("high"),
+            conversation: None,
+        })
+        .await
+        .unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(persisted["submitted"], json!(["1+1"]));
+        assert_eq!(persisted["chat"], 1);
+        assert_eq!(resp.conversation, "sidebar.conversation.1");
+        assert!(resp.answer.contains("回答"));
+    }
+
+    #[tokio::test]
+    async fn ask_direct_rejects_invalid_model() {
+        let err = ask_direct(GeminiCliRequest {
+            cua_bin: Path::new("/nonexistent/cua"),
+            prompt: "hello",
+            model: Some("unknown"),
+            effort: None,
+            conversation: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidArgument(_)));
     }
 
     #[test]
