@@ -146,7 +146,7 @@ pub(crate) struct ActiveProcess {
 pub(crate) type ActiveRunMap = Arc<Mutex<HashMap<Uuid, ActiveProcess>>>;
 type ControlRequests = Arc<Mutex<HashMap<Uuid, ControlRequest>>>;
 
-pub(crate) enum Input {
+pub enum Input {
     StreamJson(Value),
     Text(String),
     None,

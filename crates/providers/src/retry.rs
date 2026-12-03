@@ -1,8 +1,5 @@
 pub(crate) use crate::failure_classifier::TOOL_FAILURE_LOOP_ERROR_CODE;
-pub use crate::failure_classifier::{
-    FailureClass, FailureClassifier, classify_harness_failure, classify_provider_failure,
-    classify_rate_limit, format_delegated_error, format_run_error, format_worker_error,
-};
+use crate::failure_classifier::{FailureClass, FailureClassifier};
 
 use std::{sync::Arc, time::Duration};
 use t3_core::{
