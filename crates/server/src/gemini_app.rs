@@ -326,6 +326,8 @@ impl Desktop<'_> {
         let primary = initial
             .pointer("/state/info/window/id")
             .and_then(Value::as_u64);
+        let primary_was_ready = snapshot_complete(&initial) && chat_controls(&nodes(&initial));
+        let mut saw_truncated = !snapshot_complete(&initial);
         let candidates = initial.pointer("/state/windows").and_then(Value::as_array);
         let others = candidates
             .into_iter()
@@ -343,14 +345,28 @@ impl Desktop<'_> {
             .filter(|id| Some(*id) != primary);
         for id in primary.into_iter().chain(others) {
             self.window = Some(id);
-            let Ok(state) = self.snapshot().await else {
+            let scoped = self.snapshot().await;
+            let retry_truncated_primary = Some(id) == primary
+                && primary_was_ready
+                && scoped.as_ref().is_ok_and(|state| !snapshot_complete(state));
+            let scoped = if retry_truncated_primary {
+                saw_truncated = true;
+                self.snapshot().await
+            } else {
+                scoped
+            };
+            let Ok(state) = scoped else {
                 continue;
             };
             let controls = nodes(&state);
-            if chat_controls(&controls) {
+            let complete = snapshot_complete(&state);
+            saw_truncated |= !complete;
+            if complete && chat_controls(&controls) {
                 return Ok(state);
             }
-            if let Some(sidebar) = button(&controls, "sidebar_toggle")
+            if !complete
+                && !retry_truncated_primary
+                && let Some(sidebar) = button(&controls, "sidebar_toggle")
                 && button(&controls, "sidebar_header_search").is_some()
             {
                 // An expanded history can exhaust SwiftCUA's snapshot deadline.
@@ -358,7 +374,13 @@ impl Desktop<'_> {
                 return self.wait_for(chat_controls).await;
             }
         }
-        Err(failure("Gemini のチャット画面を開いてください"))
+        if saw_truncated {
+            Err(failure(
+                "Gemini の画面を完全に取得できません。欠けた目印: 入力欄、モデル選択、送信状態",
+            ))
+        } else {
+            Err(failure("Gemini のチャット画面を開いてください"))
+        }
     }
 
     async fn wait_for(&self, ready: impl Fn(&[&Value]) -> bool) -> CoreResult<Value> {
@@ -531,6 +553,10 @@ fn button<'a>(nodes: &[&'a Value], id: &str) -> Option<&'a Value> {
     nodes.iter().copied().find(|node| {
         node["role"] == "AXButton" && node["identifier"] == id && has_state(node, "enabled")
     })
+}
+
+fn snapshot_complete(state: &Value) -> bool {
+    state.pointer("/state/accessibility/truncated") != Some(&Value::Bool(true))
 }
 
 fn chat_controls(nodes: &[&Value]) -> bool {
