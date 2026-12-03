@@ -1,6 +1,5 @@
 use super::*;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::HashMap;
 use t3_core::{McpToolProfile, OrchModelStat, RunStatus, ServerConfig};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -101,15 +100,14 @@ pub fn read_local_runs(path: &Path, since: DateTime<Utc>) -> CoreResult<Vec<Loca
         let mut query = db.prepare(
             "SELECT provider, thread_id, model, input_tokens, output_tokens, cache_read_tokens,
                 cache_creation_tokens, reasoning_tokens, coalesce(completed_at, started_at)
-             FROM runs WHERE provider IN (?1, ?2, ?3, ?4)
-             AND julianday(coalesce(completed_at, started_at)) >= julianday(?5)",
+             FROM runs WHERE provider IN (?1, ?2, ?3)
+             AND julianday(coalesce(completed_at, started_at)) >= julianday(?4)",
         )?;
         query
             .query_map(
                 params![
                     r#""antigravity""#,
-                    r#""unknown""#,
-                    r#""open-code""#,
+                    r#""opencode""#,
                     r#""mock""#,
                     since.to_rfc3339()
                 ],
@@ -481,22 +479,205 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn record_provider_hold_release(
-        &self,
-        provider: &ProviderId,
-        released_at: DateTime<Utc>,
-    ) -> CoreResult<()> {
-        let provider_key = encode(provider)?;
-        let released_at = released_at.to_rfc3339();
+    pub async fn upsert_provider_hold(&self, hold: ProviderHold) -> CoreResult<()> {
+        let provider_key = encode(&hold.provider)?;
+        let until_str = timestamp(hold.until);
         self.with_writer(move |connection| {
             connection
                 .execute(
-                    "INSERT INTO provider_hold_releases (provider, released_at) VALUES (?1, ?2)
-                     ON CONFLICT(provider) DO UPDATE SET released_at=excluded.released_at",
-                    params![provider_key, released_at],
+                    "INSERT INTO provider_holds (scope_key, provider, model, until, reason)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(scope_key) DO UPDATE SET
+                        provider = excluded.provider,
+                        model = excluded.model,
+                        until = excluded.until,
+                        reason = excluded.reason",
+                    params![
+                        hold.scope_key,
+                        provider_key,
+                        hold.model,
+                        until_str,
+                        hold.reason,
+                    ],
                 )
                 .map_err(storage_error)?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_provider_hold(&self, scope_key: &str) -> CoreResult<()> {
+        let scope_key = scope_key.to_owned();
+        self.with_writer(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM provider_holds WHERE scope_key = ?1",
+                    [scope_key],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_provider_holds_for_provider(
+        &self,
+        provider: &ProviderId,
+    ) -> CoreResult<()> {
+        let provider_key = encode(provider)?;
+        self.with_writer(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM provider_holds WHERE provider = ?1",
+                    [provider_key],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_active_provider_holds(
+        &self,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Vec<ProviderHold>> {
+        let now_str = timestamp(now);
+        self.with_reader(move |connection| {
+            query_all(
+                connection,
+                "SELECT scope_key, provider, model, until, reason
+                 FROM provider_holds
+                 WHERE julianday(until) > julianday(?1)
+                 ORDER BY until ASC, scope_key ASC",
+                [now_str],
+                |row| {
+                    Ok(ProviderHold {
+                        scope_key: row.get(0)?,
+                        provider: decode(row, 1)?,
+                        model: row.get(2)?,
+                        until: parse(row, 3)?,
+                        reason: row.get(4)?,
+                    })
+                },
+            )
+        })
+        .await
+    }
+
+    pub async fn prune_expired_provider_holds(&self, now: DateTime<Utc>) -> CoreResult<usize> {
+        let now_str = timestamp(now);
+        self.with_writer(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM provider_holds WHERE julianday(until) <= julianday(?1)",
+                    [now_str],
+                )
+                .map_err(storage_error)
+        })
+        .await
+    }
+
+    pub async fn insert_routine_run(&self, record: RoutineRunRecord) -> CoreResult<()> {
+        self.with_writer(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO routine_runs (
+                        id, routine_id, trigger_source, status, thread_id, summary, error, started_at, completed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        record.id.to_string(),
+                        record.routine_id,
+                        record.trigger_source,
+                        record.status,
+                        record.thread_id.map(|id| id.to_string()),
+                        record.summary,
+                        record.error,
+                        timestamp(record.started_at),
+                        record.completed_at.map(timestamp),
+                    ],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_routine_run(
+        &self,
+        id: Uuid,
+        status: String,
+        thread_id: Option<Uuid>,
+        summary: Option<String>,
+        error: Option<String>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> CoreResult<()> {
+        self.with_writer(move |connection| {
+            connection
+                .execute(
+                    "UPDATE routine_runs
+                     SET status = ?2,
+                         thread_id = COALESCE(?3, thread_id),
+                         summary = ?4,
+                         error = ?5,
+                         completed_at = ?6
+                     WHERE id = ?1",
+                    params![
+                        id.to_string(),
+                        status,
+                        thread_id.map(|tid| tid.to_string()),
+                        summary,
+                        error,
+                        completed_at.map(timestamp),
+                    ],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_routine_runs(
+        &self,
+        routine_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<RoutineRunRecord>> {
+        let routine_id = routine_id.map(str::to_owned);
+        self.with_reader(move |connection| {
+            query_all(
+                connection,
+                "SELECT id, routine_id, trigger_source, status, thread_id, summary, error, started_at, completed_at
+                 FROM routine_runs
+                 WHERE (?1 IS NULL OR routine_id = ?1)
+                 ORDER BY started_at DESC, id DESC
+                 LIMIT ?2",
+                params![routine_id, sql_limit(limit)],
+                |row| {
+                    Ok(RoutineRunRecord {
+                        id: parse(row, 0)?,
+                        routine_id: row.get(1)?,
+                        trigger_source: row.get(2)?,
+                        status: row.get(3)?,
+                        thread_id: row
+                            .get::<_, Option<String>>(4)?
+                            .map(|raw| {
+                                Uuid::parse_str(&raw)
+                                    .map_err(|err| conversion_error(4, Type::Text, err))
+                            })
+                            .transpose()?,
+                        summary: row.get(5)?,
+                        error: row.get(6)?,
+                        started_at: parse(row, 7)?,
+                        completed_at: row
+                            .get::<_, Option<String>>(8)?
+                            .map(|raw| {
+                                DateTime::parse_from_rfc3339(&raw)
+                                    .map(|dt| dt.with_timezone(&Utc))
+                                    .map_err(|err| conversion_error(8, Type::Text, err))
+                            })
+                            .transpose()?,
+                    })
+                },
+            )
         })
         .await
     }
@@ -515,29 +696,6 @@ impl SqliteStore {
                 .optional()
                 .map_err(storage_error)?;
             Ok(present.is_some())
-        })
-        .await
-    }
-
-    pub async fn load_provider_hold_releases(&self) -> CoreResult<HashMap<String, DateTime<Utc>>> {
-        self.with_reader(|connection| {
-            let mut releases = HashMap::new();
-            let mut query = connection
-                .prepare("SELECT provider, released_at FROM provider_hold_releases")
-                .map_err(storage_error)?;
-            let rows = query
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(storage_error)?;
-            for row in rows {
-                let (provider, released_at) = row.map_err(storage_error)?;
-                let released_at = DateTime::parse_from_rfc3339(&released_at)
-                    .map_err(storage_error)?
-                    .with_timezone(&Utc);
-                releases.insert(provider, released_at);
-            }
-            Ok(releases)
         })
         .await
     }
@@ -681,22 +839,6 @@ pub fn insert_test_rate_limited_run(
     Ok(())
 }
 
-pub fn drop_provider_hold_releases_table(db_path: &Path) -> CoreResult<()> {
-    let db = open_read_write(db_path)?;
-    db.execute_batch("DROP TABLE provider_hold_releases")
-        .map_err(storage_error)
-}
-
-pub fn has_provider_hold_releases_table(db_path: &Path) -> CoreResult<bool> {
-    let db = open_read_write(db_path)?;
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_hold_releases')",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(storage_error)
-}
-
 pub fn count_swarm_messages_for_run(
     db_path: &Path,
     board_id: Uuid,
@@ -726,34 +868,6 @@ pub fn count_swarm_messages_without_run_matching(
         |row| row.get(0),
     )
     .map_err(storage_error)
-}
-
-pub fn set_legacy_antigravity_records(
-    db_path: &Path,
-    thread_id: Uuid,
-    run_id: Uuid,
-    board_id: Uuid,
-) -> CoreResult<()> {
-    let db = open_read_write(db_path)?;
-    db.execute(
-        "UPDATE threads SET model_selection = ?2 WHERE id = ?1",
-        params![
-            thread_id.to_string(),
-            r#"{"provider":"antigravity","model":"legacy-model"}"#
-        ],
-    )
-    .map_err(storage_error)?;
-    db.execute(
-        "UPDATE runs SET provider = ?2 WHERE id = ?1",
-        params![run_id.to_string(), r#""antigravity""#],
-    )
-    .map_err(storage_error)?;
-    db.execute(
-        "UPDATE swarm_members SET provider = ?2 WHERE board_id = ?1",
-        params![board_id.to_string(), r#""antigravity""#],
-    )
-    .map_err(storage_error)?;
-    Ok(())
 }
 
 pub fn corrupt_test_thread_and_run_status(
