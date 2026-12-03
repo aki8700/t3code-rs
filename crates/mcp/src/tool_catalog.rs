@@ -29,6 +29,49 @@ pub(super) enum ToolId {
     CompactionEcon,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ToolAnnotations {
+    pub(super) read_only_hint: bool,
+    pub(super) destructive_hint: bool,
+    pub(super) idempotent_hint: bool,
+}
+
+impl ToolAnnotations {
+    const READ_ONLY: Self = Self {
+        read_only_hint: true,
+        destructive_hint: false,
+        idempotent_hint: true,
+    };
+    const MUTATING: Self = Self {
+        read_only_hint: false,
+        destructive_hint: false,
+        idempotent_hint: false,
+    };
+    const MUTATING_IDEMPOTENT: Self = Self {
+        read_only_hint: false,
+        destructive_hint: false,
+        idempotent_hint: true,
+    };
+    const DESTRUCTIVE_IDEMPOTENT: Self = Self {
+        read_only_hint: false,
+        destructive_hint: true,
+        idempotent_hint: true,
+    };
+    const DESTRUCTIVE: Self = Self {
+        read_only_hint: false,
+        destructive_hint: true,
+        idempotent_hint: false,
+    };
+
+    fn to_json(self) -> Value {
+        json!({
+            "readOnlyHint": self.read_only_hint,
+            "destructiveHint": self.destructive_hint,
+            "idempotentHint": self.idempotent_hint,
+        })
+    }
+}
+
 pub(super) struct ToolRegistration {
     pub(super) id: ToolId,
     name: &'static str,
@@ -111,11 +154,30 @@ fn tool_registry() -> &'static [ToolRegistration] {
 
 fn build_tool_registry() -> Vec<ToolRegistration> {
     let string = json!({"type": "string"});
+    let string_list = json!({"type": "array", "items": {"type": "string"}});
     let uuid = json!({"type": "string", "format": "uuid"});
     let limit = json!({"type": "integer", "minimum": 0});
     let swarm_limit = json!({"type": "integer", "minimum": 0, "default": 20});
     let provider = json!({"enum": ["claude", "codex", "open-code", "opencode", "mock"]});
-    let make = |id, name: &'static str, description: &str, properties: Value, required: &[&str]| {
+    let handoff = json!({
+        "type": "object",
+        "properties": {
+            "status": string,
+            "facts": string_list,
+            "evidence": string_list,
+            "uncertainties": string_list,
+            "files": string_list,
+            "next_action": string
+        },
+        "required": ["status", "next_action"],
+        "additionalProperties": false
+    });
+    let make = |id,
+                name: &'static str,
+                description: &str,
+                properties: Value,
+                required: &[&str],
+                annotations: ToolAnnotations| {
         let input_schema = json!({
             "type": "object", "properties": properties, "required": required,
             "additionalProperties": false
@@ -123,7 +185,12 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
         ToolRegistration {
             id,
             name,
-            listing: json!({"name": name, "description": description, "inputSchema": input_schema}),
+            listing: json!({
+                "name": name,
+                "description": description,
+                "inputSchema": input_schema,
+                "annotations": annotations.to_json()
+            }),
         }
     };
     vec![
@@ -133,6 +200,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "List provider health and curated models by tier.",
             json!({}),
             &[],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::PauseAll,
@@ -140,6 +208,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Pause or resume unattended run dispatch for this server. Running turns finish and direct user messages can still start.",
             json!({"paused": {"type": "boolean"}}),
             &["paused"],
+            ToolAnnotations::MUTATING_IDEMPOTENT,
         ),
         make(
             ToolId::SwarmStatus,
@@ -147,6 +216,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Get compact swarm status with live member records (killed members only as killed_count), worktree changed files, commits behind each base branch, and files shared by multiple workers.",
             json!({"thread_id": uuid}),
             &[],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::SwarmAddWorker,
@@ -154,15 +224,18 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Start a named worker and return its member record with brief_chars (not the brief text). The brief states the objective, expected output, boundaries, effort budget and stop condition.",
             json!({"thread_id": uuid, "name": string, "brief": string, "provider": {"enum":["claude","codex","open-code","opencode","mock","gemini-app"]},
                 "model": string, "effort": string, "isolation": {"enum": ["shared", "worktree"]},
-                "role": {"enum": ["worker", "reviewer"]}}),
+                "role": {"enum": ["worker", "reviewer"]},
+                "idempotency_key": string}),
             &["name", "brief"],
+            ToolAnnotations::MUTATING,
         ),
         make(
             ToolId::SwarmPostMessage,
             "swarm_post_message",
             "Post to this swarm and return seq, board_id, and names of members woken. @name, @all, and @coordinator wake addressed members, up to a wake depth limit. At most 4096 bytes: report once and pass longer details as a file path.",
-            json!({"thread_id": uuid, "text": string}),
-            &["text"],
+            json!({"thread_id": uuid, "text": string, "handoff": handoff, "idempotency_key": string}),
+            &[],
+            ToolAnnotations::MUTATING,
         ),
         make(
             ToolId::SwarmReadBoard,
@@ -171,6 +244,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             json!({"thread_id": uuid, "since_seq": {"type": "integer", "minimum": 0}, "limit": swarm_limit,
                 "seq": {"type": "integer", "minimum": 1}}),
             &[],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::SwarmKillWorker,
@@ -178,6 +252,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Stop a worker and cancel its queued follow-ups. Return the affected member record.",
             json!({"thread_id": uuid, "name": string}),
             &["name"],
+            ToolAnnotations::DESTRUCTIVE_IDEMPOTENT,
         ),
         make(
             ToolId::DelegateTask,
@@ -188,9 +263,11 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
                 "model": string, "effort": string, "isolation": {"enum": ["shared", "worktree"]},
                 "base_ref": string, "mode": {"enum": ["async", "wait"]},
                 "runtime_mode": {"enum": ["approval-required", "auto-accept-edits", "full-access"]},
-                "interaction_mode": {"enum": ["default", "plan"]}
+                "interaction_mode": {"enum": ["default", "plan"]},
+                "idempotency_key": string
             }),
             &["title", "task", "provider", "model"],
+            ToolAnnotations::MUTATING,
         ),
         make(
             ToolId::TaskStatus,
@@ -198,6 +275,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Read a delegated task's status, summary, worktree changed files, commits behind its base, and overlapping workers.",
             json!({"task_id": uuid}),
             &["task_id"],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::TaskCancel,
@@ -205,6 +283,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Interrupt a delegated task.",
             json!({"task_id": uuid}),
             &["task_id"],
+            ToolAnnotations::DESTRUCTIVE_IDEMPOTENT,
         ),
         make(
             ToolId::TaskDiff,
@@ -212,6 +291,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Inspect the Git diff of a delegated child worktree branch relative to its parent.",
             json!({"child_thread_id": uuid, "parent_thread_id": uuid}),
             &["child_thread_id"],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::TaskMerge,
@@ -221,9 +301,11 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
                 "child_thread_id": uuid,
                 "parent_thread_id": uuid,
                 "commit_message": string,
-                "cleanup": {"type": "boolean"}
+                "cleanup": {"type": "boolean"},
+                "idempotency_key": string
             }),
             &["child_thread_id"],
+            ToolAnnotations::DESTRUCTIVE,
         ),
         make(
             ToolId::ThreadList,
@@ -231,6 +313,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "List recent threads.",
             json!({"project_id": uuid, "include_archived": {"type": "boolean"}, "limit": limit}),
             &[],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::ThreadRead,
@@ -247,13 +330,15 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
                 "item_id": uuid
             }),
             &[],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::ThreadSend,
             "thread_send",
             "Send a follow-up prompt to a thread.",
-            json!({"thread_id": uuid, "prompt": string, "behavior": {"enum": ["steer", "queue"]}}),
+            json!({"thread_id": uuid, "prompt": string, "behavior": {"enum": ["steer", "queue"]}, "idempotency_key": string}),
             &["prompt"],
+            ToolAnnotations::MUTATING,
         ),
         make(
             ToolId::ThreadFork,
@@ -261,12 +346,15 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Fork a thread with a compact context handoff.",
             json!({
                 "thread_id": uuid, "title": string, "provider": provider, "model": string,
-                "effort": string, "handoff_summary": string, "target_model": {
+                "effort": string, "handoff_summary": string, "handoff": handoff,
+                "idempotency_key": string,
+                "target_model": {
                     "type": "object", "properties": {"provider": provider, "model": string, "effort": string, "agent": string},
                     "required": ["provider", "model"], "additionalProperties": false
                 }
             }),
             &[],
+            ToolAnnotations::MUTATING,
         ),
         make(
             ToolId::OrchStats,
@@ -274,6 +362,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Read run and token statistics per provider and model.",
             json!({}),
             &[],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::CodeIndex,
@@ -281,6 +370,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "List source declarations and their line ranges for a file or directory.",
             json!({"path": string, "max_depth": limit, "max_lines": limit}),
             &["path"],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::CodeSlice,
@@ -291,6 +381,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
                 "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1}
             }),
             &["path"],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::CodeGrep,
@@ -298,6 +389,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Search source lines with a regex and show their enclosing symbols. A glob without a slash matches file names at any depth.",
             json!({"path": string, "pattern": string, "glob": string, "max_hits": limit, "max_bytes": limit}),
             &["pattern", "path"],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::CodeDiff,
@@ -305,6 +397,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             "Show compact tracked Git changes. The optional path is literal and relative to cwd. Pass a revision such as HEAD to compare against it.",
             json!({"cwd": string, "rev": string, "path": string, "max_bytes": limit}),
             &["cwd"],
+            ToolAnnotations::READ_ONLY,
         ),
         make(
             ToolId::CompactionEcon,
@@ -332,6 +425,7 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
                 "summarizer_reuses_prefix",
                 "prices",
             ],
+            ToolAnnotations::READ_ONLY,
         ),
     ]
 }
@@ -377,5 +471,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_tool_declares_boolean_annotations() {
+        for tool in list(McpToolProfile::Orchestrator) {
+            let name = tool["name"].as_str().unwrap();
+            let annotations = tool["annotations"]
+                .as_object()
+                .unwrap_or_else(|| panic!("missing annotations for {name}"));
+            for key in ["readOnlyHint", "destructiveHint", "idempotentHint"] {
+                assert!(
+                    annotations.get(key).is_some_and(Value::is_boolean),
+                    "missing boolean {key} on {name}"
+                );
+            }
+        }
+        assert_eq!(
+            lookup("code_index").unwrap().listing["annotations"]["readOnlyHint"],
+            true
+        );
+        assert_eq!(
+            lookup("task_merge").unwrap().listing["annotations"]["destructiveHint"],
+            true
+        );
+        assert_eq!(
+            lookup("pause_all").unwrap().listing["annotations"]["idempotentHint"],
+            true
+        );
     }
 }

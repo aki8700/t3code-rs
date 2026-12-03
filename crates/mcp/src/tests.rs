@@ -271,6 +271,10 @@ fn tool_argument_fields_match_the_declared_schemas() {
                  input: _,
              }| {};
     let swarm = |input: Vec<&'static str>| [vec!["thread_id"], input].concat();
+    let with_idempotency = |mut fields: Vec<&'static str>| {
+        fields.push("idempotency_key");
+        fields
+    };
     let mut fork = fields!(ForkArgs {
         thread_id,
         options,
@@ -282,15 +286,17 @@ fn tool_argument_fields_match_the_declared_schemas() {
     fork.extend(fields!(ForkOptions {
         title,
         target_model,
-        handoff_summary
+        handoff_summary,
+        handoff
     }));
+    fork.push("idempotency_key");
     let mut expected = vec![
         ("orchestrator_capabilities", vec![]),
         ("pause_all", fields!(PauseAllInput { paused })),
         ("swarm_status", fields!(SwarmStatus { thread_id })),
         (
             "swarm_add_worker",
-            swarm(fields!(SwarmWorkerSpec {
+            with_idempotency(swarm(fields!(SwarmWorkerSpec {
                 name,
                 brief,
                 provider,
@@ -298,9 +304,12 @@ fn tool_argument_fields_match_the_declared_schemas() {
                 effort,
                 isolation,
                 role
-            })),
+            }))),
         ),
-        ("swarm_post_message", swarm(fields!(SwarmPost { text }))),
+        (
+            "swarm_post_message",
+            with_idempotency(swarm(fields!(SwarmPost { text, handoff }))),
+        ),
         (
             "swarm_read_board",
             swarm(fields!(SwarmRead {
@@ -312,7 +321,7 @@ fn tool_argument_fields_match_the_declared_schemas() {
         ("swarm_kill_worker", swarm(fields!(SwarmKill { name }))),
         (
             "delegate_task",
-            fields!(DelegateArgs {
+            with_idempotency(fields!(DelegateArgs {
                 parent_thread_id,
                 title,
                 task,
@@ -324,7 +333,7 @@ fn tool_argument_fields_match_the_declared_schemas() {
                 mode,
                 runtime_mode,
                 interaction_mode
-            }),
+            })),
         ),
         ("task_status", fields!(TaskArgs { task_id })),
         ("task_cancel", fields!(TaskArgs { task_id })),
@@ -337,12 +346,12 @@ fn tool_argument_fields_match_the_declared_schemas() {
         ),
         (
             "task_merge",
-            fields!(TaskMergeArgs {
+            with_idempotency(fields!(TaskMergeArgs {
                 child_thread_id,
                 parent_thread_id,
                 commit_message,
                 cleanup
-            }),
+            })),
         ),
         (
             "thread_list",
@@ -367,11 +376,11 @@ fn tool_argument_fields_match_the_declared_schemas() {
         ),
         (
             "thread_send",
-            fields!(SendArgs {
+            with_idempotency(fields!(SendArgs {
                 thread_id,
                 prompt,
                 behavior
-            }),
+            })),
         ),
         ("thread_fork", fork),
         ("orch_stats", vec![]),
