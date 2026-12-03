@@ -50,16 +50,18 @@ impl UsageLimitsCache {
             .filter(|secs| *secs > 0)
             .and_then(|secs| i64::try_from(secs).ok())
             .map(|secs| now + Duration::seconds(secs));
-        if let Ok(mut map) = self.runtime.lock() {
-            map.insert(
-                provider,
-                RuntimeRateLimit {
-                    recorded_at: now,
-                    resets_at,
-                    message: message.to_owned(),
-                },
-            );
-        }
+        let mut map = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            provider,
+            RuntimeRateLimit {
+                recorded_at: now,
+                resets_at,
+                message: message.to_owned(),
+            },
+        );
     }
 
     pub(crate) async fn fetch(
@@ -113,9 +115,11 @@ impl UsageLimitsCache {
             };
         drop(pending);
 
-        if outcome == "reset"
-            && let Ok(mut map) = self.runtime.lock()
-        {
+        if outcome == "reset" {
+            let mut map = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             map.remove(&ProviderId::Codex);
         }
         let limits = self.fetch(config, home, true).await;
@@ -163,9 +167,9 @@ fn active_runtime_limits(
     store: &StdMutex<HashMap<ProviderId, RuntimeRateLimit>>,
     now: DateTime<Utc>,
 ) -> HashMap<ProviderId, RuntimeRateLimit> {
-    let Ok(mut map) = store.lock() else {
-        return HashMap::new();
-    };
+    let mut map = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     map.retain(|_, entry| match entry.resets_at {
         Some(resets) => resets > now,
         None => now - entry.recorded_at < Duration::minutes(15),
