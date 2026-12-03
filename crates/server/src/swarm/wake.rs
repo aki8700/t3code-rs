@@ -261,12 +261,11 @@ impl RunCoordinator {
                 } else {
                     let mut prompt = format!("Unread swarm board posts for @{}:\n", member.name);
                     for message in unread {
-                        writeln!(
+                        let _ = writeln!(
                             prompt,
                             "#{} {}: {}",
                             message.seq, message.sender, message.text
-                        )
-                        .expect("write to String");
+                        );
                     }
                     prompt
                 };

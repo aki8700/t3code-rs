@@ -206,7 +206,7 @@ fn content_disposition(name: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_') {
             value.push(char::from(byte));
         } else {
-            write!(&mut value, "%{byte:02X}").expect("write to String");
+            let _ = write!(&mut value, "%{byte:02X}");
         }
     }
     value
