@@ -3,7 +3,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use http::{HeaderMap, Method, StatusCode, Uri, header, uri::Authority};
+use http::{HeaderMap, Method, Uri, header, uri::Authority};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use reqwest::Url;
 use serde::Deserialize;
@@ -218,7 +218,7 @@ pub(crate) async fn authenticate(
         .identity(req.headers(), req.method(), req.uri(), peer)
         .await
     else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return crate::routes::ApiError::unauthorized("authentication required").into_response();
     };
     req.extensions_mut().insert(identity);
     next.run(req).await
@@ -484,6 +484,7 @@ fn cached_key(cache: &JwksCache, kid: &str) -> Option<DecodingKey> {
 mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
+    use http::StatusCode;
     use serde_json::{Value, json};
     use t3_core::{
         DelegationSpec, InteractionMode, IsolationMode, ModelSelection, ProviderId, RuntimeMode,

@@ -740,7 +740,20 @@ async fn read_capped_streaming<R: AsyncRead + Unpin>(
         }
     }
 
-    let omitted_bytes = tail_bytes_seen.saturating_sub(tail.len());
+    let raw_omitted = tail_bytes_seen.saturating_sub(tail.len());
+    let omitted_bytes = if raw_omitted > 0 {
+        let head_trimmed = trim_incomplete_utf8_suffix(&mut head);
+        if head_trimmed > 0 {
+            let keep = pending_utf8.len().saturating_sub(head_trimmed);
+            pending_utf8.truncate(keep);
+        }
+        let tail_trimmed = trim_leading_utf8_continuations(&mut tail);
+        raw_omitted
+            .saturating_add(head_trimmed)
+            .saturating_add(tail_trimmed)
+    } else {
+        0
+    };
     let marker =
         (omitted_bytes > 0).then(|| format!("\n[... {omitted_bytes} bytes omitted ...]\n"));
     if let Some((stream_sink, stream_name)) = sink {
@@ -771,6 +784,39 @@ async fn read_capped_streaming<R: AsyncRead + Unpin>(
     }
     out.extend(tail);
     (out, omitted_bytes > 0)
+}
+
+fn trim_incomplete_utf8_suffix(bytes: &mut Vec<u8>) -> usize {
+    let start = bytes.len().saturating_sub(4);
+    let mut pos = start;
+    while pos < bytes.len() {
+        match std::str::from_utf8(&bytes[pos..]) {
+            Ok(_) => return 0,
+            Err(err) => {
+                if err.error_len().is_none() {
+                    let cut = pos + err.valid_up_to();
+                    let removed = bytes.len() - cut;
+                    bytes.truncate(cut);
+                    return removed;
+                }
+                pos += err.valid_up_to() + err.error_len().unwrap_or(1);
+            }
+        }
+    }
+    0
+}
+
+fn trim_leading_utf8_continuations(bytes: &mut VecDeque<u8>) -> usize {
+    let mut removed = 0;
+    while removed < 3
+        && bytes
+            .front()
+            .is_some_and(|b| (b & 0b1100_0000) == 0b1000_0000)
+    {
+        bytes.pop_front();
+        removed += 1;
+    }
+    removed
 }
 
 fn take_valid_utf8_prefix(pending: &mut Vec<u8>) -> String {
@@ -965,5 +1011,20 @@ mod tests {
         assert!(out.cancelled);
         assert_eq!(shells.active_count(), 0);
         assert!(!shells.cancel(exec_id));
+    }
+
+    #[tokio::test]
+    async fn read_capped_streaming_preserves_multibyte_utf8_boundaries_across_truncation() {
+        let mut input = "あ".repeat(22_000).into_bytes();
+        input.extend_from_slice("🚀".repeat(55_000).as_bytes());
+
+        let (out, truncated) = read_capped_streaming(std::io::Cursor::new(input), None).await;
+        assert!(truncated);
+
+        let text = String::from_utf8(out).expect("truncated output must remain valid UTF-8");
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(text.starts_with("あああ"));
+        assert!(text.ends_with("🚀🚀🚀"));
+        assert!(text.contains("bytes omitted"));
     }
 }
