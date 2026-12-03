@@ -151,7 +151,10 @@ pub(super) async fn read_events(
         };
         // A CLI waiting for the user's approval is silent by design, so an unanswered
         // request (or one answered during this wait) re-arms the idle limit.
-        let awaiting_approval = !control_requests.lock().unwrap().is_empty();
+        let awaiting_approval = !control_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         budget.set_awaiting_approval(awaiting_approval);
         let watch_wall =
             !awaiting_approval && !matches!(terminal, Some(StreamEvent::Completed { .. }));
@@ -173,10 +176,21 @@ pub(super) async fn read_events(
         idle_started = None;
         let chunk = match read {
             Ok(result) => {
-                budget.set_awaiting_approval(!control_requests.lock().unwrap().is_empty());
+                budget.set_awaiting_approval(
+                    !control_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                );
                 result?
             }
-            Err(_) if awaiting_approval || !control_requests.lock().unwrap().is_empty() => {
+            Err(_)
+                if awaiting_approval
+                    || !control_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty() =>
+            {
                 continue;
             }
             Err(_) => {
@@ -227,7 +241,7 @@ pub(super) async fn read_events(
             {
                 control_requests
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .retain(|&request_id, request| {
                         let cancelled = request.provider_request_id == provider_request_id;
                         if cancelled {
@@ -242,13 +256,16 @@ pub(super) async fn read_events(
                     && let Some(provider_request_id) =
                         request.payload["_provider_request_id"].as_str()
                 {
-                    control_requests.lock().unwrap().insert(
-                        request.id,
-                        ControlRequest {
-                            provider_request_id: provider_request_id.to_owned(),
-                            input: request.payload["input"].clone(),
-                        },
-                    );
+                    control_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            request.id,
+                            ControlRequest {
+                                provider_request_id: provider_request_id.to_owned(),
+                                input: request.payload["input"].clone(),
+                            },
+                        );
                 }
                 if !matches!(terminal, Some(StreamEvent::Completed { .. })) {
                     let failure_action = match &event {

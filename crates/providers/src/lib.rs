@@ -1,5 +1,7 @@
 //! Local CLI providers and turn orchestration for t3code-rs.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod catalog;
 mod cli_drivers;
 mod freehand;

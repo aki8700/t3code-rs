@@ -33,8 +33,14 @@ pub(crate) async fn version(mut cmd: Command) -> Result<String, String> {
     let mut child = cmd.spawn().map_err(|err| err.to_string())?;
     #[cfg(unix)]
     let mut group = GroupCleanup(child.id());
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "spawned CLI process missing piped stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "spawned CLI process missing piped stderr".to_string())?;
     let wait = async {
         #[cfg(unix)]
         if let Some(pid) = group.0 {

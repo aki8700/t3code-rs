@@ -80,7 +80,11 @@ async fn run_turn_inner(
     #[cfg(not(unix))]
     let (stop, stop_rx) = oneshot::channel();
     let already_active = || CoreError::Provider(format!("run {run_id} is already active"));
-    if active.lock().unwrap().contains_key(&run_id) {
+    if active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&run_id)
+    {
         return Err(already_active());
     }
     // The active-run lock is a std mutex, so it is never held while the CLI execs.
@@ -94,8 +98,12 @@ async fn run_turn_inner(
             provider.display_name()
         ))
     })?;
+    #[cfg(unix)]
+    let child_pid = child.id().ok_or_else(|| {
+        CoreError::Provider("spawned CLI process exited before PID could be read".into())
+    })?;
     let (mut child, guard) = {
-        let mut runs = active.lock().unwrap();
+        let mut runs = active.lock().unwrap_or_else(|e| e.into_inner());
         if runs.contains_key(&run_id) {
             #[cfg(unix)]
             GroupCleanup(child.id()).kill();
@@ -103,11 +111,10 @@ async fn run_turn_inner(
         }
         #[cfg(unix)]
         if !startup::has_hook()
-            && let Some(pid) = child.id()
-            && let Some(start_time) = process_start_time(pid)
+            && let Some(start_time) = process_start_time(child_pid)
         {
             let _ = tx.send(StreamEvent::ProcessStarted {
-                process_group_id: pid as i32,
+                process_group_id: child_pid as i32,
                 start_time,
             });
         }
@@ -115,7 +122,7 @@ async fn run_turn_inner(
             run_id,
             ActiveProcess {
                 #[cfg(unix)]
-                pid: child.id().expect("newly spawned child"),
+                pid: child_pid,
                 #[cfg(unix)]
                 released: release_rx,
                 stdin_tx: matches!(input, Input::StreamJson(_)).then_some(steer_tx.clone()),
@@ -137,8 +144,14 @@ async fn run_turn_inner(
         )
     };
 
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::Provider("spawned CLI process missing piped stdout".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| CoreError::Provider("spawned CLI process missing piped stderr".into()))?;
     let stdin = child.stdin.take();
     let (close_tx, close_rx) = oneshot::channel();
     let (reader_stop_tx, reader_stop_rx) = oneshot::channel();
@@ -165,7 +178,7 @@ async fn run_turn_inner(
             }?;
             #[cfg(unix)]
             {
-                let pid = child.id().expect("unreaped child");
+                let pid = child.id().unwrap_or(child_pid);
                 let result = tokio::select! {
                     result = wait_for_exit(pid) => result,
                     Ok(()) = reader_stop_rx => {
@@ -222,7 +235,10 @@ async fn run_turn_inner(
                 status,
                 terminal,
                 stderr,
-                stderr_limit.lock().unwrap().clone(),
+                stderr_limit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
             )
         })
     };
@@ -277,8 +293,8 @@ async fn run_turn_inner(
             reset_at: None,
             error_code: None,
         }
-    } else if matches!(terminal, Some(StreamEvent::RateLimited { .. })) {
-        terminal.expect("rate-limit event")
+    } else if let Some(rate_limited @ StreamEvent::RateLimited { .. }) = terminal {
+        rate_limited
     } else if !status.success() {
         let stderr = redact_stderr(&String::from_utf8_lossy(&stderr), secret);
         let (detail, reset_at, error_code) = match &terminal {
