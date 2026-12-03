@@ -39,7 +39,6 @@ impl ApprovalPrompt {
         }
     }
 
-    /// Binds this prompt to concrete thread and run identifiers.
     pub fn into_pending_request(self, thread_id: Uuid, run_id: Uuid) -> PendingRequest {
         let mut payload = self.payload;
         if let Some(map) = payload.as_object_mut()
@@ -148,10 +147,9 @@ impl<A: CliAdapter> ProviderDriver for CliDriver<A> {
         process::run_turn_with_profile(
             &self.active,
             req.run_id,
-            self.adapter.provider_id(),
-            cmd,
             process::TurnProcessConfig::new(
                 self.adapter.provider_id(),
+                cmd,
                 input,
                 secret,
                 tool_profile,
