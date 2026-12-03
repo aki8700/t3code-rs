@@ -1552,23 +1552,13 @@ printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\"}\n' "$tex
         data_dir: tmp.0.join("server"),
         ..Default::default()
     };
-    let db = rusqlite::Connection::open(config.db_path()).unwrap();
-    let board_id: String = board["board_id"].as_str().unwrap().to_owned();
+    let db_path = config.db_path();
+    let board_id: Uuid = serde_json::from_value(board["board_id"].clone()).unwrap();
     let run_posts = |sender: &str, run_id: Uuid| -> i64 {
-        db.query_row(
-            "SELECT count(*) FROM swarm_messages WHERE board_id=?1 AND sender=?2 AND sender_run_id=?3",
-            rusqlite::params![board_id, sender, run_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap()
+        t3_store::count_swarm_messages_for_run(&db_path, board_id, sender, run_id).unwrap()
     };
     let run_notices = |run_id: Uuid| -> i64 {
-        db.query_row(
-            "SELECT count(*) FROM swarm_messages WHERE board_id=?1 AND sender='system' AND sender_run_id=?2",
-            rusqlite::params![board_id, run_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap()
+        t3_store::count_swarm_messages_for_run(&db_path, board_id, "system", run_id).unwrap()
     };
     assert_eq!(
         run_posts("w1", first_run),
@@ -1600,14 +1590,13 @@ printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\"}\n' "$tex
         0,
         "run three's report suppresses only its own notice"
     );
-    let late_posts_without_run: i64 = db
-        .query_row(
-            "SELECT count(*) FROM swarm_messages WHERE board_id=?1 AND sender='w1'
-             AND sender_run_id IS NULL AND instr(text,'delayed report after run two ended')>0",
-            [&board_id],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let late_posts_without_run = t3_store::count_swarm_messages_without_run_matching(
+        &db_path,
+        board_id,
+        "w1",
+        "delayed report after run two ended",
+    )
+    .unwrap();
     assert_eq!(
         late_posts_without_run, 1,
         "a post after the run ended has no run identity"
@@ -1618,7 +1607,6 @@ printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\"}\n' "$tex
         5
     );
     assert_eq!(third_worker["runs"].as_array().unwrap().len(), 3);
-    drop(db);
 }
 
 #[cfg(unix)]

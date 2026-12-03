@@ -159,7 +159,7 @@ async fn silent_worker_uses_membership_registered_after_start() {
         .upsert_swarm_member(SwarmMember {
             name: "worker".into(),
             thread_id: worker.id,
-            role: "worker".into(),
+            role: SwarmRole::Worker,
             ..board.members[0].clone()
         })
         .await
@@ -200,7 +200,7 @@ async fn startup_resumes_latest_limited_member_once_and_repairs_its_notice() {
     store
         .upsert_swarm_member(SwarmMember {
             name: "review".into(),
-            role: "worker".into(),
+            role: SwarmRole::Worker,
             thread_id: worker.id,
             ..board.members[0].clone()
         })

@@ -1,4 +1,4 @@
-//! SQLite persistence, FTS search, and run queue storage for t3code-rs.
+//! SQLite-backed persistence and recovery store for t3code-rs.
 
 use std::{
     collections::HashSet,
@@ -64,6 +64,10 @@ const MIGRATIONS: &[&str] = &[
         ON swarm_wake_deliveries(thread_id)",
     "ALTER TABLE swarm_members ADD COLUMN last_sent_roster_session_id TEXT",
     "ALTER TABLE swarm_members ADD COLUMN last_sent_roster_hash TEXT",
+    "CREATE TABLE IF NOT EXISTS provider_hold_releases (
+        provider TEXT PRIMARY KEY NOT NULL,
+        released_at TEXT NOT NULL
+    )",
 ];
 
 const PREVIEW_BYTES: usize = 64 * 1024;
@@ -77,6 +81,7 @@ mod gc;
 mod history;
 mod items;
 mod prune;
+mod queries;
 mod queue;
 mod recovery;
 mod rows;
@@ -87,6 +92,15 @@ mod tests;
 
 pub use gc::{DaemonLock, GcReport, acquire_daemon_lock};
 pub use history::ImportHistoryReport;
+pub use queries::{
+    LocalRunRecord, LocalRunTokens, StoredThreadContext, TestWriteBlocker, ThreadItemBreakdown,
+    corrupt_test_thread_and_run_status, count_held_until_notices_for_run,
+    count_swarm_messages_for_run, count_swarm_messages_without_run_matching,
+    count_system_swarm_notices_for_run, drop_provider_hold_releases_table,
+    has_provider_hold_releases_table, insert_test_rate_limited_run, list_run_statuses_and_starts,
+    orchestration_stats, read_local_runs, set_legacy_antigravity_records,
+    set_thread_provider_session_id,
+};
 pub use queue::{
     FinishRunParams, FinishedRunOutcome, FollowupRunParams, QueuedRun, QueuedRunInput,
     VerifyDeadEnd,

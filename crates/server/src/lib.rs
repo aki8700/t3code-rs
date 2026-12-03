@@ -6,7 +6,6 @@ mod assets;
 pub mod auth;
 mod compact;
 pub mod coordinator;
-mod database;
 mod export;
 pub mod gemini_app;
 mod limits;
@@ -41,9 +40,9 @@ use uuid::Uuid;
 
 pub use auth::AuthLayer;
 pub use coordinator::RunCoordinator;
-pub use database::orchestration_stats;
 pub use privacy::audit_privacy;
 pub use routes::router;
+pub use t3_store::orchestration_stats;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 

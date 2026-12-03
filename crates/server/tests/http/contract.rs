@@ -5,7 +5,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use t3_core::{AuthConfig, SequencedWsServerMessage, WsServerMessage};
+use t3_core::{AuthConfig, AuthMethod, SequencedWsServerMessage, WsServerMessage};
 use t3_server::router;
 use uuid::Uuid;
 
@@ -229,7 +229,7 @@ fn ws_sequenced_envelope_includes_seq_and_type() {
         message: WsServerMessage::Hello {
             server_version: "0.1.0".into(),
             telemetry_enabled: false,
-            auth_method: "local-only".into(),
+            auth_method: AuthMethod::LocalOnly,
         },
     };
     let value = serde_json::to_value(&msg).unwrap();

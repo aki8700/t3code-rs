@@ -51,26 +51,8 @@ async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
         .unwrap();
 
     // Model a database and settings file written before the provider was removed.
-    let db = rusqlite::Connection::open(config.db_path()).unwrap();
-    db.execute(
-        "UPDATE threads SET model_selection = ?2 WHERE id = ?1",
-        rusqlite::params![
-            thread_id.to_string(),
-            r#"{"provider":"antigravity","model":"legacy-model"}"#
-        ],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE runs SET provider = ?2 WHERE id = ?1",
-        rusqlite::params![run_id.to_string(), r#""antigravity""#],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE swarm_members SET provider = ?2 WHERE board_id = ?1",
-        rusqlite::params![board.board_id.to_string(), r#""antigravity""#],
-    )
-    .unwrap();
-    drop(db);
+    t3_store::set_legacy_antigravity_records(&config.db_path(), thread_id, run_id, board.board_id)
+        .unwrap();
     std::fs::write(
         config.runtime_settings_path(),
         r#"{"default_model":{"provider":"antigravity","model":"legacy-model"},"antigravity_mcp_enabled":true,"antigravity_quota_probe":true}"#,

@@ -50,7 +50,11 @@ impl RunCoordinator {
         });
     }
 
-    pub(crate) async fn swarm_state(&self, thread_id: Uuid, state: &str) -> CoreResult<()> {
+    pub(crate) async fn swarm_state(
+        &self,
+        thread_id: Uuid,
+        state: SwarmMemberState,
+    ) -> CoreResult<()> {
         if self
             .0
             .store
@@ -192,8 +196,8 @@ impl RunCoordinator {
             provider: model_selection.provider,
             model: model_selection.model,
             effort: model_selection.effort,
-            state: "working".into(),
-            role: spec.role.as_str().into(),
+            state: SwarmMemberState::Working,
+            role: spec.role.into(),
             last_read_seq: board.head_seq,
             created_at: Utc::now(),
         };
@@ -322,13 +326,13 @@ impl RunCoordinator {
         let member = board
             .members
             .iter()
-            .find(|member| member.name == name && member.role != "coordinator")
+            .find(|member| member.name == name && member.role != SwarmRole::Coordinator)
             .ok_or_else(|| CoreError::NotFound("swarm worker".into()))?;
         if from_agent {
             let caller = live_member(&board, caller_id)?;
             let actor = self.effective_thread(caller_id).await?;
             let target = self.0.store.get_thread(member.thread_id).await?;
-            if caller.role != "coordinator" || !can_dispatch(&actor, &target) {
+            if caller.role != SwarmRole::Coordinator || !can_dispatch(&actor, &target) {
                 return Err(CoreError::InvalidArgument(
                     "caller lacks permission to kill this worker".into(),
                 ));
@@ -342,7 +346,8 @@ impl RunCoordinator {
             target = self.lock_thread(thread_id).await;
             &target
         };
-        self.swarm_state(thread_id, "killed").await?;
+        self.swarm_state(thread_id, SwarmMemberState::Killed)
+            .await?;
         let done = self.interrupt_locked(guard).await?;
         self.0
             .store

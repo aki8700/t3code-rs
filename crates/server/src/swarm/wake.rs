@@ -619,11 +619,9 @@ impl RunCoordinator {
         let Some(board) = self.get_board(thread_id).await? else {
             return Ok(());
         };
-        if let Some(member) = board
-            .members
-            .iter()
-            .find(|member| member.thread_id == thread_id && member.state != "killed")
-        {
+        if let Some(member) = board.members.iter().find(|member| {
+            member.thread_id == thread_id && member.state != SwarmMemberState::Killed
+        }) {
             self.wake_member_with_retry(guard, member, None, depth, mode_ceiling, attempts + 1)
                 .await?;
         }
@@ -655,8 +653,8 @@ impl RunCoordinator {
         else {
             return Ok(());
         };
-        if member.role == "coordinator"
-            || member.state == "killed"
+        if member.role == SwarmRole::Coordinator
+            || member.state == SwarmMemberState::Killed
             || self
                 .0
                 .store
@@ -722,7 +720,7 @@ pub(super) fn mentioned_members<'a>(
         .members
         .iter()
         .filter(|member| {
-            member.state != "killed"
+            member.state != SwarmMemberState::Killed
                 && member.name != sender
                 && mentions
                     .iter()

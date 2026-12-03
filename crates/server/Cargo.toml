@@ -17,7 +17,6 @@ http.workspace = true
 jsonwebtoken.workspace = true
 libc = "0.2"
 reqwest.workspace = true
-rusqlite.workspace = true
 rust-embed = { workspace = true, features = ["debug-embed"] }
 serde.workspace = true
 serde_json.workspace = true
