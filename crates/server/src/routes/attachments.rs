@@ -35,7 +35,7 @@ async fn upload(
     State(state): State<ServerState>,
     Query(query): Query<UploadQuery>,
     mut multipart: Multipart,
-) -> Result<Json<Attachment>, UploadError> {
+) -> Result<(StatusCode, Json<Attachment>), UploadError> {
     let mut file = None;
     let mut thread_id = query.thread_id;
     while let Some(mut field) = multipart.next_field().await.map_err(multipart_error)? {
@@ -98,7 +98,7 @@ async fn upload(
         })
         .await
         .map_err(api_error)?;
-    Ok(Json(attachment))
+    Ok((StatusCode::CREATED, Json(attachment)))
 }
 
 async fn save_blob(dir: &FsPath, target: &FsPath, bytes: &[u8]) -> io::Result<()> {

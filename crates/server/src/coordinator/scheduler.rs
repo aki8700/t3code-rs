@@ -1,6 +1,4 @@
 //! Unified single-loop wake scheduler backed by `runs.not_before` and `provider_holds.until`.
-//!
-//! Coalesces wakeups via `tokio::sync::Notify` and sleeps until the earliest due timestamp.
 
 use chrono::Utc;
 use std::{sync::Arc, time::Duration};
@@ -67,15 +65,6 @@ impl WakeScheduler {
     {
         tokio::spawn(async move {
             loop {
-                match self.tick_once().await {
-                    Ok(tick) if tick.expired_holds > 0 || !tick.due_threads.is_empty() => {
-                        on_tick(tick).await;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "wake scheduler tick failed");
-                    }
-                }
                 match self.next_wait().await {
                     Ok(Some(delay)) if !delay.is_zero() => {
                         tokio::select! {
@@ -95,6 +84,15 @@ impl WakeScheduler {
                             () = self.wake.notified() => {}
                             () = tokio::time::sleep(Duration::from_secs(5)) => {}
                         }
+                    }
+                }
+                match self.tick_once().await {
+                    Ok(tick) if tick.expired_holds > 0 || !tick.due_threads.is_empty() => {
+                        on_tick(tick).await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "wake scheduler tick failed");
                     }
                 }
             }

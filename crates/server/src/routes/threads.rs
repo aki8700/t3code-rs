@@ -1,6 +1,6 @@
 mod context;
 
-use super::{ApiResult, PageQuery, clamp_page_limit};
+use super::ApiResult;
 use crate::{
     ServerState,
     coordinator::Message,
@@ -61,7 +61,7 @@ async fn threads(
             .thread_list(
                 query.project_id,
                 query.include_archived,
-                clamp_page_limit(query.limit, 500),
+                query.limit.unwrap_or(500),
             )
             .await?,
     ))
@@ -77,10 +77,16 @@ async fn create_thread(
     ))
 }
 
+#[derive(Deserialize)]
+struct ThreadPage {
+    limit: Option<usize>,
+    before_ordinal: Option<i64>,
+}
+
 async fn thread_detail(
     State(state): State<ServerState>,
     Path(id): Path<Uuid>,
-    Query(page): Query<PageQuery>,
+    Query(page): Query<ThreadPage>,
 ) -> ApiResult<Json<Value>> {
     let store = &state.store;
     let thread = store.get_thread(id).await?;
@@ -95,7 +101,11 @@ async fn thread_detail(
         queue,
     ) = tokio::try_join!(
         store.list_runs(id),
-        store.list_turn_items_page(id, page.clamped_limit(200), page.before_ordinal),
+        store.list_turn_items_page(
+            id,
+            page.limit.unwrap_or(200).clamp(1, 1000),
+            page.before_ordinal
+        ),
         store.list_child_threads(id),
         store.list_handoffs(id),
         store.list_attachments(id),
