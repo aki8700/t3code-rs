@@ -77,6 +77,7 @@ textarea.inp { resize: vertical; line-height: 1.6; }
 .pdot { --c: var(--p-mock); display: inline-block; width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--c); }
 .pdot.p-claude { --c: var(--p-claude); }
 .pdot.p-codex { --c: var(--text); }
+.pdot.p-antigravity { --c: var(--p-antigravity); }
 .pdot.p-open-code { --c: var(--p-opencode); }
 .pdot.live { animation: pulse 1.6s ease-out infinite; }
 .pdot.s-failed { box-shadow: 0 0 0 1.5px var(--sidebar), 0 0 0 3px var(--error); }

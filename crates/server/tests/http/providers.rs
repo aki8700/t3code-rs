@@ -28,6 +28,177 @@ fn claude_transcript(home: &Path, workspace: &Path, session: &str) {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn antigravity_fake_cli_answers_normal_and_swarm_worker_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let driver = tmp.0.join("fixture-agy");
+    std::fs::write(
+        &driver,
+        r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' 'agy 1.5.20'
+  exit 0
+fi
+printf '%s\n' "$*" >> agy-argv.txt
+case " $* " in *" --output-format stream-json "*) ;; *) exit 21 ;; esac
+case " $* " in
+  *" --model gemini-4-hydrogen-medium "*) ;;
+  *" --model gemini-4-neon "*) case " $* " in *" --effort xhigh "*) ;; *) exit 28 ;; esac ;;
+  *" --model gemini-pro-orchestrator-neon "*) case " $* " in *" --effort "*) exit 27 ;; esac ;;
+  *) exit 22 ;;
+esac
+case " $* " in *" --mode default "*) ;; *) exit 25 ;; esac
+if [ "${T3_MCP_TOKEN+x}" = x ]; then exit 26; fi
+case " $* " in *" --print "*) ;; *) exit 23 ;; esac
+printf '%s\n' '{"event":"init","conversation_id":"fixture-agy"}'
+printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"agy fake answer"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","status":"SUCCESS","response":"agy fake answer","usage":{"input_tokens":7,"output_tokens":4}}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = ServerConfig {
+        data_dir: tmp.0.join("server"),
+        enabled_providers: vec![ProviderId::Mock, ProviderId::Antigravity],
+        ..Default::default()
+    };
+    config.providers.antigravity_bin = driver;
+    let state = ServerState::new(config, "http://127.0.0.1:3774".into()).unwrap();
+    let store = state.store.clone();
+    let mut events = state.coordinator.subscribe();
+    let app = router(state);
+    let providers = json_req(&app, Method::GET, "/api/providers", None).await;
+    let agy = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["provider"] == "antigravity")
+        .unwrap();
+    assert_eq!(agy["available"], true);
+    assert!(
+        agy["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "gemini-4-hydrogen-medium")
+    );
+    let model_ids = agy["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        model_ids,
+        [
+            "gemini-4-hydrogen-medium",
+            "gemini-4-carbon-medium",
+            "gemini-4-neon-high",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator-neon-hydrogen"
+        ]
+    );
+    assert!(agy["models"].as_array().unwrap().iter().any(|model| {
+        model["id"] == "gemini-pro-orchestrator-neon"
+            && model["label"] == "Orchestrator (Neon)"
+            && model["effort_levels"].as_array().unwrap().is_empty()
+    }));
+    let models = agy["models"].as_array().unwrap();
+    assert!(
+        models
+            .iter()
+            .all(|model| model["context_window"] == 512_000)
+    );
+    for (id, default, levels) in [
+        (
+            "gemini-4-hydrogen-medium",
+            "medium",
+            &["low", "medium", "high", "xhigh"][..],
+        ),
+        (
+            "gemini-4-carbon-medium",
+            "medium",
+            &["low", "medium", "high"][..],
+        ),
+        (
+            "gemini-4-neon-high",
+            "high",
+            &["low", "medium", "high", "xhigh"][..],
+        ),
+    ] {
+        let model = models.iter().find(|model| model["id"] == id).unwrap();
+        assert_eq!(model["effort_levels"], json!(levels), "{id}");
+        assert_eq!(model["default_effort"], default, "{id}");
+    }
+    let project = json_req(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"title":"Antigravity fixture", "workspace_root":tmp.0})),
+    )
+    .await;
+    let thread = json_req(
+        &app,
+        Method::POST,
+        "/api/threads",
+        Some(json!({
+            "project_id":project["id"],
+            "title":"Antigravity API fixture",
+            "model_selection":{"provider":"antigravity","model":"gemini-4-neon-high"}
+        })),
+    )
+    .await;
+    let thread_id: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/messages"),
+        Some(json!({
+            "prompt":"answer through agy",
+            "model_selection":{"provider":"antigravity","model":"gemini-4-neon-high","effort":"xhigh"}
+        })),
+    )
+    .await;
+    wait_for_thread(&mut events, thread_id, ThreadStatus::Completed).await;
+    let runs = store.list_runs(thread_id).await.unwrap();
+    assert_eq!(runs[0].provider, ProviderId::Antigravity);
+    assert_eq!(runs[0].effort.as_deref(), Some("xhigh"));
+    let items = store.list_turn_items(thread_id, 100, 0).await.unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item.payload["text"] == "agy fake answer")
+    );
+
+    let parent = create_parent(&app, &tmp.0).await;
+    let member = json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{parent}/swarm/workers"),
+        Some(json!({
+            "name":"agy-worker",
+            "brief":"answer through the official CLI fixture",
+            "provider":"antigravity",
+            "model":"gemini-pro-orchestrator-neon",
+            "isolation":"shared"
+        })),
+    )
+    .await;
+    let worker_id: Uuid = serde_json::from_value(member["thread_id"].clone()).unwrap();
+    wait_for_thread(&mut events, worker_id, ThreadStatus::Completed).await;
+    let runs = store.list_runs(worker_id).await.unwrap();
+    assert_eq!(runs[0].provider, ProviderId::Antigravity);
+    let items = store.list_turn_items(worker_id, 100, 0).await.unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item.payload["text"] == "agy fake answer")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn claude_follow_up_resumes_only_a_session_with_a_transcript() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new();

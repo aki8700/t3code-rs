@@ -479,6 +479,7 @@ fn format_diff_table_patch_and_json_output() {
 
     let clean = DiffSummary {
         workspace_path: PathBuf::from("/repo"),
+        git_managed: true,
         branch: Some("main".into()),
         clean: true,
         total_additions: 0,
@@ -493,6 +494,7 @@ fn format_diff_table_patch_and_json_output() {
 
     let dirty = DiffSummary {
         workspace_path: PathBuf::from("/repo"),
+        git_managed: true,
         branch: Some("feat/cli".into()),
         clean: false,
         total_additions: 12,

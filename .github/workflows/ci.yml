@@ -142,7 +142,7 @@ jobs:
           printf '%s\n' "Frontend & Script tests" > /tmp/ci-failed-step.txt
           {
             node --test web/js/*.test.mjs
-            python3 -m unittest scripts/test_harness_metrics.py
+            python3 -m unittest scripts/test_harness_metrics.py scripts/test_install_t3d.py
           } 2>&1 | tee /tmp/ci-step.log
 
       - name: Publish failure summary

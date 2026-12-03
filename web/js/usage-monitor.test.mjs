@@ -146,6 +146,64 @@ test('loadUsageLimits renders limit alert when selected provider is exhausted', 
   assert.match(alertBox.dataset.key, /^out:home:/);
 });
 
+test('usage limits view renders Antigravity model groups and refreshes to an unavailable result', async () => {
+  const els = setupDom();
+  let modalBody;
+  let modalHead;
+  const calls = [];
+  const { monitor, state } = makeMonitor(async (path) => {
+    calls.push(path);
+    if (path.endsWith('?refresh=1')) {
+      return { providers: [{
+        provider: 'antigravity', label: 'Antigravity', status: 'unavailable', source: 'none',
+        message: 'Antigravity CLI（agy）が見つかりません', windows: [],
+      }] };
+    }
+    return { providers: [{
+      provider: 'antigravity', label: 'Antigravity', status: 'ok', source: 'antigravity-cli',
+      windows: [
+        { id: 'gemini:session', kind: 'session', label: 'Gemini · 5時間', remaining_percent: 35, resets_at: new Date(Date.now() + 3600000).toISOString() },
+        { id: 'gemini:weekly', kind: 'weekly', label: 'Gemini · 週', remaining_percent: 72, resets_at: new Date(Date.now() + 86400000).toISOString() },
+        { id: 'claude-gpt:weekly', kind: 'weekly', label: 'Claude / GPT · 週', remaining_percent: 0, resets_at: new Date(Date.now() + 86400000).toISOString() },
+      ],
+    }] };
+  }, (title, render, options) => {
+    assert.equal(title, '使用量');
+    modalHead = options.head(() => {});
+    modalBody = makeEl();
+    const dlg = makeEl('dialog');
+    render(modalBody, () => {}, dlg);
+  });
+
+  state.compose.sel = { provider: 'antigravity', model: 'gemini-4-neon' };
+  monitor.usageDialog({ metric: 'limits' });
+  await new Promise((resolve) => setImmediate(resolve));
+  const allText = (node) => [node.textContent || '', ...(node.children || []).map(allText)].join(' ');
+  const rendered = allText(modalBody);
+  assert.match(rendered, /Gemini · 5時間/);
+  assert.match(rendered, /Gemini · 週/);
+  assert.match(rendered, /Antigravity CLI/);
+  assert.match(rendered, /35%/);
+  assert.match(rendered, /72%/);
+  assert.match(rendered, /取得元はプロバイダごとに表示します/);
+  assert.deepEqual(els.get('#limit-alert').children, []);
+  const refresh = (function find(node) {
+    if (node.title === '上限を再取得' || node.attributes?.['aria-label'] === '上限を再取得') return node;
+    for (const child of node.children || []) { const found = find(child); if (found) return found; }
+    return null;
+  }(modalHead) || function find(node) {
+    if (node.attributes?.['aria-label'] === '上限を再取得') return node;
+    for (const child of node.children || []) { const found = find(child); if (found) return found; }
+    return null;
+  }(modalBody));
+  assert.ok(refresh);
+  refresh.onclick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['/api/usage/limits', '/api/usage/limits?refresh=1']);
+  assert.match(allText(modalBody), /上限を表示できないプロバイダ/);
+  assert.match(allText(modalBody), /Antigravity CLI（agy）が見つかりません/);
+});
+
 test('monitorDialog fetches /api/monitor and renders sections', async () => {
   setupDom();
   let capturedBody = null;
@@ -189,6 +247,7 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
             auto_compact_enabled: false,
             rate_limit_max_retries: 2,
             fallback_models: [],
+            antigravity_mcp_enabled: false,
           },
           enabled_providers: ['codex'],
         };
@@ -210,9 +269,10 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
   assert.equal(autoCompactChk.checked, false);
   retriesInput.value = '1';
   autoCompactChk.checked = true;
+  find(form, 'Antigravity CLI で T3 MCP を有効にする').checked = true;
   await form.onsubmit({ preventDefault() {}, submitter: submitBtn });
   assert.equal(calls.length, 2);
   assert.equal(calls[1].opts.method, 'PATCH');
-  assert.deepEqual(calls[1].opts.json, { rate_limit_max_retries: 1, auto_compact_enabled: true });
+  assert.deepEqual(calls[1].opts.json, { rate_limit_max_retries: 1, auto_compact_enabled: true, antigravity_mcp_enabled: true });
   assert.equal(state.behavior, 'steer');
 });

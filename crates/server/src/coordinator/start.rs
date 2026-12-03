@@ -106,14 +106,17 @@ impl RunCoordinator {
         } else {
             self.attachments(thread.id, &attachment_ids).await?
         };
+        let settings = self.0.settings.get();
         let harness_kind = t3_providers::resolve_harness(
-            self.0.settings.get().harness_policy,
+            settings.harness_policy,
             &selection.provider,
             &selection.model,
         );
         let board = self.get_board(thread.id).await?;
         let is_swarm = board.is_some() || thread.relationship.as_deref() == Some("swarm-worker");
-        let enable_mcp = should_inject_mcp(driver.supports_mcp(), harness_kind, is_swarm);
+        let supports_mcp = driver.supports_mcp()
+            || (selection.provider == ProviderId::Antigravity && settings.antigravity_mcp_enabled);
+        let enable_mcp = should_inject_mcp(supports_mcp, harness_kind, is_swarm);
         let (mcp_token, mcp_injection) = if enable_mcp {
             let token = self.0.tokens.register(ActiveMcpToken {
                 thread_id: thread.id,

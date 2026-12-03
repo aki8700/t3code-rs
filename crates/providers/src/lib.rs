@@ -16,7 +16,8 @@ mod watchdog;
 pub use adapter::{ApprovalPrompt, CliAdapter, CliDriver};
 pub use catalog::context_window_for;
 pub use cli_drivers::{
-    ClaudeAdapter, ClaudeDriver, CodexAdapter, CodexDriver, OpenCodeAdapter, OpenCodeDriver,
+    AntigravityAdapter, AntigravityDriver, ClaudeAdapter, ClaudeDriver, CodexAdapter, CodexDriver,
+    OpenCodeAdapter, OpenCodeDriver,
 };
 pub use failure_classifier::{
     FailureClass, FailureClassifier, classify_harness_failure, classify_provider_failure,
@@ -27,6 +28,7 @@ pub use mock::MockDriver;
 #[cfg(unix)]
 pub use process::startup::with_spawn_hook;
 pub use retry::{MAX_CAPACITY_RETRIES, MAX_RETRY_AFTER_SECS, run_turn_with_retry};
+pub use watchdog::worker_turn_limits;
 
 use std::{collections::HashMap, sync::Arc};
 use t3_core::{
@@ -54,6 +56,9 @@ impl ProviderRegistry {
             }
             let driver: Arc<dyn ProviderDriver> = match id {
                 ProviderId::GeminiApp => continue, // The desktop bridge is supplied by the server.
+                ProviderId::Antigravity => Arc::new(AntigravityDriver::new(
+                    cfg.providers.antigravity_bin.clone(),
+                )),
                 ProviderId::Claude => Arc::new(ClaudeDriver::new(cfg.providers.claude_bin.clone())),
                 ProviderId::Codex => Arc::new(CodexDriver::new(cfg.providers.codex_bin.clone())),
                 ProviderId::OpenCode => {

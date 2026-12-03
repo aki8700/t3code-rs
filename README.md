@@ -15,7 +15,7 @@ A zero-telemetry, privacy-hardened Rust rewrite of [T3 Code](https://github.com/
   - **Context Breakdown**: Per-item-kind token/byte composition (messages, reasoning, tool I/O, commands, file changes, subagents).
   - **Unified Right Rail**: Switch smoothly between **Context**, **Git Diff** (with **All / Latest Turn** scope filter and zero-dependency syntax highlighting), and **Swarm** tabs — with a draggable resize handle persisted in `localStorage`.
 - **Multi-Provider Engine & Native `/swarm` Orchestration**
-  - Supports **Claude Code**, **Codex**, **OpenCode** (free cloud & local LLMs), plus a deterministic **Mock** provider for testing. Gemini for Mac remains available through the separate screen automation route.
+  - Supports **Claude Code**, **Codex**, the official **Antigravity CLI** (`agy`, validated with 1.5.20), and **OpenCode** (free cloud and local models), plus a deterministic **Mock** provider for testing. `agy` manages its own authentication. Gemini for Mac remains available through the separate screen automation route.
   - Built-in JSON-RPC 2.0 MCP server (`POST /mcp` + `t3d mcp` stdio bridge) for cross-provider `delegate_task` (`shared` / `git worktree` isolation), `thread_fork` (with automatic redacted handoff summaries), and `/swarm` shared message board coordination.
   - Per-run internal MCP tokens bound to caller project scope and enforcing child permission ceilings (`child <= parent`).
 - **Composer Command Palette (`/`, `@file`) & Live Streaming Shell Execution (`!`)**
@@ -147,7 +147,7 @@ t3d launchd-plist --port 3774               # Generate macOS LaunchAgent plist
 | `crates/store` (`t3-store`) | SQLite WAL, zstd + blake3 deduplication, Japanese FTS5 trigram search, persisted thread context, GC, history import |
 | `crates/git` (`t3-git`) | Hardened Git worktree lifecycle & whitespace-ignoring diffs |
 | `crates/maki` (`t3-maki`) | Local syntax-aware code indexing, slicing, grep, and diff utilities |
-| `crates/providers` (`t3-providers`) | Claude / Codex / OpenCode / Mock CLI drivers, NDJSON parsers, process-group supervision, rate-limit retry |
+| `crates/providers` (`t3-providers`) | Claude / Codex / Antigravity / OpenCode / Mock CLI drivers, NDJSON parsers, process-group supervision, rate-limit retry |
 | `crates/mcp` (`t3-mcp`) | JSON-RPC 2.0 MCP server (`2025-03-26`) for orchestration & Swarm tools |
 | `crates/server` (`t3-server`) | Axum HTTP/WS server, Cloudflare/Tailscale/Bearer auth, Usage/Limits probes, embedded `web/` assets |
 | `crates/desktop` (`t3-desktop`) | Native macOS `WKWebView` shell (`T3 Code RS.app`) |

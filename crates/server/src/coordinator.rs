@@ -7,7 +7,7 @@ mod start;
 mod state;
 mod stream;
 use crate::auth::{ActiveMcpToken, McpTokens, RunMcpToken};
-use crate::provider_hold::{ProviderHold, ProviderHolds, limited_until, model_scoped};
+use crate::provider_hold::{ProviderHold, ProviderHolds, limit_model, limited_until};
 use crate::swarm::{SwarmTurn, is_swarm_command};
 use chrono::Utc;
 use locks::KeyedLocks;

@@ -75,6 +75,7 @@ impl GitManager {
         let risk = Some(classify_diff_risk(&files));
         Ok(DiffSummary {
             workspace_path: dir.to_owned(),
+            git_managed: true,
             branch,
             clean: files.is_empty(),
             total_additions: files.iter().map(|file| file.additions).sum(),
@@ -323,6 +324,7 @@ impl GitManager {
         let risk = Some(classify_diff_risk(&files));
         Ok(DiffSummary {
             workspace_path: workspace.to_owned(),
+            git_managed: true,
             branch,
             clean: files.is_empty(),
             total_additions: files.iter().map(|file| file.additions).sum(),

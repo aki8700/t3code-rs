@@ -29,7 +29,7 @@ export function createOverlays({
       dlg.remove();
       onclose?.();
     });
-    dlg.addEventListener('mousedown', (e) => { if (e.target === dlg) close(); });
+    dlg.addEventListener('pointerdown', (e) => { if (e.target === dlg) close(); });
     doc.body.append(dlg);
     dlg.showModal();
     build(body, close, dlg);
@@ -57,13 +57,17 @@ export function createOverlays({
       const ih = win.innerHeight;
       const left = align === 'end' ? r.right - w : align === 'center' ? r.left + (r.width - w) / 2 : r.left;
       el.style.left = `${Math.max(8, Math.min(left, iw - w - 8))}px`;
-      const under = below === 'auto' ? el.offsetHeight <= ih - r.bottom - 16 || ih - r.bottom >= r.top : below;
+      const spaceAbove = Math.max(0, r.top - 16);
+      const spaceBelow = Math.max(0, ih - r.bottom - 16);
+      const under = below === 'auto'
+        ? el.offsetHeight <= spaceBelow || (el.offsetHeight > spaceAbove && spaceBelow >= spaceAbove)
+        : below;
       if (under) {
         el.style.top = `${r.bottom + 6}px`;
-        el.style.maxHeight = `${Math.max(160, Math.min(460, ih - r.bottom - 16))}px`;
+        el.style.maxHeight = `${Math.max(96, Math.min(460, spaceBelow))}px`;
       } else {
         el.style.bottom = `${Math.max(8, ih - r.top + 8)}px`;
-        el.style.maxHeight = `${Math.max(220, r.top - 20)}px`;
+        el.style.maxHeight = `${Math.max(96, Math.min(460, spaceAbove))}px`;
       }
     };
     popover = { el, anchor, place };
@@ -76,6 +80,7 @@ export function createOverlays({
     doc.addEventListener('pointerdown', (e) => {
       if (popover && !popover.el.contains(e.target) && !popover.anchor.contains(e.target)) closePopover();
     }, true);
+    doc.addEventListener('scroll', () => popover?.place(), true);
     win.addEventListener('resize', () => popover?.place());
   }
 

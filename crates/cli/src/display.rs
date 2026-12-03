@@ -154,6 +154,10 @@ pub(super) fn truncate_single_line(input: &str, max_chars: usize) -> String {
 
 pub(super) fn format_diff_output(diff: &DiffSummary, include_patch: bool) -> String {
     let mut out = String::new();
+    if !diff.git_managed {
+        let _ = writeln!(out, "Workspace is not managed by Git.");
+        return out;
+    }
     let branch = diff.branch.as_deref().unwrap_or("-");
     if diff.clean || diff.files.is_empty() {
         let _ = writeln!(out, "Workspace clean (branch: {branch}).");

@@ -212,6 +212,47 @@ test('SWARM_COMMAND and isShellModeInput detect modes accurately', () => {
   assert.equal(isShellModeInput('/swarm task'), false);
 });
 
+test('slash command options follow arrow keys and reset after Escape', () => {
+  const { shell, els } = makeHarness({
+    $$: (selector) => selector === '#cmd-palette .cmd-opt' ? options() : [],
+  });
+  const prompt = els.get('#prompt');
+  const palette = els.get('#cmd-palette');
+  const options = () => palette.children.flatMap((child) => child.children)
+    .filter((child) => child.getAttribute('role') === 'option');
+  const selected = () => options().flatMap((option, index) =>
+    option.getAttribute('aria-selected') === 'true' ? [index] : []);
+  const press = (key) => prompt.dispatch('keydown', { key, preventDefault() {} });
+
+  shell.wireComposer();
+  prompt.value = '/';
+  prompt.dispatch('input');
+  assert.equal(palette.hidden, false);
+  assert.equal(prompt.getAttribute('aria-expanded'), 'true');
+  assert.ok(options().length > 1);
+  assert.deepEqual(selected(), [0]);
+
+  press('ArrowDown');
+  assert.deepEqual(selected(), [1]);
+  press('ArrowUp');
+  assert.deepEqual(selected(), [0]);
+  press('ArrowUp');
+  assert.deepEqual(selected(), [options().length - 1]);
+  press('ArrowDown');
+  assert.deepEqual(selected(), [0]);
+  press('ArrowDown');
+  assert.deepEqual(selected(), [1]);
+
+  press('Escape');
+  assert.equal(palette.hidden, true);
+  assert.equal(prompt.getAttribute('aria-expanded'), 'false');
+  assert.equal(prompt.value, '/');
+
+  prompt.dispatch('input');
+  assert.equal(palette.hidden, false);
+  assert.deepEqual(selected(), [0]);
+});
+
 test('stashDraft and restoreDraft preserve per-thread text and attachments', () => {
   const { shell, state, els } = makeHarness();
   els.get('#prompt').value = 'home draft';

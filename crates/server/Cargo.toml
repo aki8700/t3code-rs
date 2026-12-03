@@ -27,6 +27,7 @@ t3-maki.workspace = true
 t3-mcp.workspace = true
 t3-providers.workspace = true
 t3-store.workspace = true
+tempfile = "3"
 tokio.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 tower-http = { workspace = true, features = ["set-header"] }

@@ -26,6 +26,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
     sync::{mpsc, oneshot},
+    time::Instant,
 };
 
 #[cfg(unix)]
@@ -121,15 +122,25 @@ pub(super) struct StreamReadContext<'a> {
     pub(super) harness_kind: HarnessKind,
 }
 
-fn emit_soft_budget_warning(
+fn apply_budget_action(
+    action: BudgetAction,
     harness_kind: HarnessKind,
     steer: Option<&mpsc::UnboundedSender<StdinMsg>>,
     tx: &mpsc::UnboundedSender<StreamEvent>,
-    msg: &str,
-) {
-    if harness_kind != HarnessKind::Freehand {
-        warn_agent(steer, tx, msg);
+) -> Option<String> {
+    match action {
+        BudgetAction::Stop(msg) => return Some(msg),
+        BudgetAction::Warn(msg) if harness_kind != HarnessKind::Freehand => {
+            warn_agent(steer, tx, &msg);
+        }
+        BudgetAction::FinalWarn(msg) => {
+            if let Some(steer) = steer {
+                let _ = steer.send(StdinMsg::Steer(msg));
+            }
+        }
+        _ => {}
     }
+    None
 }
 
 pub(super) async fn read_events(
@@ -160,6 +171,7 @@ pub(super) async fn read_events(
     let mut budget = TurnBudgetWatchdog::for_profile(tool_profile);
     let startup_limit = startup_timeout(idle_timeout);
     let mut saw_first_event = false;
+    let mut idle_started = None;
     loop {
         let wait = if !saw_first_event {
             startup_limit.min(idle_timeout)
@@ -174,17 +186,23 @@ pub(super) async fn read_events(
             .unwrap_or_else(|e| e.into_inner())
             .is_empty();
         budget.set_awaiting_approval(awaiting_approval);
-        if !awaiting_approval && !matches!(terminal, Some(StreamEvent::Completed { .. })) {
-            match budget.check_wall_clock() {
-                BudgetAction::None => {}
-                BudgetAction::Warn(msg) => emit_soft_budget_warning(harness_kind, steer, tx, &msg),
-                BudgetAction::Stop(msg) => {
-                    let _ = stop_process.send(());
-                    return Ok(ReadOutcome::Stopped(msg.into()));
-                }
-            }
+        let watch_wall =
+            !awaiting_approval && !matches!(terminal, Some(StreamEvent::Completed { .. }));
+        if watch_wall
+            && let Some(msg) =
+                apply_budget_action(budget.check_wall_clock(), harness_kind, steer, tx)
+        {
+            let _ = stop_process.send(());
+            return Ok(ReadOutcome::Stopped(msg.into()));
         }
-        let chunk = match tokio::time::timeout(wait, lines.fill_buf()).await {
+        let elapsed = idle_started.get_or_insert_with(Instant::now).elapsed();
+        let read = tokio::select! {
+            biased;
+            result = tokio::time::timeout(wait.saturating_sub(elapsed), lines.fill_buf()) => result,
+            _ = tokio::time::sleep(budget.next_wall_check_in()), if watch_wall => continue,
+        };
+        idle_started = None;
+        let chunk = match read {
             Ok(result) => {
                 budget.set_awaiting_approval(
                     !control_requests
@@ -325,15 +343,9 @@ pub(super) async fn read_events(
                         BudgetAction::None => budget.check_wall_clock(),
                         other => other,
                     };
-                    match budget_action {
-                        BudgetAction::None => {}
-                        BudgetAction::Warn(msg) => {
-                            emit_soft_budget_warning(harness_kind, steer, tx, &msg)
-                        }
-                        BudgetAction::Stop(msg) => {
-                            let _ = stop_process.send(());
-                            return Ok(ReadOutcome::Stopped(msg.into()));
-                        }
+                    if let Some(msg) = apply_budget_action(budget_action, harness_kind, steer, tx) {
+                        let _ = stop_process.send(());
+                        return Ok(ReadOutcome::Stopped(msg.into()));
                     }
                     let stop_reason = match &event {
                         StreamEvent::AssistantDelta { text } if assistant.push(text) => Some(

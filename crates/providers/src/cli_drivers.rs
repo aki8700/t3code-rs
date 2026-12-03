@@ -1,5 +1,6 @@
 use crate::{
     adapter::{CliAdapter, CliDriver},
+    catalog,
     process::Input,
 };
 use serde_json::json;
@@ -73,6 +74,32 @@ impl CodexDriver {
 impl OpenCodeDriver {
     pub fn new(binary: impl Into<PathBuf>) -> Self {
         Self::with_adapter(binary, OpenCodeAdapter)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct AntigravityAdapter;
+
+impl CliAdapter for AntigravityAdapter {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Antigravity
+    }
+
+    fn supports_mcp(&self) -> bool {
+        false
+    }
+
+    fn build_command(&self, cmd: &mut Command, req: &TurnRequest) -> Input {
+        antigravity_args(cmd, req)
+    }
+}
+
+/// Local CLI driver for Antigravity.
+pub type AntigravityDriver = CliDriver<AntigravityAdapter>;
+
+impl AntigravityDriver {
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Self::with_adapter(binary, AntigravityAdapter)
     }
 }
 
@@ -278,6 +305,59 @@ fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
     Input::None
 }
 
+fn antigravity_args(cmd: &mut Command, req: &TurnRequest) -> Input {
+    cmd.args(["--output-format", "stream-json"]);
+    if req.model_selection.model == catalog::ORCHESTRATOR_HYDROGEN {
+        cmd.args([
+            "--model",
+            catalog::ORCHESTRATOR_NEON,
+            "--settings",
+            r#"{"orchestrator":{"executor":"Gemini 4 Hydrogen (Medium)"}}"#,
+        ]);
+    } else if req.model_selection.model == catalog::ORCHESTRATOR_NEON {
+        cmd.args(["--model", &req.model_selection.model]);
+    } else if let Some(effort) = &req.model_selection.effort {
+        let base_model = catalog::antigravity_base_model(&req.model_selection.model);
+        if let Some(base_model) = base_model {
+            cmd.args(["--model", base_model, "--effort", effort]);
+        } else {
+            model_effort_args(cmd, req);
+        }
+    } else {
+        model_effort_args(cmd, req);
+    }
+    if let Some(spec) = &req.mcp_injection {
+        cmd.env("T3_SERVER_URL", &spec.server_url);
+        cmd.env("T3_THREAD_ID", spec.thread_id.to_string());
+        if !spec.internal_token.is_empty() {
+            cmd.env("T3_MCP_TOKEN", &spec.internal_token);
+        } else {
+            cmd.env_remove("T3_MCP_TOKEN");
+        }
+    } else {
+        cmd.env_remove("T3_SERVER_URL");
+        cmd.env_remove("T3_THREAD_ID");
+        cmd.env_remove("T3_MCP_TOKEN");
+    }
+    match (req.interaction_mode, req.runtime_mode) {
+        (InteractionMode::Plan, _) => cmd.args(["--mode", "plan"]),
+        (_, RuntimeMode::AutoAcceptEdits) => cmd.args(["--mode", "accept-edits"]),
+        (_, RuntimeMode::FullAccess) => {
+            cmd.args(["--mode", "auto", "--dangerously-skip-permissions"])
+        }
+        (_, RuntimeMode::ApprovalRequired) => cmd.args(["--mode", "default"]),
+    };
+    if let Some(session) = &req.resume_session_id {
+        cmd.args(["--conversation", session]);
+    }
+    cmd.arg("--print").arg(prompt_with_paths(
+        req.prompt.as_str(),
+        &req.attachments,
+        false,
+    ));
+    Input::None
+}
+
 fn mcp_args(spec: &McpInjectionSpec) -> Vec<String> {
     vec![
         "mcp".into(),
@@ -348,6 +428,139 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn antigravity_uses_cli_1520_streaming_and_print_flags() {
+        let req = request(ProviderId::Antigravity);
+        let mut cmd = Command::new("agy");
+        assert!(matches!(antigravity_args(&mut cmd, &req), Input::None));
+        assert_eq!(
+            args(&cmd),
+            [
+                "--output-format",
+                "stream-json",
+                "--model",
+                "test-model",
+                "--effort",
+                "high",
+                "--mode",
+                "default",
+                "--conversation",
+                "existing session",
+                "--print",
+                "hello\n\nAttachments (file paths):\n- /attachments/picture.png\n- /attachments/notes.txt",
+            ]
+        );
+
+        let mut full_access = req;
+        full_access.runtime_mode = RuntimeMode::FullAccess;
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &full_access);
+        let args = args(&cmd);
+        assert!(args.windows(2).any(|args| args == ["--mode", "auto"]));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--dangerously-skip-permissions")
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--input-format" || arg == "-p")
+        );
+    }
+
+    #[test]
+    fn antigravity_mcp_environment_is_per_run_and_approval_mode_is_explicit() {
+        let req = request(ProviderId::Antigravity);
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let env = cmd.as_std().get_envs().collect::<Vec<_>>();
+        assert!(env.iter().any(|(key, value)| *key == "T3_SERVER_URL"
+            && *value == Some(std::ffi::OsStr::new("http://127.0.0.1:3780"))));
+        assert!(
+            env.iter()
+                .any(|(key, value)| *key == "T3_THREAD_ID" && value.is_some())
+        );
+        assert!(env.iter().any(|(key, value)| *key == "T3_MCP_TOKEN"
+            && *value == Some(std::ffi::OsStr::new("fixture-token"))));
+        assert!(
+            args(&cmd)
+                .windows(2)
+                .any(|pair| pair == ["--mode", "default"])
+        );
+
+        let mut disabled = request(ProviderId::Antigravity);
+        disabled.mcp_injection = None;
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &disabled);
+        assert!(
+            cmd.as_std().get_envs().all(|(key, value)| {
+                !key.to_string_lossy().starts_with("T3_") || value.is_none()
+            })
+        );
+    }
+
+    #[test]
+    fn antigravity_runs_a_saved_variant_with_the_selected_effort() {
+        let mut req = request(ProviderId::Antigravity);
+        req.model_selection.model = "gemini-4-neon-high".into();
+        req.model_selection.effort = Some("low".into());
+
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let argv = args(&cmd);
+        assert!(
+            argv.windows(4)
+                .any(|pair| pair == ["--model", "gemini-4-neon", "--effort", "low"]),
+            "{argv:?}"
+        );
+
+        req.model_selection.effort = None;
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let argv = args(&cmd);
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--model", "gemini-4-neon-high"]),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|arg| arg == "--effort"));
+    }
+
+    #[test]
+    fn antigravity_orchestrator_uses_its_saved_role_efforts_without_cli_effort_override() {
+        let mut req = request(ProviderId::Antigravity);
+        req.model_selection.model = "gemini-pro-orchestrator-neon".into();
+        req.model_selection.effort = Some("high".into());
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let args = args(&cmd);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--model", "gemini-pro-orchestrator-neon"])
+        );
+        assert!(!args.iter().any(|arg| arg == "--effort"));
+    }
+
+    #[test]
+    fn antigravity_hydrogen_orchestrator_runs_neon_with_a_hydrogen_executor() {
+        let mut req = request(ProviderId::Antigravity);
+        req.model_selection.model = catalog::ORCHESTRATOR_HYDROGEN.into();
+        req.model_selection.effort = Some("high".into());
+        let mut cmd = Command::new("agy");
+        antigravity_args(&mut cmd, &req);
+        let args = args(&cmd);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--model", "gemini-pro-orchestrator-neon"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--settings"
+                    && pair[1].contains("Gemini 4 Hydrogen (Medium)"))
+        );
+        assert!(!args.iter().any(|arg| arg == "--effort"));
     }
 
     #[tokio::test]

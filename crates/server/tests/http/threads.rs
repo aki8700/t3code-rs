@@ -14,6 +14,66 @@ use t3_server::{ServerState, router};
 use uuid::Uuid;
 
 #[tokio::test]
+async fn thread_diff_handles_unmanaged_and_broken_workspaces() {
+    let tmp = TempDir::new();
+    let state = tmp.state(AuthConfig::LocalOnly);
+    let app = router(state);
+    let unmanaged = tmp.0.join("unmanaged");
+    std::fs::create_dir(&unmanaged).unwrap();
+    let unmanaged_id = create_parent(&app, &unmanaged).await;
+    let (status, body) = json_response(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{unmanaged_id}/diff"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(summary["git_managed"], false);
+    assert_eq!(summary["files"], json!([]));
+
+    std::fs::remove_dir(&unmanaged).unwrap();
+    let (status, _) = json_response(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{unmanaged_id}/diff"),
+        Value::Null,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+
+    let broken = tmp.0.join("broken");
+    std::fs::create_dir(&broken).unwrap();
+    std::fs::write(broken.join(".git"), "not a gitdir").unwrap();
+    let broken_id = create_parent(&app, &broken).await;
+    let (status, _) = json_response(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{broken_id}/diff"),
+        Value::Null,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+
+    let repo = tmp.0.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let repo_id = create_parent(&app, &repo).await;
+    let (status, body) = json_response(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{repo_id}/diff"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(summary["git_managed"], true);
+    assert_eq!(summary["clean"], true);
+}
+
+#[tokio::test]
 async fn rest_delegation_respects_runtime_and_plan_permissions() {
     let tmp = TempDir::new();
     let state = tmp.state(AuthConfig::LocalOnly);
@@ -336,6 +396,86 @@ printf '%s\n' '{"type":"turn.completed"}'
     std::fs::write(tmp.0.join("release"), []).unwrap();
     wait_for_thread(&mut events, id, ThreadStatus::Completed).await;
     assert_eq!(call(id).await.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_opt_in_injects_run_token_and_revokes_it_on_completion() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let driver = tmp.0.join("fixture-agy");
+    std::fs::write(
+        &driver,
+        r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = --version ]; then printf '%s\n' 'agy 1.5.20'; exit 0; fi
+test -n "${T3_SERVER_URL:-}"
+test -n "${T3_THREAD_ID:-}"
+test -n "${T3_MCP_TOKEN:-}"
+printf '%s' "$T3_MCP_TOKEN" > mcp-token
+printf '%s\n' '{"event":"init","conversation_id":"fixture-agy"}'
+printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"active"}}'
+while [ ! -f release ]; do sleep 0.02; done
+printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","status":"SUCCESS","response":"complete"}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = ServerConfig {
+        data_dir: tmp.0.join("server"),
+        enabled_providers: vec![ProviderId::Mock, ProviderId::Antigravity],
+        ..Default::default()
+    };
+    config.providers.antigravity_bin = driver;
+    let state = ServerState::new(config, "http://127.0.0.1:3774".into()).unwrap();
+    let mut events = state.coordinator.subscribe();
+    let app = router(state);
+    let defaults = json_req(&app, Method::GET, "/api/settings", None).await;
+    assert_eq!(defaults["settings"]["antigravity_mcp_enabled"], false);
+    let enabled = json_req(
+        &app,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"antigravity_mcp_enabled":true})),
+    )
+    .await;
+    assert_eq!(enabled["settings"]["antigravity_mcp_enabled"], true);
+    let id = create_parent(&app, &tmp.0).await;
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{id}/messages"),
+        Some(json!({
+            "prompt":"fixture",
+            "model_selection":{"provider":"antigravity","model":"gemini-4-hydrogen-medium"}
+        })),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(events.recv().await.unwrap(), WsServerMessage::Delta { thread_id, .. } if thread_id == id) {
+                break;
+            }
+        }
+    }).await.unwrap();
+    let token = std::fs::read_to_string(tmp.0.join("mcp-token")).unwrap();
+    let call = || {
+        request(
+            &app,
+            Request::post("/mcp")
+                .extension(ConnectInfo(SocketAddr::new(LOCAL, 49152)))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-t3-thread-id", id.to_string())
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                ))
+                .unwrap(),
+        )
+    };
+    assert_eq!(call().await.status(), StatusCode::OK);
+    std::fs::write(tmp.0.join("release"), []).unwrap();
+    wait_for_thread(&mut events, id, ThreadStatus::Completed).await;
+    assert_eq!(call().await.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

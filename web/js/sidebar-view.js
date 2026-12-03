@@ -136,7 +136,7 @@ export function createSidebarView({
   }
 
   function projectList() {
-    if (!S.projects.length) return [hFn('div', { class: 'empty-note', text: 'プロジェクトを追加すると、ここにスレッドが並びます' })];
+    if (!S.projects.length) return [hFn('div', { class: 'empty-note', text: 'スレッドはありません' })];
     const { active, empty } = orderedProjects();
     if (!active.length) return empty.map(projectGroup);
     const open = S.showEmpty;

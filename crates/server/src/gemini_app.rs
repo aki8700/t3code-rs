@@ -44,39 +44,17 @@ pub struct GeminiCliResponse {
 
 pub async fn ask_direct(req: GeminiCliRequest<'_>) -> CoreResult<GeminiCliResponse> {
     validate_prompt(req.prompt)?;
-    let model = req.model.unwrap_or("hydrogen");
-    let effort = req
-        .effort
-        .unwrap_or(if model == "auto" { "app" } else { "low" });
-    validate_selection(&ModelSelection {
-        provider: ProviderId::GeminiApp,
-        model: model.to_owned(),
-        effort: Some(effort.to_owned()),
-        agent: None,
-    })?;
-    let _guard = SESSION.lock().await;
-    let mut desktop = Desktop {
-        bin: req.cua_bin,
-        window: None,
-    };
-    let (conversation, prior_matches) =
-        send(&mut desktop, req.prompt, req.conversation, model, effort).await?;
-    if req.conversation.is_none() {
-        desktop.sidebar(false).await?;
-    }
-    let answer = timeout(
-        Duration::from_secs(15 * 60),
-        wait_for_answer(&desktop, req.prompt, prior_matches),
+    ask_app(
+        req.cua_bin,
+        Options {
+            prompt: req.prompt,
+            model: req.model,
+            effort: req.effort,
+            new: false,
+        },
+        Conversation::Direct(req.conversation),
     )
     .await
-    .map_err(|_| failure("回答が15分以内に完了しませんでした"))??;
-    let answer = copy_answer(&desktop).await.unwrap_or(answer);
-    Ok(GeminiCliResponse {
-        answer,
-        conversation,
-        model: model.to_owned(),
-        effort: effort.to_owned(),
-    })
 }
 
 pub(crate) async fn ask(
@@ -92,7 +70,7 @@ pub(crate) async fn ask(
     }
     let started_at = Utc::now();
     let started = Instant::now();
-    let (answer, selection) = ask_app(&state.config, &state.store, id, options).await?;
+    let (answer, selection) = ask_thread(&state.config, &state.store, id, options).await?;
     let model = &selection.model;
     let effort = selection.effort.as_deref().unwrap_or("app");
     let mut result = shell::ShellExecOutput {
@@ -167,7 +145,7 @@ impl ProviderDriver for Driver {
             effort: req.model_selection.effort.as_deref(),
             new: false,
         };
-        let (answer, _) = ask_app(&self.config, &self.store, req.thread_id, options).await?;
+        let (answer, _) = ask_thread(&self.config, &self.store, req.thread_id, options).await?;
         let _ = tx.send(StreamEvent::Completed {
             final_text: Some(answer),
         });
@@ -180,7 +158,7 @@ impl ProviderDriver for Driver {
     }
 }
 
-async fn ask_app(
+async fn ask_thread(
     cfg: &ServerConfig,
     store: &SqliteStore,
     id: Uuid,
@@ -192,11 +170,34 @@ async fn ask_app(
     let bin = cfg
         .resolved_cua_bin()
         .ok_or_else(|| failure("SwiftCUA をインストールしてください"))?;
+    let reply = ask_app(&bin, options, Conversation::Thread { store, id }).await?;
+    Ok((
+        reply.answer,
+        ModelSelection {
+            provider: ProviderId::GeminiApp,
+            model: reply.model,
+            effort: Some(reply.effort),
+            agent: None,
+        },
+    ))
+}
+
+enum Conversation<'a> {
+    Direct(Option<&'a str>),
+    Thread { store: &'a SqliteStore, id: Uuid },
+}
+
+async fn ask_app(
+    bin: &Path,
+    options: Options<'_>,
+    conversation: Conversation<'_>,
+) -> CoreResult<GeminiCliResponse> {
     let _guard = SESSION.lock().await;
-    let bin = bin.as_path();
     let prompt = options.prompt;
-    let mut desktop = Desktop { bin, window: None };
-    let saved = store.gemini_app_session(id).await?;
+    let saved = match conversation {
+        Conversation::Direct(_) => None,
+        Conversation::Thread { store, id } => store.gemini_app_session(id).await?,
+    };
     let model = options
         .model
         .or_else(|| saved.as_ref().map(|entry| entry.1.as_str()))
@@ -211,14 +212,29 @@ async fn ask_app(
                 .unwrap_or("low")
         }
     });
-    let resume = saved
-        .as_ref()
-        .filter(|_| !options.new)
-        .map(|entry| entry.0.as_str());
-    let (conversation, prior_matches) = send(&mut desktop, prompt, resume, model, effort).await?;
-    store
-        .bind_gemini_app_session(id, conversation, model.into(), effort.into())
-        .await?;
+    let resume = match conversation {
+        Conversation::Direct(resume) => {
+            validate_selection(&ModelSelection {
+                provider: ProviderId::GeminiApp,
+                model: model.to_owned(),
+                effort: Some(effort.to_owned()),
+                agent: None,
+            })?;
+            resume
+        }
+        Conversation::Thread { .. } => saved
+            .as_ref()
+            .filter(|_| !options.new)
+            .map(|entry| entry.0.as_str()),
+    };
+    let mut desktop = Desktop { bin, window: None };
+    let (conversation_id, prior_matches) =
+        send(&mut desktop, prompt, resume, model, effort).await?;
+    if let Conversation::Thread { store, id } = conversation {
+        store
+            .bind_gemini_app_session(id, conversation_id.clone(), model.into(), effort.into())
+            .await?;
+    }
     if resume.is_none() {
         desktop.sidebar(false).await?;
     }
@@ -231,15 +247,12 @@ async fn ask_app(
     // The accessibility text drops long code blocks (a diff came back as its
     // prose only), so prefer the app's own Markdown copy of the finished reply.
     let answer = copy_answer(&desktop).await.unwrap_or(answer);
-    Ok((
+    Ok(GeminiCliResponse {
         answer,
-        ModelSelection {
-            provider: ProviderId::GeminiApp,
-            model: model.into(),
-            effort: Some(effort.into()),
-            agent: None,
-        },
-    ))
+        conversation: conversation_id,
+        model: model.into(),
+        effort: effort.into(),
+    })
 }
 
 /// Presses the newest 回答をコピー button and reads the Markdown from the clipboard,
