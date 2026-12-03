@@ -1,21 +1,4 @@
-use super::{
-    ActiveRunMap, DEFAULT_IDLE_STDOUT_TIMEOUT, IDLE_TIMEOUT_ENV, MAX_IDLE_TIMEOUT_SECS,
-    MIN_IDLE_TIMEOUT_SECS, StdinMsg, stream::process_error,
-};
-use serde_json::json;
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use t3_core::{traits::CoreResult, types::PendingResponse};
-#[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
-use uuid::Uuid;
+use super::*;
 
 pub(super) struct RunGuard<'a> {
     pub(super) active: &'a ActiveRunMap,
@@ -111,10 +94,6 @@ pub(super) fn classify_group_signal_error(
 pub(super) fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
     let pid = checked_pid(pid)?;
     // SAFETY: pre_exec puts the child in its own group and the leader is still unreaped.
-    #[expect(
-        unsafe_code,
-        reason = "signals isolated child process group via libc::kill"
-    )]
     if unsafe { libc::kill(-pid, signal) } == 0 {
         return Ok(());
     }
@@ -136,12 +115,7 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
         let exited_already = {
             // SAFETY: waitid writes into siginfo. WNOWAIT preserves the PID until
             // cleanup has signaled the group and explicitly reaped its leader.
-            #[expect(unsafe_code, reason = "zero-initialized siginfo_t for waitid")]
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            #[expect(
-                unsafe_code,
-                reason = "waitid(WNOWAIT) inspects child exit without reaping"
-            )]
             let result = unsafe {
                 libc::waitid(
                     libc::P_PID,
@@ -158,10 +132,7 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
                 return Err(error);
             }
             // SAFETY: waitid supplied SIGCHLD information or left the struct zeroed.
-            #[expect(unsafe_code, reason = "reads si_pid from initialized siginfo_t")]
-            unsafe {
-                info.si_pid() != 0
-            }
+            unsafe { info.si_pid() != 0 }
         };
         if exited_already {
             return Ok(());
