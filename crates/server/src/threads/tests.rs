@@ -441,8 +441,7 @@ async fn t3_74_measurement_fixtures() {
             thread_id: Uuid::nil(),
             run_id: Uuid::new_v4(),
             workspace_dir: PathBuf::from("/fixture/workspace"),
-            prompt,
-            claude_slash_context: None,
+            prompt: t3_core::PromptPayload::text(prompt),
             model_selection: t3_core::ModelSelection {
                 provider: t3_core::ProviderId::Mock,
                 model: "mock".into(),
