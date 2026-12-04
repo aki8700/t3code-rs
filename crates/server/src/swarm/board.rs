@@ -133,7 +133,7 @@ impl RunCoordinator {
         }
         let model_selection = worker_model(
             &parent.model_selection,
-            spec.provider.clone().map(Into::into),
+            spec.provider.clone(),
             spec.model.clone(),
             spec.effort.clone(),
             &spec.name,
@@ -514,7 +514,7 @@ fn default_worker_effort(provider: &ProviderId, worker_name: &str, brief: &str) 
             }
         }
         // Antigravity model IDs can already encode the effort.
-        ProviderId::Antigravity | ProviderId::Mock | ProviderId::Unknown(_) => return None,
+        ProviderId::Antigravity | ProviderId::Mock => return None,
     };
     Some(level.to_owned())
 }

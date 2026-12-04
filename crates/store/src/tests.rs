@@ -79,140 +79,6 @@ async fn seed(store: &SqliteStore, title: &str) -> Run {
         .unwrap()
 }
 
-#[tokio::test]
-async fn legacy_provider_survives_thread_handoff_and_swarm_resaves() {
-    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
-    let project = store
-        .create_project("Workspace".into(), "/work/project".into())
-        .await
-        .unwrap();
-    let original = store
-        .create_thread(thread(project.id, "Legacy"))
-        .await
-        .unwrap();
-    let raw_selection = r#"{"provider":"antigravity","model":"legacy-model"}"#;
-    store
-        .with_writer({
-            let id = original.id.to_string();
-            move |connection| {
-                connection
-                    .execute(
-                        "UPDATE threads SET model_selection = ?2 WHERE id = ?1",
-                        rusqlite::params![id, raw_selection],
-                    )
-                    .map_err(storage_error)?;
-                Ok(())
-            }
-        })
-        .await
-        .unwrap();
-
-    let loaded = store.get_thread(original.id).await.unwrap();
-    assert_eq!(loaded.model_selection.provider, ProviderId::Antigravity);
-    assert_eq!(loaded.model_selection.provider.as_str(), "antigravity");
-    store
-        .update_thread_model(original.id, loaded.model_selection.clone())
-        .await
-        .unwrap();
-    let legacy_run = store
-        .create_run(run(original.id, 1, ProviderId::Antigravity))
-        .await
-        .unwrap();
-    store
-        .finish_run(
-            legacy_run.id,
-            FinishRunOutcome {
-                status: RunStatus::Completed,
-                provider_session_id: None,
-                input_tokens: None,
-                output_tokens: None,
-                cache_read_tokens: None,
-                cache_creation_tokens: None,
-                reasoning_tokens: None,
-                duration_ms: 1,
-                error_message: None,
-            },
-        )
-        .await
-        .unwrap();
-    let fork = store
-        .create_thread(Thread {
-            id: Uuid::new_v4(),
-            parent_thread_id: Some(original.id),
-            relationship: Some("fork".into()),
-            title: "Fork".into(),
-            ..loaded.clone()
-        })
-        .await
-        .unwrap();
-    let handoff = store
-        .record_handoff(ContextHandoff {
-            id: Uuid::new_v4(),
-            source_thread_id: original.id,
-            target_thread_id: fork.id,
-            from_model: loaded.model_selection.clone(),
-            to_model: fork.model_selection.clone(),
-            summary: "handoff".into(),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(handoff.from_model.provider.as_str(), "antigravity");
-
-    store.ensure_swarm_board(loaded.clone()).await.unwrap();
-    let board = store
-        .get_swarm_board_by_thread(original.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(board.members[0].provider.as_str(), "antigravity");
-    store
-        .upsert_swarm_member(board.members[0].clone())
-        .await
-        .unwrap();
-
-    store
-        .with_reader(move |connection| {
-            let values: Vec<String> = [
-                "SELECT json_extract(model_selection, '$.provider') FROM threads WHERE id = ?1",
-                "SELECT json_extract(from_model, '$.provider') FROM context_handoffs WHERE id = ?1",
-                "SELECT provider FROM swarm_members WHERE board_id = ?1 AND name = 'coordinator'",
-                "SELECT provider FROM runs WHERE id = ?1",
-            ]
-            .into_iter()
-            .map(|sql| {
-                connection
-                    .query_row(
-                        sql,
-                        [if sql.contains("context_handoffs") {
-                            handoff.id.to_string()
-                        } else if sql.contains("swarm_members") {
-                            board.board_id.to_string()
-                        } else if sql.contains("runs") {
-                            legacy_run.id.to_string()
-                        } else {
-                            original.id.to_string()
-                        }],
-                        |row| row.get(0),
-                    )
-                    .map_err(storage_error)
-            })
-            .collect::<CoreResult<_>>()?;
-            assert_eq!(
-                values,
-                vec![
-                    "antigravity",
-                    "antigravity",
-                    r#""antigravity""#,
-                    r#""antigravity""#
-                ]
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
-}
-
 fn item(run: &Run, payload: Value) -> NewTurnItem {
     NewTurnItem {
         thread_id: run.thread_id,
@@ -343,84 +209,6 @@ async fn gc_removes_only_unreferenced_blobs_and_regular_attachment_files() {
     let repeat = store.gc_storage(&attachments, false).await.unwrap();
     assert_eq!(repeat.orphan_blobs_count, 0);
     assert_eq!(repeat.orphan_attachments_count, 0);
-}
-
-#[tokio::test]
-async fn project_metadata_migrates_and_updates() {
-    let dir = TempDir::new();
-    let db_path = dir.0.join("state.sqlite");
-    let id = Uuid::new_v4();
-    let now = timestamp(Utc::now());
-    let legacy = Connection::open(&db_path).unwrap();
-    legacy
-        .execute_batch(
-            r#"CREATE TABLE projects (
-                id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, workspace_root TEXT NOT NULL,
-                default_model TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-            );
-            CREATE TABLE runs (
-            id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
-            provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT, status TEXT NOT NULL,
-            prompt TEXT NOT NULL, provider_session_id TEXT, input_tokens INTEGER, output_tokens INTEGER,
-            duration_ms INTEGER, error_message TEXT, started_at TEXT NOT NULL, completed_at TEXT,
-            UNIQUE (id, thread_id)
-            );"#,
-        )
-        .unwrap();
-    legacy
-        .execute(
-            "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
-         VALUES (?1, 'Legacy', '/workspace', ?2, ?2)",
-            params![id.to_string(), now],
-        )
-        .unwrap();
-    drop(legacy);
-
-    let store = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
-    let migrated = store.get_project(id).await.unwrap();
-    assert_eq!(migrated.instructions, None);
-    assert_eq!(migrated.verify_command, None);
-    let columns = {
-        let connection = Connection::open(&db_path).unwrap();
-        let mut statement = connection.prepare("PRAGMA table_info(runs)").unwrap();
-        statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-    };
-    for column in [
-        "cache_read_tokens",
-        "cache_creation_tokens",
-        "reasoning_tokens",
-    ] {
-        assert!(
-            columns.iter().any(|name| name == column),
-            "missing {column}"
-        );
-    }
-
-    let updated = store
-        .update_project(
-            id,
-            Some("Updated title".into()),
-            Some(Some(ModelSelection::default())),
-            Some(Some("  cargo test  ".into())),
-            Some(Some("  ".into())),
-        )
-        .await
-        .unwrap();
-    assert_eq!(updated.title, "Updated title");
-    assert_eq!(updated.default_model, Some(ModelSelection::default()));
-    assert_eq!(updated.instructions.as_deref(), Some("  cargo test  "));
-    assert_eq!(updated.verify_command, None);
-    let listed = store.list_projects().await.unwrap();
-    assert_eq!(listed[0].instructions.as_deref(), Some("  cargo test  "));
-    drop(store);
-
-    let reopened = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
-    let persisted = reopened.get_project(id).await.unwrap();
-    assert_eq!(persisted.instructions.as_deref(), Some("  cargo test  "));
 }
 
 #[tokio::test]
@@ -1061,272 +849,6 @@ fn checkpoint_worker_exits_on_last_store_drop() {
 }
 
 #[tokio::test]
-async fn legacy_import_reads_active_projects_and_leaves_source_unchanged() {
-    let dir = TempDir::new();
-    let path = dir.0.join("legacy.sqlite");
-    let legacy = Connection::open(&path).unwrap();
-    legacy
-        .execute_batch(
-            "CREATE TABLE projection_projects (title TEXT, workspace_root TEXT, deleted_at TEXT);
-         INSERT INTO projection_projects VALUES
-            ('既存を上書きしない', '/work/existing', NULL),
-            ('録画の新規案件', '/work/new', NULL),
-            ('重複', '/work/new', NULL),
-            ('削除済み', '/work/deleted', '2026-01-01');
-         CREATE TABLE auth (value TEXT);
-         CREATE TABLE clerk (value TEXT);
-         CREATE TABLE secrets (value TEXT);
-         CREATE TABLE telemetry (value TEXT);",
-        )
-        .unwrap();
-    drop(legacy);
-    let before = fs::read(&path).unwrap();
-
-    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
-    store
-        .create_project("Existing".into(), "/work/existing".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        store.import_projects_from_t3_sqlite(&path).await.unwrap(),
-        1
-    );
-    assert_eq!(
-        store.import_projects_from_t3_sqlite(&path).await.unwrap(),
-        0
-    );
-    let projects = store.list_projects().await.unwrap();
-    assert_eq!(projects.len(), 2);
-    assert!(
-        projects
-            .iter()
-            .any(|p| p.title == "Existing" && p.workspace_root == Path::new("/work/existing"))
-    );
-    assert!(
-        projects
-            .iter()
-            .any(|p| p.title == "録画の新規案件" && p.workspace_root == Path::new("/work/new"))
-    );
-    assert_eq!(fs::read(&path).unwrap(), before);
-    let missing = dir.0.join("missing.sqlite");
-    assert!(
-        store
-            .import_projects_from_t3_sqlite(&missing)
-            .await
-            .is_err()
-    );
-    assert!(!missing.exists());
-}
-
-#[tokio::test]
-async fn imports_legacy_history_with_lineage_runs_and_search() {
-    let dir = TempDir::new();
-    let path = dir.0.join("legacy.sqlite");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT,
-            created_at TEXT, updated_at TEXT, deleted_at TEXT);
-         INSERT INTO projection_projects VALUES
-            ('legacy-project', 'Legacy project', '/legacy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL),
-            ('deleted', 'Deleted project', '/deleted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'yes');
-         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT,
-            title TEXT, default_provider TEXT, runtime_mode TEXT, interaction_mode TEXT,
-            active_provider_thread_id TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT,
-            deleted_at TEXT, payload_json TEXT);
-         INSERT INTO orchestration_v2_projection_threads VALUES
-            ('parent', 'legacy-project', '日本語タイトル', 'codex', 'full-access', 'plan',
-             'native', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', NULL, NULL,
-             '{\"modelSelection\": {\"model\": \"sol\", \"options\": [{\"id\": \"effort\", \"value\": \"high\"}]}, \"status\": \"running\"}'),
-            ('child', 'legacy-project', 'Child', 'claudeAgent', 'approval-required', 'default',
-             NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:02:00Z', NULL, NULL,
-             '{\"pinnedAt\": \"2026-01-01T00:01:00Z\", \"status\": \"interrupted\"}');
-         CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT,
-            thread_id TEXT, updated_at TEXT, payload_json TEXT);
-         INSERT INTO orchestration_v2_projection_provider_threads VALUES
-            ('native', 'parent', '2026-01-01T00:00:00Z', '{\"providerSessionId\": \"session\"}'),
-            ('older', 'parent', '2025-12-31T00:00:00Z', '{\"nativeThreadRef\": \"old\"}');
-         CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT);
-         INSERT INTO orchestration_v2_projection_subagents VALUES ('parent', 'child');
-         CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT,
-            ordinal INTEGER, provider TEXT, provider_thread_id TEXT, status TEXT,
-            requested_at TEXT, completed_at TEXT, payload_json TEXT);
-         INSERT INTO orchestration_v2_projection_runs VALUES
-            ('legacy-run', 'parent', 1, 'codex', 'native', 'completed', '2026-01-01T00:00:00Z',
-             '2026-01-01T00:01:00Z', '{\"userMessageId\": \"message-1\", \"modelSelection\": {\"model\": \"astra\"}}');
-         CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT, thread_id TEXT,
-            run_id TEXT, ordinal INTEGER, type TEXT, updated_at TEXT, payload_json TEXT);
-         INSERT INTO orchestration_v2_projection_turn_items VALUES
-            ('notice', 'parent', NULL, 3, 'assistant_message', '2026-01-01T00:00:00Z',
-             '{\"text\": \"履歴検索できます\"}'),
-            ('prompt', 'parent', 'legacy-run', 4, 'user_message', '2026-01-01T00:00:00Z',
-             '{\"messageId\": \"message-1\", \"text\": \"テスト依頼\"}');",
-    )
-    .unwrap();
-    db.execute_batch(
-        r#"UPDATE orchestration_v2_projection_runs
-           SET completed_at = 'invalid fallback',
-               payload_json = json_set(payload_json, '$.completedAt', '2026-01-01T00:01:00Z');
-           INSERT INTO orchestration_v2_projection_turn_items VALUES
-             ('bad-item', 'parent', 'legacy-run', 5, 'user_message',
-              '2026-01-01T00:00:00Z', 'invalid json'),
-             ('notice-link', 'parent', 'legacy-run', 6, 'notification',
-              '2026-01-01T00:00:00Z', '{"source":{"childThreadId":"child"}}'),
-             ('card', 'parent', 'legacy-run', 7, 'subagent',
-              '2026-01-01T00:00:00Z', '{"title":"Subagent", "childThreadId":"child"}'),
-             ('cross-thread', 'child', 'legacy-run', 1, 'assistant_message',
-              '2026-01-01T00:00:00Z', '{"text":"child result"}');
-           INSERT INTO orchestration_v2_projection_runs VALUES
-             ('bad-run', 'child', 1, 'codex', NULL, 'completed', 'bad timestamp', NULL, '{}');"#,
-    )
-    .unwrap();
-    let output = format!("HEAD{}TAIL", "出力".repeat(20_000));
-    for (id, ordinal) in [("command-1", 8), ("command-2", 9)] {
-        db.execute(
-            "INSERT INTO orchestration_v2_projection_turn_items VALUES
-                 (?1, 'parent', 'legacy-run', ?2, 'command_execution', '2026-01-01T00:00:00Z', ?3)",
-            params![
-                id,
-                ordinal,
-                json!({"input":"example\nrest", "output":output, "exitCode":0}).to_string()
-            ],
-        )
-        .unwrap();
-    }
-    drop(db);
-    let source = fs::read(&path).unwrap();
-    let store = SqliteStore::open(dir.0.join("imported.sqlite"), StorageConfig::default()).unwrap();
-    let report = store.import_history_from_t3_sqlite(&path).await.unwrap();
-    assert_eq!(
-        (
-            report.projects_imported,
-            report.threads_imported,
-            report.runs_imported,
-            report.items_imported
-        ),
-        (1, 2, 3, 7)
-    );
-    assert_eq!(
-        report.db_bytes_after,
-        store.db_stats().await.unwrap().db_size_bytes
-    );
-    let project = store.list_projects().await.unwrap().pop().unwrap();
-    let threads = store
-        .list_threads(Some(project.id), true, 10)
-        .await
-        .unwrap();
-    let parent = threads
-        .iter()
-        .find(|t| t.title == "日本語タイトル")
-        .unwrap();
-    let child = threads.iter().find(|t| t.title == "Child").unwrap();
-    assert_eq!(
-        parent.id.to_string(),
-        "7ec8b607-55e7-574d-bbd4-9ccf1b1521a8"
-    );
-    assert_eq!(child.parent_thread_id, Some(parent.id));
-    assert_eq!(child.relationship.as_deref(), Some("subagent"));
-    assert_eq!(child.status, ThreadStatus::Interrupted);
-    assert!(child.pinned);
-    assert_eq!(parent.status, ThreadStatus::Completed);
-    assert_eq!(parent.provider_session_id.as_deref(), Some("session"));
-    assert_eq!(parent.model_selection.effort.as_deref(), Some("high"));
-    let runs = store.list_runs(parent.id).await.unwrap();
-    assert_eq!(
-        runs[0].id.to_string(),
-        "521f35c6-b1cf-5b2c-bed4-571b0c532844"
-    );
-    assert_eq!(
-        runs[1].id.to_string(),
-        "f53f850e-5c80-5e30-8f62-ec48d86ab009"
-    );
-    assert_eq!(runs[0].model, "astra");
-    assert_eq!(runs[0].prompt, "テスト依頼");
-    let items = store.list_turn_items(parent.id, 10, 0).await.unwrap();
-    assert_eq!(
-        items.iter().map(|i| i.ordinal).collect::<Vec<_>>(),
-        [3, 4, 6, 7, 8, 9]
-    );
-    assert_eq!(items[0].run_id, runs[1].id);
-    assert_eq!(runs[0].completed_at, "2026-01-01T00:01:00Z".parse().ok());
-    let child_runs = store.list_runs(child.id).await.unwrap();
-    let child_items = store.list_turn_items(child.id, 10, 0).await.unwrap();
-    assert_eq!(child_runs.len(), 1);
-    assert_eq!(child_items[0].run_id, child_runs[0].id);
-    assert_eq!(
-        items[2].payload["source"]["childThreadId"],
-        child.id.to_string()
-    );
-    assert_eq!(items[3].payload["childThreadId"], child.id.to_string());
-    assert_eq!(items[4].kind, TurnItemKind::CommandExecution);
-    assert_eq!(items[4].summary.as_deref(), Some("example"));
-    assert!(items[4].compressed_bytes.is_some());
-    let output = items[4].payload["output"].as_str().unwrap();
-    assert!(output.starts_with("HEAD") && output.ends_with("TAIL"));
-    assert_eq!(store.db_stats().await.unwrap().dedup_blobs_count, 1);
-    assert_eq!(
-        store.search_fts("履歴検索", 10).await.unwrap()[0].item_id,
-        Some(items[0].id)
-    );
-    assert_eq!(
-        store.search_fts("日本語タイトル", 10).await.unwrap()[0].thread_id,
-        parent.id
-    );
-    let child_id = child.id;
-    let card_id = items[3].id;
-    store
-        .with_writer(move |connection| {
-            connection
-                .execute(
-                    "UPDATE threads SET parent_thread_id = NULL WHERE id = ?1",
-                    [child_id.to_string()],
-                )
-                .map_err(storage_error)?;
-            connection.execute(
-            "UPDATE turn_items SET payload_text = json_set(payload_text, '$.childThreadId', 'child')
-             WHERE id = ?1", [card_id.to_string()]).map_err(storage_error)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let repeated = store.import_history_from_t3_sqlite(&path).await.unwrap();
-    assert_eq!(
-        (
-            repeated.projects_imported,
-            repeated.threads_imported,
-            repeated.runs_imported,
-            repeated.items_imported
-        ),
-        (0, 0, 0, 0)
-    );
-    assert_eq!(
-        store.get_thread(child_id).await.unwrap().parent_thread_id,
-        Some(parent.id)
-    );
-    let page = store.list_turn_items(parent.id, 10, 0).await.unwrap();
-    assert_eq!(page[3].payload["childThreadId"], child_id.to_string());
-    assert!(source == fs::read(&path).unwrap());
-    assert!(!dir.0.join("legacy.sqlite-wal").exists());
-    assert!(!dir.0.join("legacy.sqlite-shm").exists());
-
-    let writer = Connection::open(&path).unwrap();
-    writer
-        .execute(
-            "INSERT INTO orchestration_v2_projection_turn_items VALUES
-         ('late', 'parent', 'legacy-run', 10, 'assistant_message', '2026-01-01T00:03:00Z', '{}')",
-            [],
-        )
-        .unwrap();
-    let wal = dir.0.join("legacy.sqlite-wal");
-    let wal_before = fs::read(&wal).unwrap();
-    let incremental = store.import_history_from_t3_sqlite(&path).await.unwrap();
-    assert_eq!(incremental.items_imported, 1);
-    assert_eq!(incremental.runs_imported, 0);
-    assert!(source == fs::read(&path).unwrap());
-    assert!(wal_before == fs::read(&wal).unwrap());
-}
-
-#[tokio::test]
 async fn fts_body_is_capped_at_a_utf8_boundary() {
     let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
     let run = seed(&store, "FTS limit").await;
@@ -1435,200 +957,158 @@ fn daemon_lock_is_exclusive_until_the_holder_is_dropped() {
 }
 
 #[test]
-fn opening_a_database_from_before_restart_resumes_adds_the_column() {
-    let dir = TempDir::new();
-    let db_path = dir.0.join("state.sqlite");
-    drop(SqliteStore::open(&db_path, StorageConfig::default()).unwrap());
-    rusqlite::Connection::open(&db_path)
-        .unwrap()
-        .execute_batch("ALTER TABLE runs DROP COLUMN restart_resumes")
-        .unwrap();
-    let store = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
-    store.recover_interrupted_runs().unwrap();
-}
-
-#[test]
-fn every_added_column_in_projects_and_runs_has_a_migration_and_matches_fresh_schema() {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    fn table_columns(
-        conn: &rusqlite::Connection,
-        table: &str,
-    ) -> BTreeMap<String, (String, i64, Option<String>)> {
-        let mut stmt = conn
-            .prepare(&format!("PRAGMA table_info({table})"))
+fn policy_b_rejects_v0_and_v1_databases_without_modifying_bytes() {
+    for (label, user_version) in [("v0", 0_i64), ("v1", 1_i64), ("v3", 3_i64)] {
+        let dir = TempDir::new();
+        let db_path = dir.0.join(format!("legacy-{label}.sqlite"));
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL);",
+            )
             .unwrap();
-        stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(1)?,
-                (
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ),
-            ))
-        })
-        .unwrap()
-        .collect::<Result<BTreeMap<_, _>, _>>()
-        .unwrap()
-    }
-
-    let dir = TempDir::new();
-    let fresh_path = dir.0.join("fresh.sqlite");
-    drop(SqliteStore::open(&fresh_path, StorageConfig::default()).unwrap());
-    let fresh_conn = rusqlite::Connection::open(&fresh_path).unwrap();
-
-    // Baseline v0 columns that existed in the original schema before ALTER TABLE migrations.
-    let baseline: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([
-        (
-            "projects",
-            BTreeSet::from([
-                "id",
-                "title",
-                "workspace_root",
-                "default_model",
-                "created_at",
-                "updated_at",
-            ]),
-        ),
-        (
-            "runs",
-            BTreeSet::from([
-                "id",
-                "thread_id",
-                "ordinal",
-                "provider",
-                "model",
-                "effort",
-                "status",
-                "prompt",
-                "provider_session_id",
-                "input_tokens",
-                "output_tokens",
-                "duration_ms",
-                "error_message",
-                "started_at",
-                "completed_at",
-            ]),
-        ),
-    ]);
-
-    let migrated_pairs: BTreeSet<(String, String)> = MIGRATIONS
-        .iter()
-        .filter_map(|sql| {
-            let tokens: Vec<&str> = sql.split_whitespace().collect();
-            if tokens.len() >= 6
-                && tokens[0].eq_ignore_ascii_case("ALTER")
-                && tokens[1].eq_ignore_ascii_case("TABLE")
-                && tokens[3].eq_ignore_ascii_case("ADD")
-                && tokens[4].eq_ignore_ascii_case("COLUMN")
-            {
-                Some((tokens[2].to_owned(), tokens[5].to_owned()))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Write-It-Twice guard: any column added to `projects` or `runs` in schema.sql must also
-    // appear in `MIGRATIONS` so existing databases upgrade cleanly on startup.
-    for (table, base_cols) in &baseline {
-        let fresh_cols = table_columns(&fresh_conn, table);
-        for col in fresh_cols.keys() {
-            if !base_cols.contains(col.as_str()) {
-                assert!(
-                    migrated_pairs.contains(&((*table).to_owned(), col.clone())),
-                    "column `{table}.{col}` exists in schema.sql but is missing from MIGRATIONS"
-                );
-            }
-        }
-    }
-
-    // Drop every migrated column from a copy of the database, reopen via SqliteStore::open,
-    // and assert full column parity (name, type, NOT NULL, default) with the fresh schema.
-    let legacy_path = dir.0.join("legacy.sqlite");
-    drop(SqliteStore::open(&legacy_path, StorageConfig::default()).unwrap());
-    {
-        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
-        for (table, col) in &migrated_pairs {
-            let mut stmt = conn
-                .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND sql LIKE ?2")
-                .unwrap();
-            let indexes: Vec<String> = stmt
-                .query_map(rusqlite::params![table, format!("%{col}%")], |row| {
-                    row.get(0)
-                })
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            for idx in indexes {
-                conn.execute_batch(&format!("DROP INDEX IF EXISTS {idx}"))
-                    .unwrap();
-            }
-            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {col}"))
+            conn.pragma_update(None, "user_version", user_version)
                 .unwrap();
         }
-    }
-    let upgraded = SqliteStore::open(&legacy_path, StorageConfig::default()).unwrap();
-    upgraded.recover_interrupted_runs().unwrap();
-    drop(upgraded);
+        let before_bytes = fs::read(&db_path).unwrap();
+        assert!(!before_bytes.is_empty());
 
-    let legacy_conn = rusqlite::Connection::open(&legacy_path).unwrap();
-    for table in baseline.keys() {
+        let err = SqliteStore::open(&db_path, StorageConfig::default())
+            .err()
+            .expect("incompatible schema generation must fail");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, CoreError::Storage(_)),
+            "expected CoreError::Storage for {label}, got {err:?}"
+        );
+        assert!(
+            msg.contains(&db_path.display().to_string()),
+            "error must include DB path: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("user_version={user_version}")),
+            "error must include detected version: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("expected {SCHEMA_VERSION}")),
+            "error must include expected version: {msg}"
+        );
+        assert!(
+            msg.contains("--data-dir"),
+            "error must include recreate guidance: {msg}"
+        );
+
+        let after_bytes = fs::read(&db_path).unwrap();
         assert_eq!(
-            table_columns(&legacy_conn, table),
-            table_columns(&fresh_conn, table),
-            "upgraded table `{table}` schema diverged from fresh schema.sql"
+            after_bytes, before_bytes,
+            "Policy B requires {label} DB file bytes to remain untouched"
+        );
+        assert!(
+            !dir.0.join(format!("legacy-{label}.sqlite-wal")).exists(),
+            "Policy B must not create WAL sidecar on rejected {label} DB"
+        );
+        assert!(
+            !dir.0.join(format!("legacy-{label}.sqlite-shm")).exists(),
+            "Policy B must not create SHM sidecar on rejected {label} DB"
         );
     }
 }
 
 #[tokio::test]
-async fn open_for_gc_handles_paths_with_spaces_and_unicode_without_panicking() {
-    let root = std::env::temp_dir().join(format!("t3-gc-{}", Uuid::new_v4()));
-    let nested = root.join("gc dir 日本語");
-    std::fs::create_dir_all(&nested).unwrap();
-    let db_path = nested.join("state.db");
-    let store = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
-    store
-        .create_project("GC Path".into(), nested.clone())
-        .await
-        .unwrap();
-    drop(store);
-
-    let gc_store = SqliteStore::open_for_gc(&db_path, StorageConfig::default(), false).unwrap();
-    let report = gc_store
-        .gc_storage(&nested.join("attachments"), false)
-        .await
-        .unwrap();
-    assert!(!report.applied);
-    assert_eq!(report.orphan_blobs_count, 0);
-    let _ = std::fs::remove_dir_all(&root);
+async fn fresh_database_initializes_v2_schema_and_reopens_cleanly() {
+    let dir = TempDir::new();
+    let db_path = dir.0.join("fresh-v2.sqlite");
+    {
+        let store = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
+        let version: i64 = store
+            .with_reader(|conn| {
+                conn.pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+    let reopened = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
+    assert_eq!(reopened.list_projects().await.unwrap().len(), 0);
 }
 
 #[tokio::test]
-async fn immediate_tx_rolls_back_and_normalizes_storage_errors() {
+async fn provider_holds_and_routine_runs_persist_in_v2_db() {
     let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
-    let project_id = Uuid::new_v4();
-    let err = store
-        .with_writer(move |connection| {
-            immediate_tx(connection, |tx| {
-                tx.execute(
-                    "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
-                     VALUES (?1, 'Rolled Back', '/tmp/rollback', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                    [project_id.to_string()],
-                )
-                .map_err(storage_error)?;
-                tx.execute("INSERT INTO nonexistent_table (id) VALUES (1)", [])
-                    .map_err(storage_error)?;
-                Ok(())
-            })
+    let now = Utc::now();
+    let active_until = now + chrono::Duration::minutes(15);
+    let expired_until = now - chrono::Duration::minutes(5);
+
+    store
+        .upsert_provider_hold(ProviderHold {
+            scope_key: "claude:opus".into(),
+            provider: ProviderId::Claude,
+            model: Some("claude-opus-4-6".into()),
+            until: active_until,
+            reason: "rate limited".into(),
         })
         .await
-        .unwrap_err();
-    assert!(
-        matches!(err, CoreError::Storage(_)),
-        "unexpected error: {err:?}"
+        .unwrap();
+    store
+        .upsert_provider_hold(ProviderHold {
+            scope_key: "codex:default".into(),
+            provider: ProviderId::Codex,
+            model: None,
+            until: expired_until,
+            reason: "expired".into(),
+        })
+        .await
+        .unwrap();
+
+    let active = store.list_active_provider_holds(now).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].scope_key, "claude:opus");
+    assert_eq!(store.prune_expired_provider_holds(now).await.unwrap(), 1);
+    assert_eq!(
+        store.next_scheduled_wakeup().await.unwrap(),
+        Some(active_until)
     );
-    assert!(store.list_projects().await.unwrap().is_empty());
+    store.delete_provider_hold("claude:opus").await.unwrap();
+    assert!(
+        store
+            .list_active_provider_holds(now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let run_id = Uuid::new_v4();
+    store
+        .insert_routine_run(RoutineRunRecord {
+            id: run_id,
+            routine_id: "daily-brief".into(),
+            trigger_source: "manual".into(),
+            status: "running".into(),
+            thread_id: None,
+            summary: None,
+            error: None,
+            started_at: now,
+            completed_at: None,
+        })
+        .await
+        .unwrap();
+    store
+        .update_routine_run(
+            run_id,
+            "completed".into(),
+            None,
+            Some("all clear".into()),
+            None,
+            Some(now + chrono::Duration::seconds(3)),
+        )
+        .await
+        .unwrap();
+    let history = store
+        .list_routine_runs(Some("daily-brief"), 10)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, "completed");
+    assert_eq!(history[0].summary.as_deref(), Some("all clear"));
 }

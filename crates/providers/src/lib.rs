@@ -2,10 +2,8 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-mod adapter;
 mod catalog;
 mod cli_drivers;
-mod failure_classifier;
 mod freehand;
 mod mock;
 mod parsers;
@@ -13,21 +11,17 @@ mod process;
 mod retry;
 mod watchdog;
 
-pub use adapter::{ApprovalPrompt, CliAdapter, CliDriver};
 pub use catalog::context_window_for;
-pub use cli_drivers::{
-    AntigravityAdapter, AntigravityDriver, ClaudeAdapter, ClaudeDriver, CodexAdapter, CodexDriver,
-    OpenCodeAdapter, OpenCodeDriver,
-};
-pub use failure_classifier::{
-    FailureClass, FailureClassifier, classify_harness_failure, classify_provider_failure,
-    classify_rate_limit, format_delegated_error, format_run_error, format_worker_error,
-};
+pub use cli_drivers::{AntigravityDriver, ClaudeDriver, CodexDriver, OpenCodeDriver};
 pub use freehand::{is_frontier_model, resolve_harness};
 pub use mock::MockDriver;
 #[cfg(unix)]
 pub use process::startup::with_spawn_hook;
-pub use retry::{MAX_CAPACITY_RETRIES, MAX_RETRY_AFTER_SECS, run_turn_with_retry};
+pub use retry::{
+    FailureClass, MAX_CAPACITY_RETRIES, MAX_RETRY_AFTER_SECS, classify_harness_failure,
+    classify_provider_failure, classify_rate_limit, format_delegated_error, format_run_error,
+    format_worker_error, is_hard_rate_limit, is_quota_exhausted, run_turn_with_retry,
+};
 pub use watchdog::worker_turn_limits;
 
 use std::{collections::HashMap, sync::Arc};
@@ -65,7 +59,6 @@ impl ProviderRegistry {
                     Arc::new(OpenCodeDriver::new(cfg.providers.opencode_bin.clone()))
                 }
                 ProviderId::Mock => Arc::new(MockDriver::new()),
-                _ => continue,
             };
             registry.register(driver);
         }

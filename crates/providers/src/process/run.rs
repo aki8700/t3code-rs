@@ -1,106 +1,69 @@
-use super::{
-    ActiveProcess, ActiveRunMap, ControlRequests, Input,
-    lifecycle::{GroupCleanup, RunGuard, already_reaped, configured_idle_timeout, wait_for_exit},
-    startup,
-    stream::{
-        ReadOutcome, StreamReadContext, exit_message, process_error, process_start_time,
-        read_events, read_tail_watching_limit, redact_stderr, write_input,
-    },
-};
-use crate::{parsers::provider_error, retry::TOOL_FAILURE_LOOP_ERROR_CODE};
-use serde_json::json;
-use std::{
-    process::Stdio,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use t3_core::{
-    protocol::StreamEvent,
-    traits::{CoreError, CoreResult},
-    types::{HarnessKind, ProviderId, TurnItemKind},
-};
-#[cfg(unix)]
-use tokio::sync::watch;
-use tokio::{
-    process::Command,
-    sync::{mpsc, oneshot},
-};
-use uuid::Uuid;
+use super::*;
 
-pub(crate) struct TurnProcessConfig<'a> {
-    pub(crate) provider: ProviderId,
-    pub(crate) cmd: Command,
-    pub(crate) input: Input,
-    pub(crate) secret: Option<&'a str>,
-    pub(crate) tool_profile: t3_core::McpToolProfile,
-    pub(crate) harness_kind: HarnessKind,
-    pub(crate) idle_timeout: Duration,
-}
-
-impl<'a> TurnProcessConfig<'a> {
-    pub(crate) fn new(
-        provider: ProviderId,
-        cmd: Command,
-        input: Input,
-        secret: Option<&'a str>,
-        tool_profile: t3_core::McpToolProfile,
-    ) -> Self {
-        Self {
-            provider,
-            cmd,
-            input,
-            secret,
-            tool_profile,
-            harness_kind: HarnessKind::Standard,
-            idle_timeout: configured_idle_timeout(),
-        }
-    }
-
-    pub(crate) fn with_harness_kind(mut self, harness_kind: HarnessKind) -> Self {
-        self.harness_kind = harness_kind;
-        self
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_turn_with_profile(
     active: &ActiveRunMap,
     run_id: Uuid,
-    config: TurnProcessConfig<'_>,
+    provider: ProviderId,
+    cmd: Command,
+    input: Input,
+    secret: Option<&str>,
+    tool_profile: t3_core::McpToolProfile,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> CoreResult<()> {
-    run_turn_inner(active, run_id, config, tx).await
+    run_turn_inner(
+        active,
+        run_id,
+        provider,
+        cmd,
+        input,
+        secret,
+        tool_profile,
+        tx,
+        configured_idle_timeout(),
+    )
+    .await
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(super) async fn run_turn_with_idle_timeout(
     active: &ActiveRunMap,
     run_id: Uuid,
-    mut config: TurnProcessConfig<'_>,
+    provider: ProviderId,
+    cmd: Command,
+    input: Input,
+    secret: Option<&str>,
     tx: mpsc::UnboundedSender<StreamEvent>,
     idle_timeout: Duration,
 ) -> CoreResult<()> {
-    config.idle_timeout = idle_timeout;
-    run_turn_inner(active, run_id, config, tx).await
+    run_turn_inner(
+        active,
+        run_id,
+        provider,
+        cmd,
+        input,
+        secret,
+        t3_core::McpToolProfile::Orchestrator,
+        tx,
+        idle_timeout,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_turn_inner(
     active: &ActiveRunMap,
     run_id: Uuid,
-    config: TurnProcessConfig<'_>,
+    provider: ProviderId,
+    mut cmd: Command,
+    input: Input,
+    secret: Option<&str>,
+    tool_profile: t3_core::McpToolProfile,
     tx: mpsc::UnboundedSender<StreamEvent>,
+    idle_timeout: Duration,
 ) -> CoreResult<()> {
-    let TurnProcessConfig {
-        provider,
-        mut cmd,
-        input,
-        secret,
-        tool_profile,
-        harness_kind,
-        idle_timeout,
-    } = config;
     cmd.stdin(if matches!(input, Input::None) {
         Stdio::null()
     } else {
@@ -256,7 +219,7 @@ async fn run_turn_inner(
                     stop_process: reader_stop_tx,
                     idle_timeout,
                     tool_profile,
-                    harness_kind,
+                    harness_kind: t3_core::HarnessKind::Standard,
                 },
             ),
             read_tail_watching_limit(

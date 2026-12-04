@@ -1,107 +1,151 @@
 use crate::{
-    adapter::{CliAdapter, CliDriver},
     catalog,
-    process::Input,
+    process::{self, ActiveRunMap, Input},
 };
+use async_trait::async_trait;
 use serde_json::json;
 use std::path::PathBuf;
 use t3_core::{
-    traits::{PromptPayload, TurnRequest},
+    protocol::StreamEvent,
+    traits::{CoreError, CoreResult, ProviderDriver, TurnRequest},
     types::{
-        Attachment, InteractionMode, McpInjectionSpec, McpToolProfile, ProviderId, RuntimeMode,
+        Attachment, InteractionMode, McpInjectionSpec, McpToolProfile, PendingResponse,
+        ProviderHealth, ProviderId, RuntimeMode,
     },
 };
-use tokio::process::Command;
+use tokio::{process::Command, sync::mpsc};
+use uuid::Uuid;
 
-#[derive(Clone, Default)]
-pub struct ClaudeAdapter;
+#[derive(Clone)]
+struct Cli {
+    bin: PathBuf,
+    active: ActiveRunMap,
+}
 
-impl CliAdapter for ClaudeAdapter {
-    fn provider_id(&self) -> ProviderId {
-        ProviderId::Claude
+impl Cli {
+    fn new(bin: PathBuf) -> Self {
+        Self {
+            bin,
+            active: ActiveRunMap::default(),
+        }
     }
 
-    fn build_command(&self, cmd: &mut Command, req: &TurnRequest) -> Input {
-        claude_args(cmd, req)
+    fn command(&self) -> Command {
+        process::command(&self.bin)
+    }
+
+    async fn health(&self, provider: ProviderId) -> ProviderHealth {
+        let version = process::version(self.command()).await;
+        ProviderHealth {
+            provider: provider.clone(),
+            available: version.is_ok(),
+            binary_path: Some(self.bin.clone()),
+            version: version
+                .as_ref()
+                .ok()
+                .filter(|value| !value.is_empty())
+                .cloned(),
+            models: catalog::default_models(provider),
+            error: version.err(),
+        }
+    }
+
+    async fn run(
+        &self,
+        provider: ProviderId,
+        mut req: TurnRequest,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+        build: impl FnOnce(&mut Command, &TurnRequest) -> Input,
+    ) -> CoreResult<()> {
+        req.workspace_dir = std::path::absolute(&req.workspace_dir)
+            .map_err(|err| CoreError::InvalidArgument(format!("CLI workspace: {err}")))?;
+        let mut cmd = self.command();
+        cmd.current_dir(&req.workspace_dir);
+        let input = build(&mut cmd, &req);
+        let secret = req
+            .mcp_injection
+            .as_ref()
+            .map(|spec| spec.internal_token.as_str());
+        let tool_profile = req
+            .mcp_injection
+            .as_ref()
+            .map(|spec| spec.tool_profile)
+            .unwrap_or_default();
+        process::run_turn_with_profile(
+            &self.active,
+            req.run_id,
+            provider,
+            cmd,
+            input,
+            secret,
+            tool_profile,
+            tx,
+        )
+        .await
     }
 }
 
-#[derive(Clone, Default)]
-pub struct CodexAdapter;
+macro_rules! cli_driver {
+    ($name:ident, $provider:ident, $build:ident, $supports_mcp:expr) => {
+        #[doc = concat!("Local CLI driver for ", stringify!($provider), ".")]
+        #[derive(Clone)]
+        pub struct $name(Cli);
 
-impl CliAdapter for CodexAdapter {
-    fn provider_id(&self) -> ProviderId {
-        ProviderId::Codex
-    }
+        impl $name {
+            pub fn new(binary: impl Into<PathBuf>) -> Self {
+                Self(Cli::new(binary.into()))
+            }
+        }
 
-    fn build_command(&self, cmd: &mut Command, req: &TurnRequest) -> Input {
-        codex_args(cmd, req)
-    }
+        #[async_trait]
+        impl ProviderDriver for $name {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::$provider
+            }
+
+            fn supports_mcp(&self) -> bool {
+                $supports_mcp
+            }
+
+            async fn health_check(&self) -> ProviderHealth {
+                self.0.health(self.provider_id()).await
+            }
+
+            async fn run_turn(
+                &self,
+                req: TurnRequest,
+                tx: mpsc::UnboundedSender<StreamEvent>,
+            ) -> CoreResult<()> {
+                self.0.run(self.provider_id(), req, tx, $build).await
+            }
+
+            async fn send_steer(&self, run_id: Uuid, message: String) -> CoreResult<bool> {
+                Ok(process::send_steer(&self.0.active, run_id, message))
+            }
+
+            async fn respond_request(
+                &self,
+                run_id: Uuid,
+                resp: PendingResponse,
+            ) -> CoreResult<bool> {
+                Ok(process::send_control_response(
+                    &self.0.active,
+                    run_id,
+                    &resp,
+                ))
+            }
+
+            async fn interrupt(&self, run_id: Uuid) -> CoreResult<()> {
+                process::interrupt(&self.0.active, run_id).await
+            }
+        }
+    };
 }
 
-#[derive(Clone, Default)]
-pub struct OpenCodeAdapter;
-
-impl CliAdapter for OpenCodeAdapter {
-    fn provider_id(&self) -> ProviderId {
-        ProviderId::OpenCode
-    }
-
-    fn build_command(&self, cmd: &mut Command, req: &TurnRequest) -> Input {
-        opencode_args(cmd, req)
-    }
-}
-
-/// Local CLI driver for Claude.
-pub type ClaudeDriver = CliDriver<ClaudeAdapter>;
-/// Local CLI driver for Codex.
-pub type CodexDriver = CliDriver<CodexAdapter>;
-/// Local CLI driver for OpenCode.
-pub type OpenCodeDriver = CliDriver<OpenCodeAdapter>;
-
-impl ClaudeDriver {
-    pub fn new(binary: impl Into<PathBuf>) -> Self {
-        Self::with_adapter(binary, ClaudeAdapter)
-    }
-}
-
-impl CodexDriver {
-    pub fn new(binary: impl Into<PathBuf>) -> Self {
-        Self::with_adapter(binary, CodexAdapter)
-    }
-}
-
-impl OpenCodeDriver {
-    pub fn new(binary: impl Into<PathBuf>) -> Self {
-        Self::with_adapter(binary, OpenCodeAdapter)
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct AntigravityAdapter;
-
-impl CliAdapter for AntigravityAdapter {
-    fn provider_id(&self) -> ProviderId {
-        ProviderId::Antigravity
-    }
-
-    fn supports_mcp(&self) -> bool {
-        false
-    }
-
-    fn build_command(&self, cmd: &mut Command, req: &TurnRequest) -> Input {
-        antigravity_args(cmd, req)
-    }
-}
-
-/// Local CLI driver for Antigravity.
-pub type AntigravityDriver = CliDriver<AntigravityAdapter>;
-
-impl AntigravityDriver {
-    pub fn new(binary: impl Into<PathBuf>) -> Self {
-        Self::with_adapter(binary, AntigravityAdapter)
-    }
-}
+cli_driver!(ClaudeDriver, Claude, claude_args, true);
+cli_driver!(CodexDriver, Codex, codex_args, true);
+cli_driver!(OpenCodeDriver, OpenCode, opencode_args, true);
+cli_driver!(AntigravityDriver, Antigravity, antigravity_args, false);
 
 fn stream_json_args(cmd: &mut Command) {
     cmd.args([
@@ -165,20 +209,28 @@ fn claude_args(cmd: &mut Command, req: &TurnRequest) -> Input {
                 "env": { "T3_MCP_TOKEN": "${T3_MCP_TOKEN}" },
             }),
         );
+        if should_inject_swiftcua(req, spec)
+            && let Some(cua_bin) = &spec.cua_binary_path
+        {
+            servers.insert(
+                "swiftcua".into(),
+                json!({
+                    "command": cua_bin.to_string_lossy(),
+                    "args": ["mcp"],
+                }),
+            );
+        }
         cmd.arg("--mcp-config")
             .arg(json!({ "mcpServers": servers }).to_string());
     }
-    let content = match &req.prompt {
-        PromptPayload::ClaudeSlash {
-            command,
-            context: Some(context),
-        } if !context.is_empty() || !req.attachments.is_empty() => {
+    let content = match req.prompt.claude_slash_context() {
+        Some(context) if !context.is_empty() || !req.attachments.is_empty() => {
             // Claude resolves the slash invocation from the last text block. Earlier blocks
             // remain user context and stay outside the command's arguments.
             let context = prompt_with_paths(context, &req.attachments, false);
             json!([
                 {"type": "text", "text": context.trim_start()},
-                {"type": "text", "text": command}
+                {"type": "text", "text": req.prompt.as_str()}
             ])
         }
         _ => json!(prompt_with_paths(
@@ -188,6 +240,13 @@ fn claude_args(cmd: &mut Command, req: &TurnRequest) -> Input {
         )),
     };
     Input::StreamJson(content)
+}
+
+fn should_inject_swiftcua(req: &TurnRequest, spec: &McpInjectionSpec) -> bool {
+    spec.computer_use_enabled
+        && spec.cua_binary_path.is_some()
+        && req.interaction_mode != InteractionMode::Plan
+        && spec.tool_profile != McpToolProfile::Worker
 }
 
 /// Internal tools that run without a prompt when approvals are relayed. The server caps
@@ -243,6 +302,19 @@ fn codex_args(cmd: &mut Command, req: &TurnRequest) -> Input {
             "-c",
             r#"mcp_servers.t3rs.env_vars=["T3_MCP_TOKEN"]"#,
         ]);
+        if should_inject_swiftcua(req, spec)
+            && let Some(cua_bin) = &spec.cua_binary_path
+        {
+            cmd.args([
+                "-c",
+                &format!(
+                    "mcp_servers.swiftcua.command={}",
+                    json!(cua_bin.to_string_lossy())
+                ),
+                "-c",
+                r#"mcp_servers.swiftcua.args=["mcp"]"#,
+            ]);
+        }
     }
     cmd.arg("-");
     Input::Text(prompt_with_paths(
@@ -299,6 +371,17 @@ fn opencode_args(cmd: &mut Command, req: &TurnRequest) -> Input {
                 },
             }),
         );
+        if should_inject_swiftcua(req, spec)
+            && let Some(cua_bin) = &spec.cua_binary_path
+        {
+            mcp.insert(
+                "swiftcua".into(),
+                json!({
+                    "type": "local",
+                    "command": [cua_bin.to_string_lossy(), "mcp"],
+                }),
+            );
+        }
         cmd.env("OPENCODE_CONFIG_CONTENT", json!({ "mcp": mcp }).to_string());
     }
     cmd.args(["--", req.prompt.as_str()]);
@@ -388,8 +471,6 @@ fn prompt_with_paths(prompt: &str, attachments: &[Attachment], omit_images: bool
 mod tests {
     use super::*;
     use crate::test_request;
-    use t3_core::traits::ProviderDriver;
-    use uuid::Uuid;
 
     fn request(provider: ProviderId) -> TurnRequest {
         let mut req = test_request(provider);
@@ -567,7 +648,7 @@ mod tests {
     async fn claude_stream_args_resume_permissions_and_inline_mcp() {
         let mut req = request(ProviderId::Claude);
         req.runtime_mode = RuntimeMode::AutoAcceptEdits;
-        let mut cmd = ClaudeDriver::new("claude").command();
+        let mut cmd = ClaudeDriver::new("claude").0.command();
         let Input::StreamJson(prompt) = claude_args(&mut cmd, &req) else {
             panic!("expected NDJSON input")
         };
@@ -622,31 +703,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_slash_payload_keeps_context_and_command_in_separate_blocks() {
-        let mut req = test_request(ProviderId::Claude);
-        req.prompt = PromptPayload::claude_slash(
-            "/pstack:how",
-            Some("Project instructions:\nKeep it concise.".into()),
-        );
-        let mut cmd = ClaudeDriver::new("claude").command();
-        let Input::StreamJson(content) = claude_args(&mut cmd, &req) else {
-            panic!("expected NDJSON input")
-        };
-        assert_eq!(
-            content,
-            json!([
-                {"type": "text", "text": "Project instructions:\nKeep it concise."},
-                {"type": "text", "text": "/pstack:how"}
-            ])
-        );
-    }
-
-    #[tokio::test]
     async fn claude_plan_takes_precedence_over_full_access() {
         let mut req = test_request(ProviderId::Claude);
         req.runtime_mode = RuntimeMode::FullAccess;
         req.interaction_mode = InteractionMode::Plan;
-        let mut cmd = ClaudeDriver::new("claude").command();
+        let mut cmd = ClaudeDriver::new("claude").0.command();
         claude_args(&mut cmd, &req);
         assert_eq!(&args(&cmd)[9..], ["--permission-mode", "plan"]);
     }
@@ -702,7 +763,7 @@ mod tests {
                 if !injected {
                     req.mcp_injection = None;
                 }
-                let mut cmd = ClaudeDriver::new("claude").command();
+                let mut cmd = ClaudeDriver::new("claude").0.command();
                 claude_args(&mut cmd, &req);
                 let args = args(&cmd);
                 let start = args
@@ -747,7 +808,7 @@ mod tests {
     async fn codex_resume_effort_images_and_mcp_overrides() {
         let mut req = request(ProviderId::Codex);
         req.runtime_mode = RuntimeMode::FullAccess;
-        let mut cmd = CodexDriver::new("codex").command();
+        let mut cmd = CodexDriver::new("codex").0.command();
         let Input::Text(prompt) = codex_args(&mut cmd, &req) else {
             panic!("expected plain text input")
         };
@@ -816,7 +877,7 @@ mod tests {
                 req.runtime_mode = runtime;
                 req.interaction_mode = interaction;
 
-                let mut cmd = CodexDriver::new("codex").command();
+                let mut cmd = CodexDriver::new("codex").0.command();
                 codex_args(&mut cmd, &req);
                 let codex = args(&cmd);
                 let permissions: Vec<_> = codex
@@ -844,7 +905,7 @@ mod tests {
                     assert_eq!(&codex[..4], ["exec", "-s", "read-only", "resume"]);
                 }
 
-                let mut cmd = OpenCodeDriver::new("opencode").command();
+                let mut cmd = OpenCodeDriver::new("opencode").0.command();
                 opencode_args(&mut cmd, &req);
                 assert_eq!(
                     args(&cmd).iter().any(|arg| arg == "--auto"),
@@ -861,7 +922,7 @@ mod tests {
         req.runtime_mode = RuntimeMode::AutoAcceptEdits;
         req.model_selection.agent = Some("build".into());
         req.prompt = "--version and literal text".into();
-        let mut cmd = OpenCodeDriver::new("opencode").command();
+        let mut cmd = OpenCodeDriver::new("opencode").0.command();
         assert!(matches!(opencode_args(&mut cmd, &req), Input::None));
         assert_eq!(
             args(&cmd),
@@ -903,7 +964,7 @@ mod tests {
     #[tokio::test]
     async fn opencode_injects_mcp_via_env_without_embedding_secret() {
         let req = request(ProviderId::OpenCode);
-        let mut cmd = OpenCodeDriver::new("opencode").command();
+        let mut cmd = OpenCodeDriver::new("opencode").0.command();
         assert!(matches!(opencode_args(&mut cmd, &req), Input::None));
 
         assert!(args(&cmd).iter().all(|arg| !arg.contains("fixture-token")));
@@ -944,7 +1005,7 @@ mod tests {
         );
 
         let plain_req = test_request(ProviderId::OpenCode);
-        let mut plain_cmd = OpenCodeDriver::new("opencode").command();
+        let mut plain_cmd = OpenCodeDriver::new("opencode").0.command();
         opencode_args(&mut plain_cmd, &plain_req);
         assert!(
             plain_cmd
@@ -962,11 +1023,12 @@ mod tests {
 
     #[tokio::test]
     async fn every_provider_command_disables_telemetry() {
-        for command in [
-            ClaudeDriver::new("claude").command(),
-            CodexDriver::new("codex").command(),
-            OpenCodeDriver::new("opencode").command(),
+        for cli in [
+            ClaudeDriver::new("claude").0,
+            CodexDriver::new("codex").0,
+            OpenCodeDriver::new("opencode").0,
         ] {
+            let command = cli.command();
             for key in [
                 "DO_NOT_TRACK",
                 "DISABLE_TELEMETRY",
@@ -983,16 +1045,77 @@ mod tests {
     }
 
     #[test]
-    fn swiftcua_mcp_is_never_injected_into_llm_clis() {
-        for (interaction_mode, profile, computer_use_enabled) in [
-            (
-                InteractionMode::Default,
-                McpToolProfile::Orchestrator,
-                false,
-            ),
-            (InteractionMode::Default, McpToolProfile::Orchestrator, true),
-            (InteractionMode::Plan, McpToolProfile::Orchestrator, true),
-            (InteractionMode::Default, McpToolProfile::Worker, true),
+    fn swiftcua_mcp_is_injected_when_cua_binary_path_is_set() {
+        let mut req = request(ProviderId::Claude);
+        let spec = req.mcp_injection.as_mut().unwrap();
+        spec.cua_binary_path = Some(PathBuf::from(
+            "/Applications/SwiftCUA.app/Contents/MacOS/cua",
+        ));
+        // Without explicit per-thread opt-in, SwiftCUA must stay omitted even when binary is set.
+        let mut default_cmd = Command::new("claude");
+        claude_args(&mut default_cmd, &req);
+        let default_args = args(&default_cmd);
+        let idx = default_args
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .unwrap();
+        let default_mcp: serde_json::Value = serde_json::from_str(&default_args[idx + 1]).unwrap();
+        assert!(default_mcp["mcpServers"].get("swiftcua").is_none());
+
+        req.mcp_injection.as_mut().unwrap().computer_use_enabled = true;
+
+        let mut claude_cmd = Command::new("claude");
+        claude_args(&mut claude_cmd, &req);
+        let claude_args_vec = args(&claude_cmd);
+        let idx = claude_args_vec
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .unwrap();
+        let mcp: serde_json::Value = serde_json::from_str(&claude_args_vec[idx + 1]).unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["swiftcua"],
+            json!({
+                "command": "/Applications/SwiftCUA.app/Contents/MacOS/cua",
+                "args": ["mcp"],
+            })
+        );
+
+        let mut codex_cmd = Command::new("codex");
+        codex_args(&mut codex_cmd, &req);
+        let codex_args_vec = args(&codex_cmd);
+        assert!(
+            codex_args_vec.contains(
+                &r#"mcp_servers.swiftcua.command="/Applications/SwiftCUA.app/Contents/MacOS/cua""#
+                    .to_owned()
+            )
+        );
+        assert!(codex_args_vec.contains(&r#"mcp_servers.swiftcua.args=["mcp"]"#.to_owned()));
+
+        let mut opencode_cmd = Command::new("opencode");
+        opencode_args(&mut opencode_cmd, &req);
+        let oc_env = opencode_cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "OPENCODE_CONFIG_CONTENT")
+            .and_then(|(_, v)| v)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let oc_json: serde_json::Value = serde_json::from_str(&oc_env).unwrap();
+        assert_eq!(
+            oc_json["mcp"]["swiftcua"],
+            json!({
+                "type": "local",
+                "command": ["/Applications/SwiftCUA.app/Contents/MacOS/cua", "mcp"],
+            })
+        );
+    }
+
+    #[test]
+    fn swiftcua_mcp_is_omitted_in_plan_mode_and_worker_profile() {
+        for (interaction_mode, profile) in [
+            (InteractionMode::Plan, McpToolProfile::Orchestrator),
+            (InteractionMode::Default, McpToolProfile::Worker),
         ] {
             let mut req = request(ProviderId::Claude);
             req.interaction_mode = interaction_mode;
@@ -1000,7 +1123,7 @@ mod tests {
             spec.cua_binary_path = Some(PathBuf::from(
                 "/Applications/SwiftCUA.app/Contents/MacOS/cua",
             ));
-            spec.computer_use_enabled = computer_use_enabled;
+            spec.computer_use_enabled = true;
             spec.tool_profile = profile;
 
             let mut claude_cmd = Command::new("claude");

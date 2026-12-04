@@ -1,21 +1,4 @@
-use super::{
-    ActiveRunMap, DEFAULT_IDLE_STDOUT_TIMEOUT, IDLE_TIMEOUT_ENV, MAX_IDLE_TIMEOUT_SECS,
-    MIN_IDLE_TIMEOUT_SECS, StdinMsg, stream::process_error,
-};
-use serde_json::json;
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use t3_core::{traits::CoreResult, types::PendingResponse};
-#[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
-use uuid::Uuid;
+use super::*;
 
 pub(super) struct RunGuard<'a> {
     pub(super) active: &'a ActiveRunMap,
@@ -110,12 +93,13 @@ pub(super) fn classify_group_signal_error(
 #[cfg(unix)]
 pub(super) fn signal_group(pid: u32, signal: i32) -> io::Result<()> {
     let pid = checked_pid(pid)?;
-    // SAFETY: pre_exec puts the child in its own group and the leader is still unreaped.
     #[expect(
         unsafe_code,
-        reason = "signals isolated child process group via libc::kill"
+        reason = "pre_exec puts the child in its own group and the leader is still unreaped"
     )]
-    if unsafe { libc::kill(-pid, signal) } == 0 {
+    // SAFETY: pre_exec puts the child in its own group and the leader is still unreaped.
+    let kill_result = unsafe { libc::kill(-pid, signal) };
+    if kill_result == 0 {
         return Ok(());
     }
     classify_group_signal_error(pid, signal, io::Error::last_os_error())
@@ -134,13 +118,16 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
     let pid = checked_pid(pid)?;
     loop {
         let exited_already = {
+            #[expect(
+                unsafe_code,
+                reason = "waitid writes into siginfo while WNOWAIT preserves the PID until group cleanup"
+            )]
             // SAFETY: waitid writes into siginfo. WNOWAIT preserves the PID until
             // cleanup has signaled the group and explicitly reaped its leader.
-            #[expect(unsafe_code, reason = "zero-initialized siginfo_t for waitid")]
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
             #[expect(
                 unsafe_code,
-                reason = "waitid(WNOWAIT) inspects child exit without reaping"
+                reason = "waitid probes child exit status without reaping"
             )]
             let result = unsafe {
                 libc::waitid(
@@ -157,8 +144,11 @@ pub(super) async fn wait_for_exit(pid: u32) -> io::Result<()> {
                 }
                 return Err(error);
             }
+            #[expect(
+                unsafe_code,
+                reason = "waitid supplied SIGCHLD information or left the struct zeroed"
+            )]
             // SAFETY: waitid supplied SIGCHLD information or left the struct zeroed.
-            #[expect(unsafe_code, reason = "reads si_pid from initialized siginfo_t")]
             unsafe {
                 info.si_pid() != 0
             }
@@ -270,6 +260,8 @@ pub(super) fn parse_idle_timeout(val: Option<&str>) -> Duration {
 }
 
 pub(super) fn configured_idle_timeout() -> Duration {
-    let raw = std::env::var(IDLE_TIMEOUT_ENV).ok();
+    let raw = std::env::var(IDLE_TIMEOUT_ENV)
+        .ok()
+        .or_else(|| std::env::var(LEGACY_IDLE_STDOUT_TIMEOUT_ENV).ok());
     parse_idle_timeout(raw.as_deref())
 }

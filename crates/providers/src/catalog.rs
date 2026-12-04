@@ -88,7 +88,6 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
             (ORCHESTRATOR_HYDROGEN, Tier2Review),
         ],
         Mock => &[("mock-fast", Tier0FreeLocal)],
-        _ => &[],
     };
     entries
         .iter()
@@ -144,7 +143,6 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
         ProviderId::GeminiApp => 0, // The app does not expose a context limit.
         ProviderId::Antigravity => 512_000,
         ProviderId::Mock => 200_000,
-        _ => 0,
     }
 }
 
@@ -158,7 +156,6 @@ fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
             (variant.effort_levels, variant.default_effort, variant.label)
         }),
         ProviderId::Mock => (&[], None, id),
-        _ => (&[], None, id),
     };
     ModelSpec {
         provider: provider.clone(),

@@ -2,6 +2,7 @@ mod execute;
 mod locks;
 mod queue;
 mod quota_resume;
+pub(crate) mod scheduler;
 mod settle;
 mod start;
 mod state;
@@ -67,6 +68,7 @@ pub(crate) struct Coordinator {
     tokens: McpTokens,
     limits: Arc<crate::limits::UsageLimitsCache>,
     pub(crate) holds: ProviderHolds,
+    pub(crate) scheduler: scheduler::WakeScheduler,
     quota_timers: quota_resume::Timers,
     user_runs: StdMutex<HashSet<Uuid>>,
     queued_tickets: StdMutex<HashMap<Uuid, watch::Sender<bool>>>,
@@ -254,6 +256,7 @@ impl RunCoordinator {
             providers,
             cfg,
             settings,
+            scheduler: scheduler::WakeScheduler::new(store.clone()),
             store,
             injection,
             tokens,
@@ -277,7 +280,32 @@ impl RunCoordinator {
         }))
     }
 
-    /// Points the pre-resume session check and the Codex usage reads at another home directory.
+    /// Spawns the unified wake scheduler, skipping threads with pending orphan cleanup.
+    pub(crate) fn spawn_wake_scheduler(&self) -> tokio::task::JoinHandle<()> {
+        let coord = self.clone();
+        self.0.scheduler.clone().spawn(move |tick| {
+            let coord = coord.clone();
+            async move {
+                let pending_orphans: HashSet<Uuid> = coord
+                    .0
+                    .store
+                    .threads_with_pending_orphan_processes()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                if tick.expired_holds > 0 {
+                    let _ = coord.resume_queued_runs_excluding(&pending_orphans).await;
+                }
+                for thread_id in tick.due_threads {
+                    if !pending_orphans.contains(&thread_id) {
+                        let _ = coord.dispatch_next_queued(thread_id).await;
+                    }
+                }
+            }
+        })
+    }
+
     pub fn set_session_home(&self, home: Option<std::path::PathBuf>) {
         *self
             .0
@@ -518,16 +546,8 @@ mod output_tail_tests {
         .expect("verify shell should run");
         let tail = redact_and_tail(&out.stdout, 4_000);
         let summary = crate::verify::summarize_failure("verify", Some(1), false, &tail);
-        let prompt = crate::verify::build_fix_prompt(&crate::verify::FixPromptContext {
-            command: "verify",
-            exit_code: Some(1),
-            timed_out: false,
-            summary: &summary,
-            redacted_tail: &tail,
-            next_attempt: 1,
-            max_attempts: 3,
-            dead_ends: &[],
-        });
+        let prompt =
+            crate::verify::build_fix_prompt("verify", Some(1), false, &summary, &tail, 1, 3, &[]);
 
         assert!(prompt.contains("VERIFY_FINAL_LINE_MARKER"));
         assert!(summary.contains("VERIFY_FINAL_LINE_MARKER"));
@@ -549,17 +569,5 @@ mod output_tail_tests {
         assert!(deduper.should_emit(t1, ThreadStatus::Idle));
         assert!(!deduper.should_emit(t1, ThreadStatus::Idle));
         assert!(deduper.should_emit(t1, ThreadStatus::Running));
-    }
-
-    #[test]
-    fn freehand_skips_mcp_on_non_swarm_and_skips_verify_loop() {
-        assert!(!should_inject_mcp(true, HarnessKind::Freehand, false));
-        assert!(should_inject_mcp(true, HarnessKind::Freehand, true));
-        assert!(should_inject_mcp(true, HarnessKind::Standard, false));
-        assert!(should_inject_mcp(true, HarnessKind::Standard, true));
-        assert!(!should_inject_mcp(false, HarnessKind::Standard, true));
-
-        assert!(!should_run_verify_loop(HarnessKind::Freehand));
-        assert!(should_run_verify_loop(HarnessKind::Standard));
     }
 }

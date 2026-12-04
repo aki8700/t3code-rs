@@ -174,13 +174,10 @@ printf '"}\n'
     run_turn_with_idle_timeout(
         &ActiveRunMap::default(),
         Uuid::new_v4(),
-        TurnProcessConfig::new(
-            ProviderId::Claude,
-            command(&fixture.binary()),
-            Input::None,
-            None,
-            t3_core::McpToolProfile::Orchestrator,
-        ),
+        ProviderId::Claude,
+        command(&fixture.binary()),
+        Input::None,
+        None,
         tx,
         Duration::from_millis(600),
     )
@@ -233,13 +230,10 @@ printf '%s\n' '{"type":"result","result":"ok"}'
         run_turn_with_idle_timeout(
             &running,
             run_id,
-            TurnProcessConfig::new(
-                ProviderId::Claude,
-                command(&binary),
-                Input::StreamJson(json!("write a")),
-                None,
-                t3_core::McpToolProfile::Orchestrator,
-            ),
+            ProviderId::Claude,
+            command(&binary),
+            Input::StreamJson(json!("write a")),
+            None,
             tx,
             Duration::from_millis(800),
         )

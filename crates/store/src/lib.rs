@@ -25,50 +25,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use t3_core::{
     Attachment, ContextHandoff, CoreError, CoreResult, DbStats, FinishRunOutcome, InteractionMode,
-    ModelSelection, NewTurnItem, Project, ProviderId, Run, RunStatus, RuntimeMode, SearchHit,
-    StorageConfig, Store, Thread, ThreadStatus, TurnItem,
+    ModelSelection, NewTurnItem, Project, ProviderHold, ProviderId, RoutineRunRecord, Run,
+    RunStatus, RunTrigger, RuntimeMode, SearchHit, StorageConfig, Store, Thread, ThreadStatus,
+    TurnItem,
 };
 use uuid::Uuid;
 
-const MIGRATIONS: &[&str] = &[
-    "ALTER TABLE projects ADD COLUMN instructions TEXT",
-    "ALTER TABLE projects ADD COLUMN verify_command TEXT",
-    "ALTER TABLE runs ADD COLUMN cache_read_tokens INTEGER",
-    "ALTER TABLE runs ADD COLUMN cache_creation_tokens INTEGER",
-    "ALTER TABLE runs ADD COLUMN reasoning_tokens INTEGER",
-    "ALTER TABLE runs ADD COLUMN restart_resumes INTEGER NOT NULL DEFAULT 0",
-    "CREATE TABLE IF NOT EXISTS run_orphan_processes (
-        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-        process_group_id INTEGER NOT NULL,
-        start_time TEXT NOT NULL,
-        cleanup_pending INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (run_id, process_group_id, start_time)
-    )",
-    "INSERT OR IGNORE INTO fts_item_rows (item_id, thread_id, fts_rowid)
-        SELECT item_id, thread_id, rowid FROM fts_entries WHERE item_id IS NOT NULL",
-    "ALTER TABLE swarm_messages ADD COLUMN sender_run_id TEXT",
-    "CREATE INDEX IF NOT EXISTS swarm_messages_board_sender_run
-        ON swarm_messages(board_id, sender, sender_run_id)",
-    "CREATE TABLE IF NOT EXISTS swarm_wake_deliveries (
-        thread_id TEXT NOT NULL,
-        run_id TEXT NOT NULL,
-        from_seq INTEGER NOT NULL,
-        to_seq INTEGER NOT NULL,
-        redeliveries INTEGER NOT NULL DEFAULT 0,
-        wake_depth INTEGER NOT NULL DEFAULT 0,
-        mode_ceiling_json TEXT,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (thread_id, run_id, from_seq, to_seq)
-    )",
-    "CREATE INDEX IF NOT EXISTS swarm_wake_deliveries_thread
-        ON swarm_wake_deliveries(thread_id)",
-    "ALTER TABLE swarm_members ADD COLUMN last_sent_roster_session_id TEXT",
-    "ALTER TABLE swarm_members ADD COLUMN last_sent_roster_hash TEXT",
-    "CREATE TABLE IF NOT EXISTS provider_hold_releases (
-        provider TEXT PRIMARY KEY NOT NULL,
-        released_at TEXT NOT NULL
-    )",
-];
+pub const SCHEMA_VERSION: i64 = 2;
 
 const PREVIEW_BYTES: usize = 64 * 1024;
 const READER_COUNT: usize = 4;
@@ -78,7 +41,6 @@ const ORPHAN_BLOBS: &str = "NOT EXISTS (
 )";
 
 mod gc;
-mod history;
 mod items;
 mod prune;
 mod queries;
@@ -91,26 +53,21 @@ mod swarm;
 mod tests;
 
 pub use gc::{DaemonLock, GcReport, acquire_daemon_lock};
-pub use history::ImportHistoryReport;
 pub use queries::{
     LocalRunRecord, LocalRunTokens, StoredThreadContext, TestWriteBlocker, ThreadItemBreakdown,
     corrupt_test_thread_and_run_status, count_held_until_notices_for_run,
     count_swarm_messages_for_run, count_swarm_messages_without_run_matching,
-    count_system_swarm_notices_for_run, drop_provider_hold_releases_table,
-    has_provider_hold_releases_table, insert_test_rate_limited_run, list_run_statuses_and_starts,
-    orchestration_stats, read_local_runs, set_legacy_antigravity_records,
-    set_thread_provider_session_id,
+    count_system_swarm_notices_for_run, insert_test_rate_limited_run, list_run_statuses_and_starts,
+    orchestration_stats, read_local_runs, set_thread_provider_session_id,
 };
 pub use queue::{
     FinishRunParams, FinishedRunOutcome, FollowupRunParams, QueuedRun, QueuedRunInput,
     VerifyDeadEnd,
 };
 pub use recovery::{INTERRUPTED_BY_RESTART, OrphanProcess, RecoveredRuns};
-pub use swarm::SwarmWakeDeliveryRow;
 
 #[cfg(unix)]
 use gc::lock_directory;
-use gc::open_gc_read_only;
 use items::*;
 use rows::*;
 
@@ -195,9 +152,54 @@ impl Drop for WalCheckpoint {
     }
 }
 
+fn schema_mismatch_error(db_path: Option<&Path>, found: i64) -> CoreError {
+    let location = db_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| ":memory:".to_owned());
+    CoreError::Storage(format!(
+        "database schema generation mismatch at {location}: found user_version={found}, \
+         expected {SCHEMA_VERSION}. The existing database was left untouched. \
+         Move/rename it or specify a new --data-dir to start with a fresh database."
+    ))
+}
+
+fn inspect_existing_schema_version(db_path: &Path) -> CoreResult<()> {
+    let meta = match fs::metadata(db_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(storage_error(err)),
+    };
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    let ro = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(storage_error)?;
+    let found: i64 = ro
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(storage_error)?;
+    let user_tables: i64 = ro
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if found == SCHEMA_VERSION || (found == 0 && user_tables == 0) {
+        Ok(())
+    } else {
+        Err(schema_mismatch_error(Some(db_path), found))
+    }
+}
+
 impl SqliteStore {
     pub fn open(db_path: impl AsRef<Path>, storage_cfg: StorageConfig) -> CoreResult<Self> {
         let db_path = std::path::absolute(db_path.as_ref()).map_err(storage_error)?;
+        // Policy B: inspect existing DB read-only BEFORE acquiring/creating/chmod/WAL
+        // so an incompatible v0/v1/future DB file is left byte-for-byte untouched.
+        inspect_existing_schema_version(&db_path)?;
         #[cfg(unix)]
         let storage_lock = {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -255,21 +257,29 @@ impl SqliteStore {
             )
             .map_err(storage_error)?;
         immediate_tx(&mut connection, |transaction| {
-            transaction
-                .execute_batch(include_str!("schema.sql"))
+            let found: i64 = transaction
+                .pragma_query_value(None, "user_version", |row| row.get(0))
                 .map_err(storage_error)?;
-            for migration in MIGRATIONS {
-                if let Err(error) = transaction.execute_batch(migration)
-                    && !matches!(
-                        &error,
-                        rusqlite::Error::SqliteFailure(_, Some(message))
-                            if message.to_ascii_lowercase().contains("duplicate column name")
-                    )
-                {
-                    return Err(storage_error(error));
-                }
+            let user_tables: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if found == SCHEMA_VERSION {
+                return Ok(());
             }
-            Ok(())
+            if found == 0 && user_tables == 0 {
+                transaction
+                    .execute_batch(include_str!("schema.sql"))
+                    .map_err(storage_error)?;
+                transaction
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(storage_error)?;
+                return Ok(());
+            }
+            Err(schema_mismatch_error(db_path, found))
         })?;
         let mut readers = Vec::new();
         let checkpoint = if let Some(path) = db_path {
@@ -362,42 +372,6 @@ impl SqliteStore {
         })
         .await
         .map_err(storage_error)?
-    }
-
-    /// Imports active project titles and workspace roots from a legacy database.
-    pub async fn import_projects_from_t3_sqlite(&self, legacy_db_path: &Path) -> CoreResult<usize> {
-        let legacy_path = legacy_db_path.to_owned();
-        self.with_writer(move |connection| {
-            let legacy = history::open_legacy_source(&legacy_path)?;
-            let projects = query_all(
-                &legacy,
-                "SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL",
-                [],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )?;
-            let inserted = immediate_tx(connection, |transaction| {
-                let mut inserted = 0;
-                for (title, workspace_root) in projects {
-                    inserted += transaction
-                        .execute(
-                            "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
-                             SELECT ?1, ?2, ?3, ?4, ?4
-                             WHERE NOT EXISTS (SELECT 1 FROM projects WHERE workspace_root = ?3)",
-                            params![
-                                Uuid::new_v4().to_string(),
-                                title,
-                                workspace_root,
-                                timestamp(Utc::now())
-                            ],
-                        )
-                        .map_err(storage_error)?;
-                }
-                Ok(inserted)
-            })?;
-            tracing::debug!(inserted, "Imported legacy project metadata");
-            Ok(inserted)
-        })
-        .await
     }
 
     pub async fn update_project(

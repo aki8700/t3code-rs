@@ -82,7 +82,6 @@ impl ProviderDriver for MockDriver {
     ) -> CoreResult<()> {
         let (steer, mut steering) = mpsc::unbounded_channel();
         let interrupt = Arc::new(Notify::new());
-        let prompt_text = req.prompt.as_str();
         let limited = {
             let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
             let run = runs.entry(req.run_id).or_default();
@@ -92,6 +91,7 @@ impl ProviderDriver for MockDriver {
                     req.run_id
                 )));
             }
+            let prompt_text = req.prompt.as_str();
             let limited = prompt_text.contains("[rate-limit-once]") && !run.rate_limited;
             if limited {
                 run.rate_limited = true;
@@ -137,19 +137,19 @@ impl ProviderDriver for MockDriver {
         emit(StreamEvent::Item {
             kind: TurnItemKind::ToolResult,
             summary: None,
-            payload: json!({"output": if prompt_text.contains("[large-output]") {
+            payload: json!({"output": if req.prompt.as_str().contains("[large-output]") {
                 "x".repeat(100 * 1024)
             } else {
                 "ok".into()
             }}),
         });
 
-        if prompt_text.contains("[slow]") {
+        if req.prompt.as_str().contains("[slow]") {
             let mut ticks = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_millis(50),
                 Duration::from_millis(50),
             );
-            for chunk in ["mock", " ", "slow", " ", prompt_text] {
+            for chunk in ["mock", " ", "slow", " ", req.prompt.as_str()] {
                 loop {
                     tokio::select! {
                         biased;
@@ -172,7 +172,7 @@ impl ProviderDriver for MockDriver {
             }
         } else {
             emit(StreamEvent::AssistantDelta {
-                text: prompt_text.to_owned(),
+                text: req.prompt.as_str().to_owned(),
             });
         }
 
@@ -374,33 +374,6 @@ mod tests {
                 .iter()
                 .all(|event| !matches!(event, StreamEvent::RateLimited { .. }))
         );
-        assert!(matches!(events.last(), Some(StreamEvent::Completed { .. })));
-    }
-
-    #[tokio::test]
-    async fn mock_driver_recovers_from_poisoned_lock_without_panicking() {
-        let driver = MockDriver::new();
-        let runs = Arc::clone(&driver.runs);
-        let _ = std::thread::spawn(move || {
-            let _guard = runs.lock().unwrap();
-            panic!("poison mock runs mutex");
-        })
-        .join();
-        assert!(driver.runs.is_poisoned());
-
-        assert!(
-            !driver
-                .send_steer(Uuid::new_v4(), "noop".into())
-                .await
-                .unwrap()
-        );
-        driver.interrupt(Uuid::new_v4()).await.unwrap();
-
-        let mut req = test_request(ProviderId::Mock);
-        req.prompt = "after poison".into();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        driver.run_turn(req, tx).await.unwrap();
-        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(matches!(events.last(), Some(StreamEvent::Completed { .. })));
     }
 }

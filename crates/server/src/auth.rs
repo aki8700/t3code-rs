@@ -619,11 +619,14 @@ mod tests {
         let config = ServerConfig {
             data_dir: temp.0.clone(),
             enabled_providers: vec![ProviderId::Mock],
-            default_model: ModelSelection {
-                provider: ProviderId::Mock,
-                model: "mock".into(),
-                effort: None,
-                agent: None,
+            runtime: t3_core::RuntimeSettings {
+                default_model: ModelSelection {
+                    provider: ProviderId::Mock,
+                    model: "mock".into(),
+                    effort: None,
+                    agent: None,
+                },
+                ..Default::default()
             },
             ..Default::default()
         };

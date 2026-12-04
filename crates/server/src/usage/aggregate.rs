@@ -21,7 +21,7 @@ impl Rollup {
         self.cost += cost;
         self.tokens.add(sample.tokens);
         self.sessions.insert(session);
-        self.requests = self.requests.saturating_add(1);
+        self.requests += 1;
     }
 
     fn totals(&self) -> Totals {
@@ -39,11 +39,10 @@ fn provider_info(provider: ProviderId) -> (&'static str, &'static str, &'static 
     match provider {
         ProviderId::Claude => ("claude", "Claude Code", "#d97757"),
         ProviderId::Codex => ("codex", "Codex", "var(--text)"),
-        ProviderId::OpenCode => ("open-code", "OpenCode", "#5b9bbd"),
+        ProviderId::OpenCode => ("opencode", "OpenCode", "#5b9bbd"),
         ProviderId::Antigravity => ("antigravity", "Antigravity", "#4285f4"),
         ProviderId::GeminiApp => ("gemini-app", "Gemini for Mac", "#4285f4"),
         ProviderId::Mock => ("mock", "Mock", "#808080"),
-        ProviderId::Unknown(_) => ("unknown", "Unknown provider", "#808080"),
     }
 }
 
@@ -103,7 +102,7 @@ pub(super) fn aggregate<'a>(
         let hour = local_now
             .date()
             .and_hms_opt(local_now.hour(), 0, 0)
-            .unwrap_or(local_now)
+            .expect("hour is valid")
             .and_utc()
             - offset;
         (hour - Duration::hours(23), Duration::hours(1), 24, "hour")
@@ -111,11 +110,11 @@ pub(super) fn aggregate<'a>(
         let midnight = local_now
             .date()
             .and_hms_opt(0, 0, 0)
-            .unwrap_or(local_now)
+            .expect("midnight is valid")
             .and_utc()
             - offset;
         (
-            midnight - Duration::days(i64::from(days.saturating_sub(1))),
+            midnight - Duration::days(i64::from(days - 1)),
             Duration::days(1),
             days,
             "day",

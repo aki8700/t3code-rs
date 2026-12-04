@@ -56,6 +56,25 @@ impl RunCoordinator {
         }
     }
 
+    pub async fn git_stage(&self, id: Uuid, path: &str) -> CoreResult<()> {
+        let thread = self.0.store.get_thread(id).await?;
+        let workspace = self.workspace(&thread).await?;
+        GitManager::stage_file(&workspace, path).await
+    }
+
+    pub async fn git_discard(&self, id: Uuid, path: &str) -> CoreResult<()> {
+        let thread = self.0.store.get_thread(id).await?;
+        let workspace = self.workspace(&thread).await?;
+        GitManager::discard_file(&workspace, path).await
+    }
+
+    pub async fn git_commit(&self, id: Uuid, message: &str) -> CoreResult<String> {
+        let _guard = self.lock_thread(id).await;
+        let thread = self.0.store.get_thread(id).await?;
+        let workspace = self.workspace(&thread).await?;
+        GitManager::commit(&workspace, message).await
+    }
+
     pub async fn diff(&self, id: Uuid, ignore_whitespace: bool) -> CoreResult<DiffSummary> {
         let thread = self.0.store.get_thread(id).await?;
         let workspace = self.workspace(&thread).await?;

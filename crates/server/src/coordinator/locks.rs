@@ -39,9 +39,6 @@ pub(crate) struct ThreadGuard {
     _guard: OwnedRwLockWriteGuard<()>,
 }
 
-/// Exclusive lock on a swarm board. Thread locks acquired under a board lock must
-/// go through `BoardGuard::lock_thread` so the `board_locks -> thread_locks`
-/// acquisition order is enforced at the type level.
 pub(crate) struct BoardGuard {
     coordinator: super::RunCoordinator,
     _guard: OwnedRwLockWriteGuard<()>,
@@ -61,10 +58,10 @@ impl super::RunCoordinator {
         }
     }
 
-    pub(crate) async fn lock_board_by_id(&self, board_id: Uuid) -> BoardGuard {
+    pub(crate) async fn lock_board_by_id(&self, id: Uuid) -> BoardGuard {
         BoardGuard {
             coordinator: self.clone(),
-            _guard: self.0.board_locks.get(board_id).write_owned().await,
+            _guard: self.0.board_locks.get(id).write_owned().await,
         }
     }
 }

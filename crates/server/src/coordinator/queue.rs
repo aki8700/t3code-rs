@@ -225,6 +225,18 @@ impl RunCoordinator {
             .await
     }
 
+    pub(crate) async fn dispatch_next_queued(&self, thread_id: Uuid) -> CoreResult<()> {
+        let guard = self.lock_thread(thread_id).await;
+        self.ensure_accepting_runs()?;
+        if !self.active().contains_key(&thread_id) {
+            let thread = self.0.store.get_thread(thread_id).await?;
+            if let Some((_, turn)) = self.start_next(&guard, thread.project_id, None).await? {
+                self.spawn(turn);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn resume_queued_runs_excluding(
         &self,
         excluded_threads: &std::collections::HashSet<Uuid>,

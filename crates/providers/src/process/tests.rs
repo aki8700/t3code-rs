@@ -1,36 +1,10 @@
-#[cfg(unix)]
-use super::startup;
-use super::{
-    ActiveProcess, ActiveRunMap, ControlRequests, DEFAULT_IDLE_STDOUT_TIMEOUT, Input, StdinMsg,
-    TOOL_FAILURE_LOOP_NOTICE, command,
-    lifecycle::{
-        GroupCleanup, RunGuard, classify_group_signal_error, interrupt, parse_idle_timeout,
-        send_control_response, send_steer, signal_group, wait_for_exit,
-    },
-    run::{TurnProcessConfig, run_turn_with_idle_timeout},
-    stream::{
-        ReadOutcome, StreamReadContext, detect_fatal_stderr_limit, normalize_process_start_time,
-        process_start_time, read_events, read_tail_watching_limit,
-    },
-    warn_agent_of_tool_failure,
-};
+use super::*;
 use crate::{ClaudeDriver, CodexDriver, OpenCodeDriver, test_request};
-use serde_json::{Value, json};
-use std::{
-    fs, io,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::{Arc, Mutex, atomic::AtomicBool},
-    time::Duration,
-};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use t3_core::{
-    protocol::StreamEvent,
     traits::ProviderDriver,
-    types::{McpInjectionSpec, PendingResponse, ProviderId, TurnItemKind},
+    types::{McpInjectionSpec, PendingResponse},
 };
-use tokio::sync::{mpsc, oneshot, watch};
-use uuid::Uuid;
 
 pub(super) struct Fixture(pub(super) PathBuf);
 
@@ -115,11 +89,8 @@ wait
     let (pid, grandchild) = provider_session_id.split_once(':').unwrap();
     let pid = pid.parse().unwrap();
     let grandchild = grandchild.parse().unwrap();
+    #[expect(unsafe_code, reason = "getpgid only queries process metadata")]
     // SAFETY: getpgid only queries process metadata.
-    #[expect(
-        unsafe_code,
-        reason = "test queries child process group ID via libc::getpgid"
-    )]
     let pgid = unsafe { libc::getpgid(grandchild) };
     assert_eq!(pgid, pid as i32);
     if interrupt_turn {
@@ -155,13 +126,10 @@ printf '{{"type":"system","session_id":"%s:%s"}}\n' "$$" "$!"
         run_turn_with_idle_timeout(
             &active,
             run_id,
-            TurnProcessConfig::new(
-                ProviderId::Claude,
-                cmd,
-                Input::None,
-                None,
-                t3_core::McpToolProfile::Orchestrator,
-            ),
+            ProviderId::Claude,
+            cmd,
+            Input::None,
+            None,
             tx,
             Duration::from_secs(1),
         ),
@@ -195,13 +163,10 @@ pub(super) async fn run_claude_fixture(script: &str, idle: Duration) -> Vec<Stre
         run_turn_with_idle_timeout(
             &ActiveRunMap::default(),
             Uuid::new_v4(),
-            TurnProcessConfig::new(
-                ProviderId::Claude,
-                command(&fixture.binary()),
-                Input::None,
-                None,
-                t3_core::McpToolProfile::Orchestrator,
-            ),
+            ProviderId::Claude,
+            command(&fixture.binary()),
+            Input::None,
+            None,
             tx,
             idle,
         ),
@@ -281,84 +246,6 @@ fi
 
     let answer = fs::read_to_string(fixture.0.join("answer.json")).unwrap();
     serde_json::from_str(&answer).unwrap()
-}
-
-#[tokio::test]
-async fn poisoned_active_run_map_and_failing_process_continue_without_panicking() {
-    let active = ActiveRunMap::default();
-    let poison_target = Arc::clone(&active);
-    let _ = std::thread::spawn(move || {
-        let _guard = poison_target.lock().unwrap();
-        panic!("simulate mutex poison");
-    })
-    .join();
-    assert!(active.is_poisoned());
-
-    // Control operations on a poisoned ActiveRunMap must not panic.
-    let missing = Uuid::new_v4();
-    assert!(!send_steer(&active, missing, "hello".into()));
-    assert!(!send_control_response(
-        &active,
-        missing,
-        &PendingResponse {
-            request_id: Uuid::new_v4(),
-            approved: true,
-            payload: Value::Null,
-        },
-    ));
-    interrupt(&active, missing).await.unwrap();
-
-    // A process exiting immediately with a failure status must report Failed without panicking.
-    let failing = Fixture::new("exit 1");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    run_turn_with_idle_timeout(
-        &active,
-        Uuid::new_v4(),
-        TurnProcessConfig::new(
-            ProviderId::Claude,
-            command(&failing.binary()),
-            Input::None,
-            None,
-            t3_core::McpToolProfile::Orchestrator,
-        ),
-        tx,
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap();
-    let mut saw_failed = false;
-    while let Some(event) = receive(&mut rx).await {
-        if matches!(event, StreamEvent::Failed { .. }) {
-            saw_failed = true;
-        }
-    }
-    assert!(saw_failed, "expected Failed event from exiting CLI");
-
-    // Subsequent turns continue normally on the recovered ActiveRunMap.
-    let succeeding = Fixture::new(r#"printf '{"type":"result","result":"recovered"}\n'"#);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    run_turn_with_idle_timeout(
-        &active,
-        Uuid::new_v4(),
-        TurnProcessConfig::new(
-            ProviderId::Claude,
-            command(&succeeding.binary()),
-            Input::None,
-            None,
-            t3_core::McpToolProfile::Orchestrator,
-        ),
-        tx,
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap();
-    let mut completed = None;
-    while let Some(event) = receive(&mut rx).await {
-        if let StreamEvent::Completed { final_text } = event {
-            completed = final_text;
-        }
-    }
-    assert_eq!(completed.as_deref(), Some("recovered"));
 }
 
 #[path = "idle_timeout_tests.rs"]

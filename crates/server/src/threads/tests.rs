@@ -350,11 +350,7 @@ fn capped_handoff_preserves_recent_user_edges_and_latest_facts() {
     assert!(
         summary
             .lines()
-            .filter_map(|line| {
-                line.starts_with("User [#")
-                    .then(|| line.split_once("]: ").map(|(_, body)| body))
-                    .flatten()
-            })
+            .filter_map(|line| line.strip_prefix("User: "))
             .next_back()
             .is_some_and(|line| line.len() <= 180),
         "{summary}"
@@ -540,11 +536,14 @@ async fn test_coordinator() -> (PathBuf, PathBuf, RunCoordinator, Project) {
 
     let cfg = ServerConfig {
         data_dir: data,
-        default_model: ModelSelection {
-            provider: ProviderId::Mock,
-            model: "mock".into(),
-            effort: None,
-            agent: None,
+        runtime: RuntimeSettings {
+            default_model: ModelSelection {
+                provider: ProviderId::Mock,
+                model: "mock".into(),
+                effort: None,
+                agent: None,
+            },
+            ..Default::default()
         },
         enabled_providers: vec![ProviderId::Mock],
         ..ServerConfig::default()
@@ -942,135 +941,4 @@ async fn unrelated_run_finishes_while_git_commit_is_pending() {
     commit.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
     completion.expect("an unrelated run must finish while the commit is suspended");
-}
-
-#[tokio::test]
-async fn thread_read_detects_missing_mutated_and_stale_commit_within_byte_cap() {
-    let (root, repo, coordinator, project) = test_coordinator().await;
-    let thread = coordinator
-        .create_thread(CreateThread {
-            project_id: project.id,
-            title: "Handoff Verification".into(),
-            model_selection: None,
-            runtime_mode: RuntimeMode::FullAccess,
-            interaction_mode: InteractionMode::Default,
-            isolation: IsolationMode::Shared,
-            base_ref: None,
-        })
-        .await
-        .unwrap();
-    let run_id = Uuid::new_v4();
-    let now = Utc::now();
-    coordinator
-        .0
-        .store
-        .create_run(Run {
-            id: run_id,
-            thread_id: thread.id,
-            ordinal: 1,
-            provider: ProviderId::Mock,
-            model: "mock".into(),
-            effort: None,
-            status: RunStatus::Completed,
-            prompt: "initial".into(),
-            provider_session_id: None,
-            input_tokens: None,
-            output_tokens: None,
-            cache_read_tokens: None,
-            cache_creation_tokens: None,
-            reasoning_tokens: None,
-            duration_ms: None,
-            error_message: None,
-            started_at: now,
-            completed_at: Some(now),
-        })
-        .await
-        .unwrap();
-    let item = coordinator
-        .0
-        .store
-        .append_turn_item(NewTurnItem {
-            thread_id: thread.id,
-            run_id,
-            kind: TurnItemKind::UserMessage,
-            summary: None,
-            payload: json!({"text": "original message"}),
-            searchable_text: None,
-        })
-        .await
-        .unwrap();
-    let expected_hash = super::handoff::item_payload_hash(&item.payload);
-    let summary = coordinator.handoff_summary(&thread).await.unwrap();
-    assert!(summary.contains(&format!("src={}", thread.id)), "{summary}");
-    assert!(summary.contains("commit="), "{summary}");
-    assert!(
-        summary.contains(&format!("[#{}:{expected_hash}]", item.ordinal)),
-        "{summary}"
-    );
-
-    // Matching ordinal + hash returns item with no warnings.
-    let exact = OrchestratorBackend::thread_read(
-        &coordinator,
-        thread.id,
-        t3_mcp::ThreadReadOptions {
-            limit: 5,
-            around_ordinal: Some(item.ordinal),
-            expected_hash: Some(expected_hash.clone()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(exact.warnings.is_empty(), "{:?}", exact.warnings);
-    assert!(
-        serde_json::to_vec(&exact).unwrap().len() <= super::orchestrator::THREAD_READ_MAX_BYTES
-    );
-
-    // Wrong hash emits [mutated-item].
-    let mutated = OrchestratorBackend::thread_read(
-        &coordinator,
-        thread.id,
-        t3_mcp::ThreadReadOptions {
-            limit: 5,
-            around_ordinal: Some(item.ordinal),
-            expected_hash: Some("000000".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(mutated.warnings.iter().any(|w| w == "[mutated-item]"));
-
-    // Non-existent ordinal emits [missing-item].
-    let missing = OrchestratorBackend::thread_read(
-        &coordinator,
-        thread.id,
-        t3_mcp::ThreadReadOptions {
-            limit: 5,
-            around_ordinal: Some(999),
-            expected_hash: Some(expected_hash),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(missing.warnings.iter().any(|w| w == "[missing-item]"));
-
-    // Stale commit SHA emits [stale-commit].
-    std::fs::write(repo.join("base.txt"), "changed\n").unwrap();
-    run_git_cmd(&repo, &["commit", "-am", "advance head"]).await;
-    let stale = OrchestratorBackend::thread_read(
-        &coordinator,
-        thread.id,
-        t3_mcp::ThreadReadOptions {
-            limit: 5,
-            expected_commit: Some("00000000".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(stale.warnings.iter().any(|w| w == "[stale-commit]"));
-
-    let _ = std::fs::remove_dir_all(&root);
 }

@@ -41,7 +41,7 @@ pub fn default_routing_hints() -> Vec<RoutingHint> {
         },
         RoutingHint {
             task_type: "design/review".to_owned(),
-            recommended_provider: "t3d gemini".to_owned(),
+            recommended_provider: "/gemini".to_owned(),
             recommended_model: "Gemini macOS app CLI (0 GUI tokens)".to_owned(),
             notes: "Design, review, and standalone code generation via code-based `t3d gemini` CLI (no SwiftCUA MCP needed)".to_owned(),
         },
@@ -124,10 +124,7 @@ pub struct ThreadRead {
 #[derive(Debug, Default, Deserialize)]
 pub struct ForkOptions {
     pub title: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "t3_core::deserialize_model_selection_input"
-    )]
+    #[serde(default)]
     pub target_model: Option<ModelSelection>,
     pub handoff_summary: Option<String>,
     #[serde(default)]
@@ -1017,9 +1014,7 @@ fn provider_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ProviderId, D::
 }
 
 fn parse_provider<E: serde::de::Error>(id: &str) -> Result<ProviderId, E> {
-    serde_json::from_value::<t3_core::ProviderInput>(json!(id))
-        .map(Into::into)
-        .map_err(E::custom)
+    id.parse::<ProviderId>().map_err(E::custom)
 }
 
 #[cfg(test)]

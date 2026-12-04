@@ -1,17 +1,9 @@
-#[cfg(unix)]
-use super::lifecycle::{GroupCleanup, already_reaped, wait_for_exit};
-use super::{
-    VERSION_TIMEOUT,
-    stream::{exit_message, read_tail},
-};
-#[cfg(unix)]
-use std::io;
-use std::process::Stdio;
-use tokio::process::Command;
+use super::*;
 
-pub(super) fn prepare(cmd: &mut Command) {
+pub(crate) fn prepare(cmd: &mut Command) {
     cmd.envs([
         ("DO_NOT_TRACK", "1"),
+        ("AGY_DISABLE_TELEMETRY", "1"),
         ("DISABLE_TELEMETRY", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
         ("T3CODE_TELEMETRY_ENABLED", "false"),
@@ -24,7 +16,7 @@ pub(super) fn prepare(cmd: &mut Command) {
     #[cfg(unix)]
     #[expect(
         unsafe_code,
-        reason = "pre_exec requires unsafe; callback only invokes async-signal-safe setpgid"
+        reason = "pre_exec only invokes the async-signal-safe setpgid syscall"
     )]
     // SAFETY: the pre-exec callback only invokes the async-signal-safe setpgid syscall.
     unsafe {
@@ -48,11 +40,11 @@ pub(crate) async fn version(mut cmd: Command) -> Result<String, String> {
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "missing piped stdout".to_string())?;
+        .ok_or_else(|| "spawned CLI process missing piped stdout".to_string())?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "missing piped stderr".to_string())?;
+        .ok_or_else(|| "spawned CLI process missing piped stderr".to_string())?;
     let wait = async {
         #[cfg(unix)]
         if let Some(pid) = group.0 {
