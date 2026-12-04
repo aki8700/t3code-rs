@@ -8,6 +8,7 @@ mod swarm;
 mod system;
 mod task_board;
 mod threads;
+mod typst;
 mod worktrees;
 
 pub(crate) use error::{ApiError, ApiResult, PageQuery, clamp_page_limit};
@@ -30,6 +31,7 @@ pub fn router(state: ServerState) -> Router {
         .merge(routines::router())
         .merge(threads::router())
         .merge(swarm::router())
+        .merge(typst::router())
         .merge(worktrees::router())
         .merge(exec::router())
         .merge(attachments::router());

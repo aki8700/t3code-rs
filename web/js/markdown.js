@@ -6,12 +6,20 @@ const SAFE_URL = /^(https?:\/\/|\/(?!\/)|#|mailto:)/i;
 const LOCAL_PATH = /^(file:\/\/|~\/|\/(Users|home|private|tmp|var|Volumes|opt|etc)\/)/;
 const MD_MAX_DEPTH = 16;
 const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+const INLINE_MATH = /(?<![\\$])\$(?![\s$])((?:[^\\$\n\u0000\u0001]|\\[^$\n\u0000\u0001])+?)(?<!\s)\$(?![\d$])/g;
+const INLINE_DISPLAY_MATH = /(?<![\\$])\$\$(?!\$)([^$\n\u0000\u0001]+)\$\$(?!\$)/g;
+const ESCAPED_CHAR = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" };
 
-export function mdInline(src) {
+function typstPreview(kind, source, fallback = '') {
+  return `<t3-typst data-kind="${kind}" data-source="${esc(source)}">${esc(fallback)}</t3-typst>`;
+}
+
+function renderInline(src, literal) {
   const stash = [];
   const put = (html) => { stash.push(html); return `\u0000${stash.length - 1}\u0001`; };
   let s = String(src).replace(/[\u0000\u0001]/g, '');
-  s = s.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, __, code) => put(`<code>${esc(code.trim())}</code>`));
+  s = s.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (full, _, code) =>
+    put(literal ? esc(full) : `<code>${esc(code.trim())}</code>`));
   s = esc(s);
   const emph = (t) => t
     .replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
@@ -20,6 +28,7 @@ export function mdInline(src) {
     .replace(/(^|[^\w_])_([^_\s][^_\n]*?)_(?![\w_])/g, '$1<em>$2</em>')
     .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
   s = s.replace(/!?\[([^\]\n]+)\]\((&lt;[^\n\u0000\u0001]*?&gt;|[^)\s\u0000\u0001]+)(?:\s+&quot;[^)\u0000\u0001]*&quot;)?\)/g, (m, t, url) => {
+    if (literal) return put(m);
     const u = url.startsWith('&lt;') && url.endsWith('&gt;') ? url.slice(4, -4) : url;
     if (u.startsWith('t3-thread:')) {
       const id = resolveThreadId(safeDecode(u.split('/').pop())) || resolveThreadId(u.split('/').pop());
@@ -31,11 +40,18 @@ export function mdInline(src) {
     }
     return SAFE_URL.test(u) ? put(`<a href="${u}" target="_blank" rel="noopener noreferrer">${emph(t)}</a>`) : m;
   });
-  s = s.replace(/(^|[\s(（])(https?:\/\/[^\s<>"'\u0000\u0001()（）]*[^\s<>"'\u0000\u0001()（）.,;:!?、。])/g, (m, pre, u) => `${pre}${put(`<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`)}`);
-  s = emph(s);
+  s = s.replace(/(^|[\s(（])(https?:\/\/[^\s<>"'\u0000\u0001()（）]*[^\s<>"'\u0000\u0001()（）.,;:!?、。])/g, (m, pre, u) =>
+    pre + put(literal ? u : `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`));
+  const decode = (encoded) => encoded.replace(/&(amp|lt|gt|quot|#39);/g, (entity, name) => ESCAPED_CHAR[name]);
+  s = s.replace(INLINE_DISPLAY_MATH, (full, encoded) =>
+    (encoded.trim() ? put(typstPreview('display', decode(encoded).trim(), decode(full))) : full));
+  s = s.replace(INLINE_MATH, (full, encoded) => put(typstPreview('inline', decode(encoded), decode(full))));
+  if (!literal) s = emph(s);
   for (let i = 0; i < 4 && /\u0000\d+\u0001/.test(s); i++) s = s.replace(/\u0000(\d+)\u0001/g, (_, n) => stash[+n]);
   return s;
 }
+
+export const mdInline = (src) => renderInline(src, false);
 
 export function mdCodeBlock(code, lang) {
   lang = (lang || '').replace(/[^\w+#.-]/g, '').slice(0, 24);
@@ -48,26 +64,61 @@ export function mdCodeBlock(code, lang) {
 }
 
 const RE_FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/;
+const RE_DISPLAY_MATH = /^\s*(?:\$[ \t]+([^$]+?)[ \t]+\$|\$\$([^$]+)\$\$)\s*$/;
+const RE_MATH_FENCE = /^\s*(\$\$?)\s*$/;
 const RE_HR = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const RE_LI = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const RE_TSEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const indentOf = (l) => l.match(/^\s*/)[0].length;
 
-function mdBlocks(lines, depth = 0) {
+function mdBlocks(lines, depth = 0, literal = false) {
   const out = [];
   let i = 0;
-  const startsBlock = (l, next) => RE_FENCE.test(l) || /^#{1,6}\s/.test(l) || RE_HR.test(l) || /^\s*>/.test(l) || RE_LI.test(l)
+  const startsBlock = (l, next) => RE_FENCE.test(l) || RE_DISPLAY_MATH.test(l) || RE_MATH_FENCE.test(l)
+    || /^#{1,6}\s/.test(l) || RE_HR.test(l) || /^\s*>/.test(l) || RE_LI.test(l)
     || (l.includes('|') && next != null && RE_TSEP.test(next) && next.includes('-'));
   while (i < lines.length) {
     const line = lines[i];
     let m = RE_FENCE.exec(line);
     if (m) {
+      const start = i;
       const f = m[1];
       const close = new RegExp(`^\\s*${f[0] === '`' ? '`' : '~'}{${f.length},}\\s*$`);
       const buf = []; i++;
       while (i < lines.length && !close.test(lines[i])) buf.push(lines[i++]);
+      const closed = i < lines.length;
+      if (closed) i++;
+      const code = buf.join('\n');
+      const preview = closed && m[2].toLowerCase() === 'typst' && code.trim()
+        ? typstPreview('document', code)
+        : '';
+      out.push(preview + (literal ? esc(lines.slice(start, i).join('\n')) : mdCodeBlock(code, m[2])));
+      continue;
+    }
+    m = RE_DISPLAY_MATH.exec(line);
+    const display = m && (m[1] ?? m[2]).trim();
+    if (display) {
+      out.push(typstPreview('display', display, line));
       i++;
-      out.push(mdCodeBlock(buf.join('\n'), m[2]));
+      continue;
+    }
+    m = RE_MATH_FENCE.exec(line);
+    if (m) {
+      const closes = (l) => RE_MATH_FENCE.exec(l)?.[1] === m[1];
+      let end = i + 1;
+      while (end < lines.length && !closes(lines[end]) && !RE_FENCE.test(lines[end])) end++;
+      if (end < lines.length && closes(lines[end])) {
+        const source = lines.slice(i + 1, end).join('\n').trim();
+        if (source) {
+          out.push(typstPreview('display', source, lines.slice(i, end + 1).join('\n')));
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    if (literal) {
+      out.push(renderInline(line, true));
+      i++;
       continue;
     }
     if (!line.trim()) { i++; continue; }
@@ -135,4 +186,5 @@ function mdBlocks(lines, depth = 0) {
 }
 
 export const md = (src) => mdBlocks(String(src ?? '').replace(/\r\n?/g, '\n').split('\n')).join('');
+export const typstText = (src) => mdBlocks(String(src ?? '').replace(/\r\n?/g, '\n').split('\n'), 0, true).join('\n');
 export const mdEl = (src, cls = 'md') => { const el = h('div', { class: cls }); el.innerHTML = md(src); return el; }; // check-web-allow: innerHTML (md() escapes before building HTML)

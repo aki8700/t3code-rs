@@ -56,6 +56,13 @@
 .md { line-height: 1.72; }
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
+t3-typst[data-kind="inline"] img { max-width: none; margin: -6pt 0; vertical-align: baseline; }
+t3-typst:not([data-kind="inline"]) { display: block; margin: .65em 0; overflow-x: auto; }
+t3-typst[data-kind="display"] { text-align: center; white-space: pre-wrap; }
+t3-typst[data-kind="document"]:empty { display: none; }
+t3-typst[data-kind="document"] img { display: block; background: white; border-radius: 6px; }
+t3-typst:not([data-kind="inline"]) img { max-width: 100%; height: auto; }
+:root:not([data-theme="light"]) t3-typst:not([data-kind="document"]) img { filter: invert(1); }
 .md p { margin: .65em 0; }
 .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 1.35em 0 .55em; line-height: 1.4; font-weight: 650; }
 .md h1 { font-size: 1.4em; }

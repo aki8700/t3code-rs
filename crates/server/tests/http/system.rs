@@ -16,6 +16,58 @@ use t3_server::{ServerState, router};
 use uuid::Uuid;
 
 #[tokio::test]
+async fn typst_rejects_blank_and_oversized_source() {
+    let tmp = TempDir::new();
+    let app = router(tmp.state(AuthConfig::LocalOnly));
+    for source in [" ".to_owned(), "x".repeat(16 * 1024 + 1)] {
+        let (status, _) = json_response(
+            &app,
+            Method::POST,
+            "/api/render/typst",
+            json!({"kind": "inline", "source": source}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires the Typst CLI and macOS sandbox"]
+async fn typst_renders_source_with_an_empty_project_root() {
+    let tmp = TempDir::new();
+    let app = router(tmp.state(AuthConfig::LocalOnly));
+    for (kind, source) in [
+        ("inline", "frac(a, b)"),
+        ("display", "sum_(k=1)^n k = frac(n(n+1), 2)"),
+        ("document", "= 見出し\n本文と $sqrt(x)$"),
+    ] {
+        let result = json_req(
+            &app,
+            Method::POST,
+            "/api/render/typst",
+            Some(json!({"kind": kind, "source": source})),
+        )
+        .await;
+        let svg = result["svg"].as_str().unwrap();
+        assert!(svg.starts_with("<svg ") && svg.contains("<path"), "{kind}");
+    }
+
+    let sentinel = tmp.0.join("outside-typst-project.txt");
+    std::fs::write(&sentinel, "outside file fixture").unwrap();
+    let path = serde_json::to_string(&sentinel).unwrap();
+    let (status, body) = json_response(
+        &app,
+        Method::POST,
+        "/api/render/typst",
+        json!({"kind": "document", "source": format!("#read({path})")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!body.contains("outside file fixture"));
+}
+
+#[tokio::test]
 async fn legacy_antigravity_records_and_settings_do_not_break_read_apis() {
     let tmp = TempDir::new();
     let state = tmp.state(AuthConfig::LocalOnly);

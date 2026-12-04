@@ -4,7 +4,7 @@ import {
   isNarrow, compactPath, cleanTitle, resolveThreadId, pstr, textOf, toast,
   copyText, isDesktop, ipc, provLabel, provDot, TERMINAL_RUN, isBusy,
 } from './util.js';
-import { md, mdEl } from './markdown.js';
+import { md, mdEl, typstText } from './markdown.js';
 import { fileEntries, changedFiles, patchLines } from './patch.js';
 import { createFinishedHistory } from './timeline-history.js';
 import { createLiveTail } from './live-tail.js';
@@ -408,6 +408,9 @@ export function createTimelineView({
   }
   function userBubble(text, key) {
     const bubble = hFn('div', { class: 'bubble', text });
+    if (text.includes('$') || /\btypst\b/i.test(text)) {
+      bubble.innerHTML = typstText(text); // check-web-allow: innerHTML (typstText() escapes all source)
+    }
     if (!isLongText(text)) return [bubble];
     const btn = hFn('button', { type: 'button', class: 'bubble-toggle' });
     const set = (open) => {
