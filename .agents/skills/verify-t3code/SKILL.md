@@ -42,3 +42,4 @@ PLAYWRIGHT_MJS="$verify_deps/node_modules/playwright/index.mjs" \
 
 - [Antigravity の使用上限](features/antigravity-usage-limits.md)
 - [Antigravity の推論強度](features/antigravity-effort.md)
+- [会話の Typst プレビュー](features/typst-preview.md)

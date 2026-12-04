@@ -1,4 +1,5 @@
 // DOM wiring, API/WebSocket side effects, dialogs, and rendering for t3code-rs web UI.
+import { installTypstRendering } from './typst-preview.js';
 import {
   $, $$, h, ls, iconEl, hydrateIcons, ibtn,
   IS_MAC, kbd, fmtAgo,
@@ -128,6 +129,7 @@ export function createEffects({ store }) {
     getToken: () => S.token,
     onUnauthorized: promptToken,
   });
+  installTypstRendering(api);
   const overlays = createOverlays({ $, $$, h, ibtn });
   const { openModal, openPopover, closePopover, getPopover, placePopover, wireOverlayListeners } = overlays;
 
