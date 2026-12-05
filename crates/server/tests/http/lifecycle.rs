@@ -798,8 +798,10 @@ async fn restart_restores_quota_hold_before_dispatching_queued_runs() {
         r#"#!/bin/sh
 model=
 while test "$#" -gt 0; do
+    if test "$1" = "--version"; then printf 'claude 2.1.0\n'; exit 0; fi
     if test "$1" = "--model"; then model=$2; shift 2; else shift; fi
 done
+if test -z "$model"; then exit 0; fi
 IFS= read -r prompt
 printf '%s\n' "$model" >> '{}'
 if test ! -f '{}'; then

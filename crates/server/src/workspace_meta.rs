@@ -28,6 +28,18 @@ pub(crate) async fn scan_workspace(root: &Path) -> WorkspaceMeta {
 }
 
 pub(crate) async fn scan_workspace_with_home(root: &Path, home: Option<&Path>) -> WorkspaceMeta {
+    let root = root.to_path_buf();
+    let home = home.map(Path::to_path_buf);
+    // The scan reads many small files and runs `git ls-files`; keep it off the async workers.
+    tokio::task::spawn_blocking(move || scan_workspace_blocking(&root, home.as_deref()))
+        .await
+        .unwrap_or_else(|_| WorkspaceMeta {
+            commands: Vec::new(),
+            files: Vec::new(),
+        })
+}
+
+fn scan_workspace_blocking(root: &Path, home: Option<&Path>) -> WorkspaceMeta {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut commands = Vec::new();
     collect_commands(&root, Path::new(".claude/commands"), false, &mut commands);

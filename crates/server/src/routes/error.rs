@@ -112,10 +112,45 @@ impl IntoResponse for ApiError {
 
 pub(crate) const MAX_PAGE_LIMIT: usize = 500;
 
+pub(crate) fn deserialize_query_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct QueryBoolVisitor;
+
+    impl serde::de::Visitor<'_> for QueryBoolVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a boolean or 0/1/true/false query value")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
+            Ok(value)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<bool, E>
+        where
+            E: serde::de::Error,
+        {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "" => Ok(true),
+                "0" | "false" | "no" => Ok(false),
+                _ => Err(E::custom(format!("invalid query boolean: {value}"))),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(QueryBoolVisitor)
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct PageQuery {
     pub(crate) limit: Option<usize>,
     pub(crate) before_ordinal: Option<i64>,
+    /// Leaves run prompts out and sends only the runs the returned items refer to.
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    pub(crate) compact: bool,
 }
 
 impl PageQuery {
@@ -241,5 +276,23 @@ mod tests {
         assert_eq!(clamp_page_limit(Some(0), 30), 1);
         assert_eq!(clamp_page_limit(Some(1000), 30), MAX_PAGE_LIMIT);
         assert_eq!(clamp_page_limit(Some(42), 30), 42);
+    }
+
+    #[test]
+    fn page_query_accepts_numeric_and_textual_compact_flags() {
+        use axum::{extract::Query, http::Uri};
+
+        let parse = |query: &str| {
+            let uri: Uri = format!("/threads?{query}").parse().unwrap();
+            Query::<PageQuery>::try_from_uri(&uri).unwrap().0
+        };
+
+        let q1 = parse("limit=50&compact=1");
+        assert!(q1.compact);
+        assert_eq!(q1.limit, Some(50));
+
+        assert!(parse("compact=true").compact);
+        assert!(!parse("compact=0").compact);
+        assert!(!parse("limit=10").compact);
     }
 }

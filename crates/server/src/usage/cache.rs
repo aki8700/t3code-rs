@@ -22,7 +22,7 @@ use super::{
     transcript::parse_transcript,
 };
 
-const SNAPSHOT_TTL: StdDuration = StdDuration::from_secs(2);
+const SNAPSHOT_TTL: StdDuration = StdDuration::from_secs(15);
 const SESSION_CTX_CACHE_MAX: usize = 256;
 const SESSION_CTX_MISS_TTL: StdDuration = StdDuration::from_secs(10);
 

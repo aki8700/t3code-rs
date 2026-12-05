@@ -45,7 +45,7 @@ pub(crate) async fn get(
     let refresh = query.refresh.unwrap_or(false);
     let response = state
         .limits_cache
-        .fetch(&state.config, state.usage_home.as_deref(), refresh)
+        .fetch_swr(&state.config, state.usage_home.clone(), refresh)
         .await;
     Ok(Json(response))
 }

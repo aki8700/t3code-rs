@@ -2,11 +2,32 @@ use crate::ServerState;
 use serde_json::{Value, json};
 use t3_core::{ProviderId, Run, Thread};
 
+pub(super) fn run_costs_map<'a>(
+    runs: impl Iterator<Item = &'a Run>,
+) -> serde_json::Map<String, Value> {
+    runs.map(|run| {
+        let cost = crate::usage::estimate_tokens_cost(
+            run.provider.clone(),
+            &run.model,
+            run.input_tokens
+                .unwrap_or(0)
+                .saturating_sub(run.cache_read_tokens.unwrap_or(0))
+                .saturating_sub(run.cache_creation_tokens.unwrap_or(0)),
+            run.output_tokens.unwrap_or(0),
+            run.cache_read_tokens.unwrap_or(0),
+            run.cache_creation_tokens.unwrap_or(0),
+        );
+        (run.id.to_string(), json!(cost))
+    })
+    .collect()
+}
+
 pub(super) async fn build_thread_context(
     state: &ServerState,
     thread: &Thread,
     runs: &[Run],
     breakdown: &[crate::coordinator::ItemBreakdown],
+    page_run_ids: Option<&std::collections::HashSet<uuid::Uuid>>,
 ) -> Value {
     let mut context_window = t3_providers::context_window_for(
         thread.model_selection.provider.clone(),
@@ -19,23 +40,12 @@ pub(super) async fn build_thread_context(
     let total_output_tokens: u64 = runs.iter().filter_map(|r| r.output_tokens).sum();
     let total_duration_ms: u64 = runs.iter().filter_map(|r| r.duration_ms).sum();
     let total_raw_bytes: u64 = breakdown.iter().map(|b| b.raw_bytes).sum();
-    let run_costs: serde_json::Map<String, Value> = runs
-        .iter()
-        .map(|run| {
-            let cost = crate::usage::estimate_tokens_cost(
-                run.provider.clone(),
-                &run.model,
-                run.input_tokens
-                    .unwrap_or(0)
-                    .saturating_sub(run.cache_read_tokens.unwrap_or(0))
-                    .saturating_sub(run.cache_creation_tokens.unwrap_or(0)),
-                run.output_tokens.unwrap_or(0),
-                run.cache_read_tokens.unwrap_or(0),
-                run.cache_creation_tokens.unwrap_or(0),
-            );
-            (run.id.to_string(), json!(cost))
-        })
-        .collect();
+    let all_run_costs = run_costs_map(runs.iter());
+    // A compact page only ships the costs of the runs it also ships.
+    let run_costs = match page_run_ids {
+        Some(ids) => run_costs_map(runs.iter().filter(|run| ids.contains(&run.id))),
+        None => all_run_costs.clone(),
+    };
     let runs_have_tokens = runs
         .iter()
         .any(|r| r.input_tokens.is_some() || r.output_tokens.is_some());
@@ -144,7 +154,7 @@ pub(super) async fn build_thread_context(
 
     // Per-run tokens are the more precise source; the snapshot only prices a thread that reports none.
     let estimated_cost_usd: f64 = if runs_have_tokens {
-        run_costs.values().filter_map(Value::as_f64).sum()
+        all_run_costs.values().filter_map(Value::as_f64).sum()
     } else if source.is_fresh_for_auto_compact() {
         crate::usage::estimate_tokens_cost(
             thread.model_selection.provider.clone(),
@@ -191,6 +201,7 @@ pub(super) async fn build_thread_context(
         "output_tokens": output_tokens,
         "cache_read_tokens": cache_read_tokens,
         "cache_write_tokens": cache_write_tokens,
+        "runs_count": runs.len(),
         "total_input_tokens": total_input_tokens,
         "total_output_tokens": total_output_tokens,
         "total_duration_ms": total_duration_ms,

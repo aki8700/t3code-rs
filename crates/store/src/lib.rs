@@ -10,7 +10,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -77,6 +77,7 @@ const ORPHAN_BLOBS: &str = "NOT EXISTS (
     SELECT 1 FROM turn_items WHERE blob_hash = blob_store.hash
 )";
 
+mod detail;
 mod gc;
 mod history;
 mod items;
@@ -124,6 +125,9 @@ struct StoreConnections {
     writer: Mutex<Connection>,
     readers: Vec<Mutex<Connection>>,
     next_reader: AtomicUsize,
+    /// Bumped after every write so derived read caches know when to recompute.
+    write_gen: AtomicU64,
+    db_stats_cache: Mutex<Option<(u64, DbStats)>>,
     _checkpoint: Option<WalCheckpoint>,
     _storage_lock: Option<File>,
 }
@@ -251,7 +255,8 @@ impl SqliteStore {
             .execute_batch(
                 "PRAGMA synchronous=NORMAL;
                  PRAGMA foreign_keys=ON;
-                 PRAGMA temp_store=MEMORY;",
+                 PRAGMA temp_store=MEMORY;
+                 PRAGMA cache_size=-32000;",
             )
             .map_err(storage_error)?;
         immediate_tx(&mut connection, |transaction| {
@@ -284,7 +289,8 @@ impl SqliteStore {
                     .execute_batch(
                         "PRAGMA busy_timeout = 5000;
                          PRAGMA query_only = ON;
-                         PRAGMA cache_size = -8000;
+                         PRAGMA cache_size = -32000;
+                         PRAGMA mmap_size = 268435456;
                          PRAGMA temp_store = MEMORY;",
                     )
                     .map_err(storage_error)?;
@@ -299,6 +305,8 @@ impl SqliteStore {
                 writer: Mutex::new(connection),
                 readers,
                 next_reader: AtomicUsize::new(0),
+                write_gen: AtomicU64::new(1),
+                db_stats_cache: Mutex::new(None),
                 _checkpoint: checkpoint,
                 _storage_lock: storage_lock,
             }),
@@ -336,6 +344,11 @@ impl SqliteStore {
         }).await
     }
 
+    /// Counter that changes whenever any write may have happened through this store.
+    pub fn write_generation(&self) -> u64 {
+        self.connections.write_gen.load(Ordering::Acquire)
+    }
+
     async fn with_writer<T, F>(&self, operation: F) -> CoreResult<T>
     where
         T: Send + 'static,
@@ -344,7 +357,9 @@ impl SqliteStore {
         let connections = Arc::clone(&self.connections);
         tokio::task::spawn_blocking(move || {
             let mut connection = lock_connection(&connections.writer)?;
-            operation(&mut connection)
+            let result = operation(&mut connection);
+            connections.write_gen.fetch_add(1, Ordering::Release);
+            result
         })
         .await
         .map_err(storage_error)?

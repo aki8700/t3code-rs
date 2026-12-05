@@ -47,6 +47,8 @@ export function normalizeDetail(d) {
 }
 
 const mergeById = (a, b) => [...new Map([...a, ...b].map((x) => [x.id, x])).values()];
+/** Union of two run lists (later list wins on a shared id), kept in ordinal order. */
+const mergeRuns = (a, b) => mergeById(a || [], b || []).sort((x, y) => (x.ordinal ?? 0) - (y.ordinal ?? 0));
 
 /** Keeps already loaded older pages across a refresh, provided the new window still touches them. */
 export function keepOlderPages(d, prev) {
@@ -59,6 +61,9 @@ export function keepOlderPages(d, prev) {
   d.items = [...older, ...d.items];
   d.has_more = prev.has_more;
   d.attachments = mergeById(prev.attachments, d.attachments);
+  // A compact reply only carries the runs (and run costs) of its own page: keep the older ones.
+  d.runs = mergeRuns(prev.runs, d.runs);
+  if (d.context && prev.context?.run_costs) d.context.run_costs = { ...prev.context.run_costs, ...(d.context.run_costs || {}) };
   return d;
 }
 
@@ -452,7 +457,7 @@ export function createEffects({ store }) {
     if (!isCoarse()) ta().focus();
   }
 
-  async function openThread(id, { push = true } = {}) {
+  async function openThread(id, { push = true, prefetched = null } = {}) {
     if (!id) return;
     closePopover(); closeDrawer(); hideCommandPalette();
     if (push) setHash(`#/t/${id}`);
@@ -474,15 +479,15 @@ export function createEffects({ store }) {
     }
     syncSubscriptions();
     loadSwarm(id);
-    await loadDetail(id, { reset: true });
+    await loadDetail(id, { reset: true, prefetched });
     loadWorkspaceMeta(S.projectId);
     if (id === S.threadId) revealActiveRow();
   }
 
-  async function loadDetail(id, { reset = false } = {}) {
+  async function loadDetail(id, { reset = false, prefetched = null } = {}) {
     const token = uiFence.next('detail');
     let d;
-    try { d = normalizeDetail(await api(`/api/threads/${id}?limit=${PAGE_SIZE}`)); } catch (e) {
+    try { d = normalizeDetail(await (prefetched ?? api(`/api/threads/${id}?limit=${PAGE_SIZE}&compact=1`))); } catch (e) {
       if (!uiFence.isCurrent('detail', token)) return;
       if (id === S.threadId) {
         toast(`スレッドを読み込めません: ${e.message}`, 'err');
@@ -527,7 +532,7 @@ export function createEffects({ store }) {
     const btn = $('#load-older');
     if (btn) { btn.disabled = true; btn.textContent = '読み込み中…'; }
     try {
-      const r = await api(`/api/threads/${id}?before_ordinal=${d.items[0].ordinal}&limit=${limit}`);
+      const r = await api(`/api/threads/${id}?before_ordinal=${d.items[0].ordinal}&limit=${limit}&compact=1`);
       if (S.detail?.thread?.id !== id) return false;
       const cur = S.detail;
       const first = cur.items[0].ordinal;
@@ -535,6 +540,8 @@ export function createEffects({ store }) {
       cur.items = [...older, ...cur.items];
       cur.has_more = r.has_more === true && older.length > 0;
       cur.attachments = mergeById(cur.attachments, r.attachments || []);
+      cur.runs = mergeRuns(cur.runs, r.runs);
+      if (cur.context && r.run_costs) cur.context.run_costs = { ...r.run_costs, ...(cur.context.run_costs || {}) };
       S.loadingOlder = null;
       renderKeepingAnchor();
       return older.length > 0;
@@ -1779,12 +1786,19 @@ export function createEffects({ store }) {
     renderHeader(); renderHero(); renderComposer(); renderStatPill();
     setRail(S.rail);
     connectWs();
+    // Start every independent request now and apply the replies in the original order below, so the
+    // slowest probe (providers) no longer delays the projects, thread list and open thread.
+    const metaReq = Promise.all([
+      api('/api/meta').catch(() => null),
+      api('/api/providers').catch(() => []),
+      api('/api/pause-all').catch(() => null),
+    ]);
+    const projectsReq = api('/api/projects');
+    const threadsReq = api('/api/threads?include_archived=true&limit=500', { revalidate: true });
+    const detailReq = hashId && !onBoard ? api(`/api/threads/${hashId}?limit=${PAGE_SIZE}&compact=1`) : null;
+    for (const req of [projectsReq, threadsReq, detailReq]) req?.catch(() => {}); // awaited (and reported) below
     try {
-      const [meta, providers, pauseState] = await Promise.all([
-        api('/api/meta').catch(() => null),
-        api('/api/providers').catch(() => []),
-        api('/api/pause-all').catch(() => null),
-      ]);
+      const [meta, providers, pauseState] = await metaReq;
       const behavior = meta?.follow_up_behavior && !ls.get('t3.behavior', '')
         ? (meta.follow_up_behavior === 'queue' ? 'queue' : 'steer')
         : undefined;
@@ -1797,10 +1811,10 @@ export function createEffects({ store }) {
       });
       renderPauseAll();
       if (S.wsOk && meta) setConn('ok', `接続済み · v${meta.version}`);
-      await loadProjects();
+      await loadProjects(projectsReq);
       dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(S.projectId) } });
       renderComposer(); renderStatPill(); renderContextPanel(); loadDbStats(); loadUsage(7);
-      await loadThreads();
+      await loadThreads(threadsReq);
       if (!S.threadId && !hashId && !onBoard) {
         preferActiveProject();
         dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(S.projectId) } });
@@ -1811,12 +1825,23 @@ export function createEffects({ store }) {
       toast(`初期化に失敗: ${e.message}`, 'err', 6000);
     }
     if (onBoard) openBoard({ push: false });
-    else if (hashId) await openThread(hashId, { push: false });
+    else if (hashId) await openThread(hashId, { push: false, prefetched: detailReq });
     else if (!isCoarse() && !$('dialog[open]')) ta().focus();
     $('#app').classList.add('ready');
     setTimeout(loadUsageLimits, 600);
     setTimeout(routines.refreshRoutinePill, 900);
-    setInterval(() => { if (!document.hidden) { loadThreads().catch(() => {}); refreshPauseAll(); } }, 15000);
+    // The WebSocket pushes changes, so while it is up this is only a slow safety net (a 304 when nothing changed).
+    let polls = 0;
+    setInterval(() => {
+      if (document.hidden) return;
+      polls += 1;
+      if (S.wsOk && polls % 4 !== 0) return;
+      loadThreads().catch(() => {});
+      refreshPauseAll();
+    }, 15000);
+    const syncHidden = () => document.documentElement.classList.toggle('tab-hidden', document.hidden);
+    document.addEventListener('visibilitychange', syncHidden);
+    syncHidden();
     setInterval(() => { if (!document.hidden) loadUsage(7); }, 5 * 60000);
     setInterval(() => { if (!document.hidden) routines.refreshRoutinePill(); }, 5 * 60000);
     setInterval(tickSwarmTimes, 30000);

@@ -952,8 +952,12 @@ export function createUsageMonitor({
     const runs = state.detail?.runs;
     if (runs) {
       const sum = (k) => runs.reduce((a, r) => a + (Number(r[k]) || 0), 0);
-      parts.push(h('span', { class: 'sp', title: 'このスレッドの Run 数', dataset: { utab: 'model' }, text: `${fmtNum(runs.length)} runs` }));
-      const up = sum('input_tokens'); const down = sum('output_tokens');
+      // A compact detail only lists the visible runs, so prefer the server's thread-wide totals.
+      const ctx = state.detail?.context;
+      const runCount = Number(ctx?.runs_count ?? runs.length);
+      parts.push(h('span', { class: 'sp', title: 'このスレッドの Run 数', dataset: { utab: 'model' }, text: `${fmtNum(runCount)} runs` }));
+      const up = ctx?.total_input_tokens != null ? Number(ctx.total_input_tokens) || 0 : sum('input_tokens');
+      const down = ctx?.total_output_tokens != null ? Number(ctx.total_output_tokens) || 0 : sum('output_tokens');
       if (up || down) parts.push(h('span', { class: 'sp', title: 'このスレッドの入力 / 出力トークン', dataset: { utab: 'model' }, text: `↑${fmtTok(up)} ↓${fmtTok(down)}` }));
       const estCost = Number(state.detail?.context?.estimated_cost_usd) || 0;
       if (estCost > 0) parts.push(h('span', { class: 'sp', title: 'このスレッドの推定コスト', dataset: { utab: 'model' }, text: fmtUsd(estCost) }));

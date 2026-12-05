@@ -87,3 +87,5 @@ textarea.inp { resize: vertical; line-height: 1.6; }
 .mono-badge { --hue: 217; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; flex: none; border-radius: 5px; font: 700 10.5px/1 var(--font); color: hsl(var(--hue) 85% 76%); background: hsl(var(--hue) 70% 52% / .2); }
 .mono-badge.sm { width: 15px; height: 15px; border-radius: 4px; font-size: 9px; }
 [data-theme="light"] .mono-badge { color: hsl(var(--hue) 70% 34%); background: hsl(var(--hue) 75% 52% / .14); }
+/* A hidden tab keeps no looping animation running. */
+html.tab-hidden *, html.tab-hidden *::before, html.tab-hidden *::after { animation-play-state: paused !important; }

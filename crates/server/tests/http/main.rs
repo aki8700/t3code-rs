@@ -6,6 +6,7 @@ mod common;
 mod contract;
 mod exec;
 mod lifecycle;
+mod perf;
 mod projects;
 mod providers;
 mod swarm;

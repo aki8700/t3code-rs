@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration as StdDuration, Instant},
 };
@@ -19,6 +19,8 @@ use super::{
 };
 
 const LIMITS_CACHE_TTL: StdDuration = StdDuration::from_secs(60);
+/// A stale snapshot older than this is not served; the caller waits for a fresh probe.
+const LIMITS_MAX_STALE: StdDuration = StdDuration::from_secs(600);
 
 #[derive(Debug, Clone)]
 struct RuntimeRateLimit {
@@ -139,6 +141,41 @@ impl UsageLimitsCache {
                 message: message.to_owned(),
             },
         );
+    }
+
+    /// Like `fetch`, but a stale snapshot is returned at once while a probe refreshes it behind the
+    /// request. Only a cold cache, a very old snapshot or `refresh` waits for the CLIs.
+    pub(crate) async fn fetch_swr(
+        self: &Arc<Self>,
+        config: &Arc<ServerConfig>,
+        home: Option<PathBuf>,
+        refresh: bool,
+    ) -> UsageLimitsResponse {
+        if !refresh {
+            let snapshot = self
+                .cached
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .filter(|entry| entry.stamp.elapsed() < LIMITS_MAX_STALE)
+                .map(|entry| {
+                    (
+                        entry.stamp.elapsed() >= LIMITS_CACHE_TTL,
+                        entry.response.clone(),
+                    )
+                });
+            if let Some((stale, response)) = snapshot {
+                if stale {
+                    let this = Arc::clone(self);
+                    let config = Arc::clone(config);
+                    tokio::spawn(async move {
+                        this.fetch(&config, home.as_deref(), true).await;
+                    });
+                }
+                return self.overlay_runtime(response);
+            }
+        }
+        self.fetch(config, home.as_deref(), refresh).await
     }
 
     pub(crate) async fn fetch(

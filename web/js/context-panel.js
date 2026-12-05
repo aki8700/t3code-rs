@@ -81,7 +81,7 @@ export function createContextPanel({
       thread: t, sel, windowSize, used, pct, level, remaining, source,
       input, output, cacheRead, cacheWrite, cacheHit,
       totalInput, totalOutput, totalDuration, totalRawBytes, breakdown,
-      runsCount: runs.length, compaction: ctx?.compaction || null,
+      runsCount: Number(ctx?.runs_count ?? runs.length), compaction: ctx?.compaction || null,
     };
   }
 

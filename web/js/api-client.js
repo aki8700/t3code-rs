@@ -17,9 +17,14 @@ export function createApiClient({
   blobCacheMax = 120,
 } = {}) {
   const blobCache = new Map(); // attachment id -> Promise<object URL>, oldest first
+  // In-memory only: GET path -> last body with its ETag, so an unchanged poll costs a 304.
+  const etagCache = new Map();
+  const etagCacheMax = 32;
 
-  async function api(path, { method = 'GET', json, form, signal } = {}) {
+  async function api(path, { method = 'GET', json, form, signal, revalidate = false } = {}) {
     const headers = {};
+    const cached = revalidate && method === 'GET' ? etagCache.get(path) : null;
+    if (cached) headers['If-None-Match'] = cached.etag;
     const token = getToken?.();
     if (token) headers.Authorization = `Bearer ${token}`;
     let body;
@@ -37,6 +42,8 @@ export function createApiClient({
       signal,
       referrerPolicy: 'no-referrer',
     });
+    // A 304 is not `ok`, so it must be handled before the error path. Each call gets a fresh parse.
+    if (res.status === 304 && cached) return cached.isJson ? JSON.parse(cached.body) : cached.body;
     if (!res.ok) {
       let msg = res.statusText || `HTTP ${res.status}`;
       let code = null;
@@ -55,7 +62,16 @@ export function createApiClient({
     }
     if (res.status === 204) return null;
     const ct = res.headers.get('content-type') || '';
-    return ct.includes('json') ? res.json() : res.text();
+    const isJson = ct.includes('json');
+    const etag = revalidate && method === 'GET' ? res.headers.get('etag') : null;
+    if (etag) {
+      const body = await res.text();
+      etagCache.delete(path);
+      etagCache.set(path, { etag, body, isJson });
+      while (etagCache.size > etagCacheMax) etagCache.delete(etagCache.keys().next().value);
+      return isJson ? JSON.parse(body) : body;
+    }
+    return isJson ? res.json() : res.text();
   }
 
   function releaseBlob(id) {

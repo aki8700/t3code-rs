@@ -45,3 +45,29 @@ test('attachmentBlobUrl caches and evicts oldest entries past blobCacheMax', asy
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(revoked, ['blob:1']);
 });
+
+test('revalidate sends If-None-Match and serves a fresh parse of the cached body on 304', async () => {
+  const seen = [];
+  const client = createApiClient({
+    getToken: () => '',
+    fetchImpl: async (path, opts) => {
+      seen.push(opts.headers['If-None-Match'] || null);
+      if (opts.headers['If-None-Match'] === 'W/"v1"') return { ok: false, status: 304, headers: new Headers() };
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json', etag: 'W/"v1"' }),
+        text: async () => JSON.stringify([{ id: 'a' }]),
+        json: async () => [{ id: 'a' }],
+      };
+    },
+  });
+  const first = await client.api('/api/threads', { revalidate: true });
+  first[0].id = 'mutated';
+  const second = await client.api('/api/threads', { revalidate: true });
+  assert.deepEqual(seen, [null, 'W/"v1"']);
+  assert.deepEqual(second, [{ id: 'a' }]);
+  // Without the option nothing is cached or conditional.
+  await client.api('/api/threads');
+  assert.equal(seen[2], null);
+});

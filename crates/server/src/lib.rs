@@ -5,10 +5,12 @@
 mod assets;
 pub mod auth;
 mod compact;
+mod compression;
 pub mod coordinator;
 mod export;
 pub mod gemini_app;
 mod limits;
+mod perf_cache;
 pub mod privacy;
 mod provider_hold;
 mod resume;
@@ -57,6 +59,9 @@ pub struct ServerState {
     usage_home: Option<PathBuf>,
     usage_cache: Arc<Mutex<usage::UsageScanCache>>,
     limits_cache: Arc<limits::UsageLimitsCache>,
+    provider_health: Arc<perf_cache::SwrCell<Vec<t3_core::ProviderHealth>>>,
+    routines_cache: Arc<perf_cache::SwrCell<Result<routines::RoutinesReport, String>>>,
+    workspace_meta_cache: Arc<perf_cache::KeyedSwr<PathBuf, workspace_meta::WorkspaceMeta>>,
     shells: shell::ActiveShells,
     mcp: Arc<McpServer<RunCoordinator>>,
     daemon_lock: Arc<DaemonLock>,
@@ -111,6 +116,9 @@ impl ServerState {
             usage_home: std::env::home_dir(),
             usage_cache: Arc::new(Mutex::new(usage::UsageScanCache::default())),
             limits_cache,
+            provider_health: Arc::default(),
+            routines_cache: Arc::default(),
+            workspace_meta_cache: Arc::new(perf_cache::KeyedSwr::new(64)),
             shells: shell::ActiveShells::default(),
             task_board_cache: routes::TaskBoardSnapshotCache::default(),
         };
@@ -165,6 +173,7 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
     let _snapshot_pruning = SnapshotPruningTask(tokio::spawn(async move {
         prune_known_project_snapshots(&pruning_store).await;
     }));
+    let state_for_prewarm = state.clone();
     let coordinator = state.coordinator.clone();
     let _daemon_lock = state.daemon_lock.clone();
     let _sleep_guard = sleep_guard::spawn(coordinator.clone());
@@ -190,6 +199,7 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
     let servers = async { tokio::try_join!(async { public.await }, internal).map(|_| ()) };
     tokio::pin!(servers);
     tracing::info!(address = %public_address, "t3d listening");
+    prewarm_caches(state_for_prewarm);
     tokio::select! {
         result = &mut servers => {
             coordinator.interrupt_all().await;
@@ -206,6 +216,34 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
         }
     }
     .map_err(internal_io)
+}
+
+/// Fills the slow caches in the background so the first UI request after a restart is fast.
+fn prewarm_caches(state: ServerState) {
+    tokio::spawn(async move {
+        let providers = state.coordinator.0.providers.clone();
+        let health = state
+            .provider_health
+            .get(routes::PROVIDER_HEALTH_TTL, false, move || {
+                let providers = providers.clone();
+                async move { providers.health_all().await }
+            });
+        let limits = state
+            .limits_cache
+            .fetch_swr(&state.config, state.usage_home.clone(), false);
+        let stats = state.store.db_stats();
+        let (store, routines, home) = (
+            state.store.clone(),
+            state.routines.clone(),
+            state.usage_home.clone(),
+        );
+        let routine_report = state
+            .routines_cache
+            .get(routes::ROUTINES_TTL, false, move || {
+                routes::routines_report(store.clone(), routines.clone(), home.clone())
+            });
+        let (_, _, _, _) = tokio::join!(health, limits, stats, routine_report);
+    });
 }
 
 async fn prune_known_project_snapshots(store: &SqliteStore) {

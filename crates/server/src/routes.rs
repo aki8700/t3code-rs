@@ -12,6 +12,7 @@ mod typst;
 mod worktrees;
 
 pub(crate) use error::{ApiError, ApiResult, PageQuery, clamp_page_limit};
+pub(crate) use routines::routines_report;
 pub(crate) use task_board::TaskBoardSnapshotCache;
 
 use crate::{ServerState, assets, auth::authenticate};
@@ -22,6 +23,10 @@ use axum::{
     routing::get,
 };
 use tower_http::set_header::SetResponseHeaderLayer;
+
+pub(crate) const PROVIDER_HEALTH_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const ROUTINES_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const WORKSPACE_META_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn router(state: ServerState) -> Router {
     let api = Router::new()
@@ -61,5 +66,6 @@ fn authenticated(router: Router<ServerState>, state: ServerState) -> Router {
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
+        .layer(middleware::from_fn(crate::compression::gzip_response))
         .with_state(state)
 }

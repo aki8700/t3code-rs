@@ -487,40 +487,63 @@ impl Store for SqliteStore {
     }
 
     async fn db_stats(&self) -> CoreResult<DbStats> {
-        self.with_reader(|connection| {
-            connection
-                .query_row(
-                    "SELECT (SELECT page_count FROM pragma_page_count) *
-                        (SELECT page_size FROM pragma_page_size),
-                    (SELECT count(*) FROM threads), (SELECT count(*) FROM runs),
-                    (SELECT count(*) FROM turn_items),
-                    (SELECT coalesce(sum(raw_bytes), 0) FROM turn_items),
-                    (SELECT coalesce(sum(length(CAST(payload_text AS BLOB))), 0) FROM turn_items)
-                        + (SELECT coalesce(sum(compressed_bytes), 0) FROM blob_store),
-                    (SELECT count(*) FROM blob_store), (SELECT count(*) FROM attachments)",
-                    [],
-                    |row| {
-                        let raw_payload_bytes: u64 = row.get(4)?;
-                        let stored_payload_bytes: u64 = row.get(5)?;
-                        Ok(DbStats {
-                            db_size_bytes: row.get(0)?,
-                            threads_count: row.get(1)?,
-                            runs_count: row.get(2)?,
-                            turn_items_count: row.get(3)?,
-                            raw_payload_bytes,
-                            stored_payload_bytes,
-                            compression_ratio: if raw_payload_bytes == 0 {
-                                1.0
-                            } else {
-                                stored_payload_bytes as f64 / raw_payload_bytes as f64
-                            },
-                            dedup_blobs_count: row.get(6)?,
-                            attachments_count: row.get(7)?,
-                        })
-                    },
-                )
-                .map_err(storage_error)
-        })
-        .await
+        let generation = self.write_generation();
+        if let Some((cached_gen, stats)) = self
+            .connections
+            .db_stats_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            && *cached_gen == generation
+        {
+            return Ok(stats.clone());
+        }
+        let stats = self
+            .with_reader(|connection| {
+                connection
+                    .query_row(
+                        "SELECT (SELECT page_count FROM pragma_page_count) *
+                            (SELECT page_size FROM pragma_page_size),
+                        (SELECT count(*) FROM threads), (SELECT count(*) FROM runs),
+                        items.count, items.raw_bytes,
+                        items.inline_bytes + (SELECT coalesce(sum(compressed_bytes), 0) FROM blob_store),
+                        (SELECT count(*) FROM blob_store), (SELECT count(*) FROM attachments)
+                     FROM (SELECT count(*) AS count, coalesce(sum(raw_bytes), 0) AS raw_bytes,
+                            coalesce(sum(length(CAST(payload_text AS BLOB))), 0) AS inline_bytes
+                           FROM turn_items) AS items",
+                        [],
+                        |row| {
+                            let raw_payload_bytes: u64 = row.get(4)?;
+                            let stored_payload_bytes: u64 = row.get(5)?;
+                            Ok(DbStats {
+                                db_size_bytes: row.get(0)?,
+                                threads_count: row.get(1)?,
+                                runs_count: row.get(2)?,
+                                turn_items_count: row.get(3)?,
+                                raw_payload_bytes,
+                                stored_payload_bytes,
+                                compression_ratio: if raw_payload_bytes == 0 {
+                                    1.0
+                                } else {
+                                    stored_payload_bytes as f64 / raw_payload_bytes as f64
+                                },
+                                dedup_blobs_count: row.get(6)?,
+                                attachments_count: row.get(7)?,
+                            })
+                        },
+                    )
+                    .map_err(storage_error)
+            })
+            .await?;
+        // Only keep the result when no write landed while it was computed.
+        if self.write_generation() == generation {
+            *self
+                .connections
+                .db_stats_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some((generation, stats.clone()));
+        }
+        Ok(stats)
     }
 }

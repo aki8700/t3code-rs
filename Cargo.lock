@@ -3220,6 +3220,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "futures-util",
  "libc",
  "serde",
  "serde_json",
@@ -3240,6 +3241,7 @@ dependencies = [
  "blake3",
  "bytes",
  "chrono",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "http",

@@ -198,8 +198,8 @@ export function createSidebarView({
   }
   const renderSidebarSoon = rafFn(renderSidebar);
 
-  async function loadThreads() {
-    const list = await api('/api/threads?include_archived=true&limit=500');
+  async function loadThreads(prefetched) {
+    const list = await (prefetched ?? api('/api/threads?include_archived=true&limit=500', { revalidate: true }));
     S.threads = Array.isArray(list) ? list : [];
     syncSubscriptions?.();
     renderSidebar();
@@ -207,8 +207,8 @@ export function createSidebarView({
   }
   const loadThreadsSoon = debounceFn(() => loadThreads().catch(() => {}), 300);
 
-  async function loadProjects() {
-    S.projects = await api('/api/projects');
+  async function loadProjects(prefetched) {
+    S.projects = await (prefetched ?? api('/api/projects'));
     if (!projectById(S.projectId)) S.projectId = S.projects[0]?.id || '';
     lsObj.set('t3.project', S.projectId);
     renderSidebar();

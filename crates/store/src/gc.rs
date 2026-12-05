@@ -109,6 +109,8 @@ impl SqliteStore {
                 writer: Mutex::new(connection),
                 readers: Vec::new(),
                 next_reader: AtomicUsize::new(0),
+                write_gen: AtomicU64::new(1),
+                db_stats_cache: Mutex::new(None),
                 _checkpoint: None,
                 _storage_lock: storage_lock,
             }),

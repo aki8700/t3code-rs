@@ -113,12 +113,20 @@ async fn project_workspace_meta(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<crate::workspace_meta::WorkspaceMeta>> {
     let project = state.store.get_project(id).await?;
+    let root = project.workspace_root;
+    let home = state.usage_home.clone();
+    let key = root.clone();
     Ok(Json(
-        crate::workspace_meta::scan_workspace_with_home(
-            &project.workspace_root,
-            state.usage_home.as_deref(),
-        )
-        .await,
+        state
+            .workspace_meta_cache
+            .get(key, super::WORKSPACE_META_TTL, false, move || {
+                let root = root.clone();
+                let home = home.clone();
+                async move {
+                    crate::workspace_meta::scan_workspace_with_home(&root, home.as_deref()).await
+                }
+            })
+            .await,
     ))
 }
 

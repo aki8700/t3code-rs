@@ -49,6 +49,29 @@ test('keepOlderPages preserves already loaded earlier items and attachments when
   assert.deepEqual(merged.attachments.map((x) => x.id), ['a1', 'a2']);
 });
 
+test('keepOlderPages keeps the runs and run costs of already loaded older pages', () => {
+  const prev = {
+    thread: { id: 't-1' },
+    items: [{ id: 'i1', ordinal: 1, run_id: 'r1' }, { id: 'i3', ordinal: 3, run_id: 'r2' }],
+    has_more: false,
+    attachments: [],
+    runs: [{ id: 'r1', ordinal: 1 }, { id: 'r2', ordinal: 2 }],
+    context: { run_costs: { r1: 0.5, r2: 1 } },
+  };
+  const fresh = {
+    thread: { id: 't-1' },
+    items: [{ id: 'i3', ordinal: 3, run_id: 'r2' }, { id: 'i4', ordinal: 4, run_id: 'r3' }],
+    has_more: true,
+    attachments: [],
+    runs: [{ id: 'r3', ordinal: 3 }, { id: 'r2', ordinal: 2, status: 'completed' }],
+    context: { run_costs: { r3: 2 } },
+  };
+  const merged = keepOlderPages(fresh, prev);
+  assert.deepEqual(merged.runs.map((r) => r.id), ['r1', 'r2', 'r3']);
+  assert.equal(merged.runs[1].status, 'completed');
+  assert.deepEqual(merged.context.run_costs, { r1: 0.5, r2: 1, r3: 2 });
+});
+
 test('safeMdFilename sanitizes unsafe characters and falls back to thread id prefix', () => {
   assert.equal(safeMdFilename('Fix: auth/token *bug*', '12345678-abcd'), 'Fix-authtoken-bug.md');
   assert.equal(safeMdFilename('   ///   ', '12345678-abcd'), 'thread-12345678.md');

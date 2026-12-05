@@ -101,8 +101,26 @@ async fn monitor(
     ))
 }
 
-async fn providers(State(state): State<ServerState>) -> Json<Vec<ProviderHealth>> {
-    Json(state.coordinator.0.providers.health_all().await)
+#[derive(Deserialize)]
+struct ProvidersQuery {
+    #[serde(default, deserialize_with = "super::error::deserialize_query_bool")]
+    refresh: bool,
+}
+
+async fn providers(
+    State(state): State<ServerState>,
+    Query(query): Query<ProvidersQuery>,
+) -> Json<Vec<ProviderHealth>> {
+    let registry = state.coordinator.0.providers.clone();
+    Json(
+        state
+            .provider_health
+            .get(super::PROVIDER_HEALTH_TTL, query.refresh, move || {
+                let registry = registry.clone();
+                async move { registry.health_all().await }
+            })
+            .await,
+    )
 }
 
 #[derive(Deserialize)]

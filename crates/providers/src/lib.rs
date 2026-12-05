@@ -84,11 +84,9 @@ impl ProviderRegistry {
     }
 
     pub async fn health_all(&self) -> Vec<ProviderHealth> {
-        let mut health = Vec::with_capacity(self.order.len());
-        for id in &self.order {
-            health.push(self.drivers[id].health_check().await);
-        }
-        health
+        // Probes spawn external CLIs, so run them concurrently; join_all keeps configuration order.
+        futures_util::future::join_all(self.order.iter().map(|id| self.drivers[id].health_check()))
+            .await
     }
 
     pub fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
