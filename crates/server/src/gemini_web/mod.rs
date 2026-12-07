@@ -13,7 +13,7 @@ use self::{
     },
     tools::{
         TurnToolGate, execute_readonly_tool, format_tool_results_message, maybe_prepare_prompt,
-        parse_tool_calls,
+        parse_tool_call_blocks, parse_tool_calls,
     },
 };
 
@@ -57,6 +57,10 @@ struct TurnImages {
 const GEMINI_APP_HOME: &str = "https://gemini.google.com/app";
 const MAX_TOOL_ROUNDS: usize = 3;
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
+/// Gemini accepts follow-ups in a new conversation only after about 2–3 minutes
+/// (measured 2026-12-07); retry for up to 5 minutes.
+const FOLLOW_UP_RETRY_DELAY: Duration = Duration::from_secs(30);
+const FOLLOW_UP_RETRIES: u32 = 10;
 
 fn poll_interval(config: &ServerConfig) -> Duration {
     Duration::from_millis(
@@ -113,6 +117,17 @@ impl ActiveTurnRegistry {
         }
     }
 
+    /// Pages held by other in-flight turns, which a new turn must not take over.
+    async fn busy_pages(&self, except: Uuid) -> Vec<String> {
+        self.turns
+            .lock()
+            .await
+            .iter()
+            .filter(|(id, _)| **id != except)
+            .filter_map(|(_, turn)| turn.page_label.clone())
+            .collect()
+    }
+
     async fn get(&self, run_id: Uuid) -> Option<ActiveTurn> {
         self.turns.lock().await.get(&run_id).cloned()
     }
@@ -158,7 +173,9 @@ impl Driver {
     fn emit_blocked(tx: &UnboundedSender<StreamEvent>, reason: BlockedReason) {
         let _ = tx.send(StreamEvent::Failed {
             message: reason.user_message(),
-            reset_at: None,
+            reset_at: reason
+                .retry_after()
+                .map(|wait| (chrono::Utc::now() + wait).to_rfc3339()),
             error_code: Some(reason.error_code().to_owned()),
         });
     }
@@ -232,6 +249,7 @@ impl ProviderDriver for Driver {
             &target_url,
             saved_session.as_ref().and_then(|s| s.task_space_id),
             saved_session.as_ref().and_then(|s| s.page_label.as_deref()),
+            &self.active.busy_pages(req.run_id).await,
         )
         .await
         {
@@ -278,7 +296,7 @@ impl ProviderDriver for Driver {
             session_emitted = true;
         }
 
-        let (initial_prompt, _tools_requested) = maybe_prepare_prompt(raw_prompt);
+        let (initial_prompt, _tools_requested) = maybe_prepare_prompt(raw_prompt, req.is_swarm);
         let mut tool_gate = TurnToolGate::new(
             current_url.clone(),
             probe.model_turns,
@@ -298,21 +316,39 @@ impl ProviderDriver for Driver {
                 return Ok(());
             }
 
-            let submit_result = submit_or_reconcile(
-                &bin,
-                task_space_id,
-                &page_label,
-                &current_url,
-                model,
-                (round == 0).then_some(effort).flatten(),
-                &next_prompt,
-                if round == 0 { &images.paths } else { &[] },
-                if round == 0 { &images.mime_types } else { &[] },
-                if round == 0 { &images.sizes } else { &[] },
-                baseline_user_turns,
-                baseline_model_turns,
-            )
-            .await;
+            let mut rejected_follow_ups = 0;
+            let submit_result = loop {
+                let result = submit_or_reconcile(
+                    &bin,
+                    task_space_id,
+                    &page_label,
+                    &current_url,
+                    model,
+                    (round == 0).then_some(effort).flatten(),
+                    &next_prompt,
+                    if round == 0 { &images.paths } else { &[] },
+                    if round == 0 { &images.mime_types } else { &[] },
+                    if round == 0 { &images.sizes } else { &[] },
+                    baseline_user_turns,
+                    baseline_model_turns,
+                )
+                .await;
+                match result {
+                    Err(reason)
+                        if reason.follow_up_rejected()
+                            && rejected_follow_ups < FOLLOW_UP_RETRIES
+                            && !cancelled.load(Ordering::Acquire) =>
+                    {
+                        rejected_follow_ups += 1;
+                        tracing::info!(run_id = %req.run_id, attempt = rejected_follow_ups, "Gemini Web rejected a follow-up in a new conversation; retrying");
+                        sleep(FOLLOW_UP_RETRY_DELAY).await;
+                    }
+                    result => break result,
+                }
+            };
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
 
             match submit_result {
                 Ok(after_submit_url) => {
@@ -405,7 +441,10 @@ impl ProviderDriver for Driver {
             )
             .await?;
 
-            let calls = parse_tool_calls(&answer);
+            let mut calls = parse_tool_calls(&answer);
+            if calls.is_empty() {
+                calls = parse_tool_call_blocks(&poll_out.latest_code_blocks);
+            }
             if calls.is_empty() || round == MAX_TOOL_ROUNDS {
                 break;
             }

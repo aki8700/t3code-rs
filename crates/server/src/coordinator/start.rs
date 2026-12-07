@@ -213,6 +213,7 @@ impl RunCoordinator {
             attachments,
             mcp_injection,
             harness_kind,
+            is_swarm,
         };
         let run = store
             .start_queued_run(run_id, selection.clone(), resume_session_id.clone())

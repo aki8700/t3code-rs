@@ -17,8 +17,12 @@ def load_state():
 
 
 def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    # Tests poll this file while the fixture runs; replace it atomically so a
+    # reader never sees a half-written document.
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
 
 
 def emit_marker(state, payload):
@@ -70,10 +74,9 @@ def main():
 
         if state.get("open_override_url"):
             state["current_url"] = state["open_override_url"]
-        elif inp["target_url"] != "https://gemini.google.com/app":
+        else:
+            # Opening navigates to the exact target; `/app` is always a new chat.
             state["current_url"] = inp["target_url"]
-        elif not state.get("current_url"):
-            state["current_url"] = "https://gemini.google.com/app"
 
         save_state(state)
         out = {
