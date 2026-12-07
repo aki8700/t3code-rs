@@ -100,6 +100,8 @@ pub struct TurnRequest {
     pub attachments: Vec<Attachment>,
     pub mcp_injection: Option<McpInjectionSpec>,
     pub harness_kind: HarnessKind,
+    /// True when the thread is a swarm coordinator or worker.
+    pub is_swarm: bool,
 }
 
 #[async_trait]

@@ -454,6 +454,7 @@ async fn t3_74_measurement_fixtures() {
             attachments: Vec::new(),
             mcp_injection: None,
             harness_kind: t3_core::HarnessKind::Standard,
+            is_swarm: false,
         };
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         t3_providers::MockDriver::new()

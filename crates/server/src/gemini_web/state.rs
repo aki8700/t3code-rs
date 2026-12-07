@@ -165,7 +165,26 @@ pub enum BlockedReason {
     BrowserUnavailable { detail: String },
 }
 
+/// Gemini's short burst throttle, shown while the 5-hour and weekly quota still has room.
+const THROTTLE_RETRY_SECS: i64 = 120;
+
 impl BlockedReason {
+    /// How long to hold before an automatic retry, for a transient throttle only.
+    pub fn retry_after(&self) -> Option<chrono::Duration> {
+        let Self::UsageLimit { detail } = self else {
+            return None;
+        };
+        (detail.contains("リクエスト数が多すぎ")
+            || detail.to_ascii_lowercase().contains("too many requests"))
+        .then(|| chrono::Duration::seconds(THROTTLE_RETRY_SECS))
+    }
+
+    /// Gemini answers a follow-up in a conversation created a few minutes ago with
+    /// error 1211 and puts the prompt back in the composer; it is accepted later.
+    pub fn follow_up_rejected(&self) -> bool {
+        matches!(self, Self::DomChanged { detail, .. } if detail.contains("(1211)") || detail.contains("（1211）"))
+    }
+
     pub const fn error_code(&self) -> &'static str {
         match self {
             Self::LoginRequired { .. } => "gemini_web_login_required",
@@ -187,6 +206,10 @@ impl BlockedReason {
                 detail,
             } => format!(
                 "Gemini Web がブラウザの確認待ち（{prompt_kind}）で停止しました。Ego Lite で許可またはブロックを選択してから再実行してください。({detail})"
+            ),
+            Self::UsageLimit { detail } if self.retry_after().is_some() => format!(
+                "Gemini Web が短時間の送信回数を制限しました。利用上限ではないため、約{}分後に自動で再開します。({detail})",
+                THROTTLE_RETRY_SECS / 60
             ),
             Self::UsageLimit { detail } => format!(
                 "Gemini Web の利用上限に達したため停止しました。しばらく待ってから再実行してください。({detail})"
@@ -231,6 +254,10 @@ pub struct PageProbe {
     pub model_turns: usize,
     #[serde(default)]
     pub latest_model_text: String,
+    /// Raw text of each code block in the latest response. Gemini drops the
+    /// fence language (`t3-tool`) from the rendered text, so tool calls are read here.
+    #[serde(default)]
+    pub latest_code_blocks: Vec<String>,
     #[serde(default)]
     pub current_mode: Option<String>,
     #[serde(default)]
@@ -459,6 +486,38 @@ pub fn evaluate_reconciliation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_gemini_follow_up_rejection() {
+        let rejected = BlockedReason::DomChanged {
+            stage: TurnStage::Submitting,
+            detail: "Error: prompt was not sent: コンテンツを生成できませんでした。もう一度お試しください（1211）。".into(),
+        };
+        assert!(rejected.follow_up_rejected());
+        let other = BlockedReason::DomChanged {
+            stage: TurnStage::Submitting,
+            detail: "send button not found or disabled".into(),
+        };
+        assert!(!other.follow_up_rejected());
+    }
+
+    #[test]
+    fn burst_throttle_retries_soon_but_quota_limit_does_not() {
+        let throttled = BlockedReason::UsageLimit {
+            detail: "リクエスト数が多すぎます。しばらくしてからもう一度お試しください".into(),
+        };
+        assert_eq!(
+            throttled.retry_after(),
+            Some(chrono::Duration::seconds(120))
+        );
+        assert!(throttled.user_message().contains("自動で再開"));
+
+        let quota = BlockedReason::UsageLimit {
+            detail: "利用上限に達しました".into(),
+        };
+        assert_eq!(quota.retry_after(), None);
+        assert!(quota.user_message().contains("利用上限に達した"));
+    }
 
     #[test]
     fn parses_conversation_ids_and_canonicalizes_urls() {

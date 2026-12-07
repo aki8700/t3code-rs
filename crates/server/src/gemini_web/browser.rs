@@ -77,6 +77,7 @@ struct OpenInput<'a> {
     target_url: &'a str,
     task_space_id_hint: Option<i64>,
     page_label_hint: Option<&'a str>,
+    busy_page_labels: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -132,6 +133,9 @@ function extractProbe() {
     return ((body || node).innerText || '').trim();
   });
   const latestModelText = modelTexts.length ? modelTexts[modelTexts.length - 1] : '';
+  const latestCodeBlocks = modelNodes.length
+    ? [...modelNodes[modelNodes.length - 1].querySelectorAll('code-block')].map(cb => ((cb.querySelector('code') || cb).innerText || '').trim())
+    : [];
   return {
     url: location.href,
     login_detected: loginDetected,
@@ -142,6 +146,7 @@ function extractProbe() {
     last_user_text: lastUserText.slice(0, 500),
     model_turns: modelNodes.length,
     latest_model_text: latestModelText,
+    latest_code_blocks: latestCodeBlocks,
     current_mode: modeBtn ? ((modeBtn.innerText || modeBtn.getAttribute('aria-label') || '').trim() || null) : null,
     dom_issue: null
   };
@@ -163,12 +168,14 @@ pub async fn open_and_probe(
     target_url: &str,
     task_space_id_hint: Option<i64>,
     page_label_hint: Option<&str>,
+    busy_page_labels: &[String],
 ) -> Result<PageProbe, BlockedReason> {
     let input = serde_json::to_string(&OpenInput {
         space_name: TASK_SPACE_NAME,
         target_url,
         task_space_id_hint,
         page_label_hint,
+        busy_page_labels,
     })
     .map_err(|e| BlockedReason::BrowserUnavailable {
         detail: e.to_string(),
@@ -188,30 +195,27 @@ const task = !entry
       ? await takeOverTaskSpace(entry.id)
       : await taskSpace(entry.id);
 
-const pages = await task.pages();
-let page = INPUT.page_label_hint ? pages.find(p => p.label === INPUT.page_label_hint) : undefined;
-if (!page) {{
-  const tabs = await task.tabs();
-  const matchingTab = tabs.find(t => urlsCompatible(INPUT.target_url, t.url));
-  if (matchingTab) {{
-    page = matchingTab.label ? task.page(matchingTab.label) : await task.adopt(matchingTab.page);
-  }} else if (pages.length === 0 && tabs.length > 0) {{
-    page = await task.adopt(tabs[0].page);
-  }} else if (pages.length > 0) {{
-    const p1 = pages[0];
-    const p1Url = await p1.url().catch(() => "");
-    if (!p1Url || p1Url === "about:blank" || urlsCompatible(INPUT.target_url, p1Url)) {{
-      page = p1;
-    }} else {{
-      page = await task.newPage();
-    }}
-  }} else {{
-    page = await task.newPage();
-  }}
-}}
+// Opening needs an exact URL: `/app` starts a new chat, so a tab left on
+// `/app/<id>` by another thread must not be reused for it.
+const sameUrl = (a, b) => {{
+  const strip = (u) => String(u || '').split(/[?#]/)[0].replace(/\/+$/, '');
+  return strip(a) === strip(b);
+}};
+// The task space has a fixed page budget, so reuse any tab no other active turn
+// is using before opening a new one.
+const busy = new Set(INPUT.busy_page_labels);
+const free = (await task.tabs()).filter(t => !t.label || !busy.has(t.label));
+const blank = (u) => !u || u === "about:blank" || u.startsWith("chrome://newtab");
+const chosen = free.find(t => INPUT.page_label_hint && t.label === INPUT.page_label_hint)
+  || free.find(t => sameUrl(INPUT.target_url, t.url))
+  || free.find(t => blank(t.url))
+  || free[0];
+const page = !chosen
+  ? await task.newPage()
+  : chosen.label ? task.page(chosen.label) : await task.adopt(chosen.page);
 
 const curUrl = await page.url().catch(() => "");
-if (!urlsCompatible(INPUT.target_url, curUrl)) {{
+if (!sameUrl(INPUT.target_url, curUrl)) {{
   await page.goto(INPUT.target_url, {{ timeout: 25000 }});
 }}
 await page.waitForSelector('rich-textarea .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], a[href*="accounts.google.com/ServiceLogin"]', {{ timeout: 12000 }}).catch(() => {{}});
@@ -466,10 +470,46 @@ for (let attempt = 0; attempt < 16; attempt++) {{
 if (!sendTarget) {{
   throw new Error("send button not found or disabled");
 }}
-if (sendTarget.aria) {{
-  await page.click(`button[aria-label="${{sendTarget.aria.replace(/"/g, '\\"')}}"]`, {{ label: "Send prompt to Gemini Web" }});
-}} else {{
-  await page.click('button.send-button:not([disabled])', {{ label: "Send prompt to Gemini Web" }});
+// Gemini shows the user turn optimistically and can roll it back into the
+// composer, e.g. right after the previous answer finished. Delivery counts
+// only once the composer is empty and the model has started answering.
+const counts = (sel) => ({{
+  users: document.querySelectorAll('user-query, [data-message-author-role="user"]').length,
+  models: document.querySelectorAll('model-response').length,
+  draft: ((document.querySelector(sel) || {{}}).innerText || '').trim().length,
+  responding: [...document.querySelectorAll('button[aria-label]')]
+    .some(b => b.getClientRects().length > 0 && /回答を停止|生成を停止|Stop response|Stop generating/i.test(b.getAttribute('aria-label') || '')),
+}});
+const before = await page.evaluate(counts, editorSelector);
+let delivered = false;
+for (let attempt = 0; attempt < 2 && !delivered; attempt++) {{
+  if (attempt > 0) {{
+    await page.waitForTimeout(2000);
+    const draft = await page.evaluate(counts, editorSelector);
+    if (draft.draft === 0) break;
+  }}
+  if (sendTarget.aria) {{
+    await page.click(`button[aria-label="${{sendTarget.aria.replace(/"/g, '\\"')}}"]`, {{ label: "Send prompt to Gemini Web" }});
+  }} else {{
+    await page.click('button.send-button:not([disabled])', {{ label: "Send prompt to Gemini Web" }});
+  }}
+  delivered = await page.waitForFunction(
+    ([sel, base]) => {{
+      const users = document.querySelectorAll('user-query, [data-message-author-role="user"]').length;
+      const models = document.querySelectorAll('model-response').length;
+      const draft = ((document.querySelector(sel) || {{}}).innerText || '').trim().length;
+      const responding = [...document.querySelectorAll('button[aria-label]')]
+        .some(b => b.getClientRects().length > 0 && /回答を停止|生成を停止|Stop response|Stop generating/i.test(b.getAttribute('aria-label') || ''));
+      return users > base.users && draft === 0 && (responding || models > base.models);
+    }},
+    [editorSelector, before],
+    {{ timeout: 8000 }}
+  ).then(() => true, () => false);
+}}
+if (!delivered) {{
+  const alertText = await page.evaluate(() => [...document.querySelectorAll('[role="alert"], .mat-mdc-snack-bar-container')]
+    .filter(a => a.getClientRects().length > 0).map(a => (a.innerText || '').trim()).join(' ').slice(0, 200));
+  throw new Error("prompt was not sent: " + (alertText || "Gemini did not start answering after clicking send"));
 }}
 await page.waitForTimeout(600);
 const probe = await page.evaluate(extractProbe);
@@ -693,7 +733,7 @@ mod tests {
         let bin = t3_core::ServerConfig::default()
             .resolved_ego_browser_bin()
             .expect("ego-browser not found");
-        let probe = open_and_probe(&bin, "https://gemini.google.com/app", None, None)
+        let probe = open_and_probe(&bin, "https://gemini.google.com/app", None, None, &[])
             .await
             .expect("live open_and_probe should succeed");
         assert!(probe.url.contains("gemini.google.com/app"));

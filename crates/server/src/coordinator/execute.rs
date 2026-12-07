@@ -872,6 +872,7 @@ impl RunCoordinator {
                         attachments: Vec::new(),
                         mcp_injection: None,
                         harness_kind: request.harness_kind,
+                        is_swarm: request.is_swarm,
                     };
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     let worker = driver.run_turn(compact_req, tx);

@@ -70,10 +70,9 @@ def main():
 
         if state.get("open_override_url"):
             state["current_url"] = state["open_override_url"]
-        elif inp["target_url"] != "https://gemini.google.com/app":
+        else:
+            # Opening navigates to the exact target; `/app` is always a new chat.
             state["current_url"] = inp["target_url"]
-        elif not state.get("current_url"):
-            state["current_url"] = "https://gemini.google.com/app"
 
         save_state(state)
         out = {

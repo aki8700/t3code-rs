@@ -180,12 +180,15 @@ fn canonical_json(value: &Value) -> String {
 }
 
 /// If the prompt starts with `--tools`, strips the flag and attaches concise read-only tool instructions.
-pub fn maybe_prepare_prompt(raw_prompt: &str) -> (String, bool) {
+/// Enables the read-only tools for a `--tools` prompt or any swarm turn, whose
+/// prompt starts with project instructions or the board header instead.
+pub fn maybe_prepare_prompt(raw_prompt: &str, is_swarm: bool) -> (String, bool) {
     let trimmed = raw_prompt.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("--tools")
-        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        let user_body = rest.trim();
+    let flagged = trimmed
+        .strip_prefix("--tools")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    if flagged.is_some() || is_swarm {
+        let user_body = flagged.unwrap_or(trimmed).trim();
         let prompt = format!(
             "ローカル読み取り専用ツールを使用できます。必要な場合のみ ```t3-tool\\n{{\"tool\":\"<name>\",\"args\":{{...}}}}\\n``` 形式で 1 ブロックずつ出力してください。\n利用可能ツール: read_file(path, start_line?, end_line?), code_grep(query, path?), git_status(), git_diff(path?, staged?)\n\n{user_body}"
         );
@@ -195,6 +198,15 @@ pub fn maybe_prepare_prompt(raw_prompt: &str) -> (String, bool) {
 }
 
 /// Extracts ` ```t3-tool ... ``` ` JSON tool call blocks from a model response.
+/// Reads tool calls from rendered code blocks, whose fence language is not kept.
+pub fn parse_tool_call_blocks(blocks: &[String]) -> Vec<ToolCallRequest> {
+    blocks
+        .iter()
+        .filter_map(|block| serde_json::from_str::<ToolCallRequest>(block.trim()).ok())
+        .filter(|req| !req.tool.trim().is_empty())
+        .collect()
+}
+
 pub fn parse_tool_calls(response_text: &str) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
     let mut rest = response_text;
@@ -476,14 +488,30 @@ mod tests {
 
     #[test]
     fn parses_t3_tool_blocks_and_prepares_tools_flag() {
-        let (prepared, enabled) = maybe_prepare_prompt("--tools Cargo.toml を読んで");
+        let (prepared, enabled) = maybe_prepare_prompt("--tools Cargo.toml を読んで", false);
         assert!(enabled);
         assert!(prepared.contains("read_file"));
         assert!(prepared.ends_with("Cargo.toml を読んで"));
 
-        let (plain, plain_enabled) = maybe_prepare_prompt("普通の質問");
+        let (plain, plain_enabled) = maybe_prepare_prompt("普通の質問", false);
         assert!(!plain_enabled);
         assert_eq!(plain, "普通の質問");
+
+        let brief =
+            "Swarm board b.\nYou are w.\nYour swarm brief from coordinator:\nAGENTS.md を要約";
+        let (swarm, swarm_enabled) = maybe_prepare_prompt(brief, true);
+        assert!(swarm_enabled);
+        assert!(swarm.contains("read_file"));
+        assert!(swarm.ends_with(brief));
+
+        // Rendered Gemini text keeps only the code, not the `t3-tool` fence.
+        let rendered = vec![
+            "{\"tool\":\"read_file\",\"args\":{\"path\":\"NOTE.md\"}}".to_owned(),
+            "fn main() {}".to_owned(),
+        ];
+        let from_blocks = parse_tool_call_blocks(&rendered);
+        assert_eq!(from_blocks.len(), 1);
+        assert_eq!(from_blocks[0].args["path"], "NOTE.md");
 
         let parsed = parse_tool_calls(
             "確認します。\n```t3-tool\n{\"tool\":\"read_file\",\"args\":{\"path\":\"README.md\"}}\n```\n",

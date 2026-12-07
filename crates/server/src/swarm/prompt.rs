@@ -330,6 +330,10 @@ impl SwarmTurn {
                     r#"{"tool":"swarm_post_message","text":"@coordinator [done] result: ... verified: ... blockers: none files: ..."}"#
                 };
                 static_prefix.push_str("When swarm MCP is unavailable or requires approval, return plain action lines at the end of your response. The daemon runs those actions after the turn. Use only the lines needed, with your own arguments, and only one method per action.\n");
+                if provider == ProviderId::GeminiWeb {
+                    // The rendered Gemini answer drops markdown escapes such as `\"`.
+                    static_prefix.push_str("Put those action lines in one code block at the very end, so their JSON keeps its backslashes.\n");
+                }
                 for example in examples.lines() {
                     let _ = writeln!(static_prefix, "{marker} {example}");
                 }
