@@ -80,6 +80,12 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
             ("argon", Tier2Review),
             ("neon", Tier3Arch),
         ],
+        GeminiWeb => &[
+            ("auto", Tier1Fast),
+            ("fast", Tier1Fast),
+            ("thinking", Tier2Review),
+            ("pro", Tier3Arch),
+        ],
         Antigravity => &[
             ("gemini-4-hydrogen-medium", Tier1Fast),
             ("gemini-4-carbon-medium", Tier2Review),
@@ -142,6 +148,7 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
             }
         }
         ProviderId::GeminiApp => 0, // The app does not expose a context limit.
+        ProviderId::GeminiWeb => 0, // Gemini Web does not expose a context token limit.
         ProviderId::Antigravity => 512_000,
         ProviderId::Mock => 200_000,
         _ => 0,
@@ -154,6 +161,16 @@ fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
         ProviderId::Codex => (&["low", "medium", "high", "xhigh"], None, id),
         ProviderId::OpenCode => (&["low", "medium", "high", "max"], None, id),
         ProviderId::GeminiApp => (&["low", "standard", "high", "app"], None, id),
+        ProviderId::GeminiWeb => {
+            let label = match id {
+                "auto" => "Auto",
+                "fast" => "Fast",
+                "thinking" => "Thinking",
+                "pro" => "Pro",
+                _ => id,
+            };
+            (&[], None, label)
+        }
         ProviderId::Antigravity => antigravity_variant(id).map_or((&[], None, id), |variant| {
             (variant.effort_levels, variant.default_effort, variant.label)
         }),

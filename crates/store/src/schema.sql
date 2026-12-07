@@ -38,6 +38,18 @@ CREATE TABLE IF NOT EXISTS gemini_app_sessions (
     effort TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS gemini_web_sessions (
+    thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    conversation_url TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    task_space_id INTEGER,
+    page_label TEXT,
+    last_model_turns INTEGER NOT NULL DEFAULT 0,
+    executed_tool_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY NOT NULL,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

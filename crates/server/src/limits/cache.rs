@@ -483,7 +483,10 @@ async fn probe_all(
                 reset_credits: None,
                 windows: Vec::new(),
             },
-            ProviderId::Unknown(_) | ProviderId::GeminiApp | ProviderId::Mock => continue,
+            ProviderId::Unknown(_)
+            | ProviderId::GeminiApp
+            | ProviderId::GeminiWeb
+            | ProviderId::Mock => continue,
         };
         if provider != ProviderId::Antigravity
             && item.windows.is_empty()

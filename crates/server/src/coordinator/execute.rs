@@ -66,7 +66,10 @@ impl RunCoordinator {
         // Capture pre-run Git tree snapshot outside the global `active` lock (Astra B1)
         // so slow git subprocesses never block unrelated threads.
         let writes_workspace = thread.interaction_mode != InteractionMode::Plan
-            && current_selection.provider != ProviderId::GeminiApp;
+            && !matches!(
+                current_selection.provider,
+                ProviderId::GeminiApp | ProviderId::GeminiWeb
+            );
         let pre_tree = if writes_workspace {
             match GitManager::snapshot_tree(&workspace_dir).await {
                 Ok(Some(tree)) => match self

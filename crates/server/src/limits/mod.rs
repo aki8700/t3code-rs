@@ -206,6 +206,7 @@ fn provider_key(provider: ProviderId) -> &'static str {
         ProviderId::OpenCode => "open-code",
         ProviderId::Antigravity => "antigravity",
         ProviderId::GeminiApp => "gemini-app",
+        ProviderId::GeminiWeb => "gemini-web",
         ProviderId::Mock => "mock",
     }
 }
@@ -227,6 +228,7 @@ fn provider_label(provider: ProviderId) -> &'static str {
         ProviderId::OpenCode => "OpenCode",
         ProviderId::Antigravity => "Antigravity",
         ProviderId::GeminiApp => "Gemini for Mac",
+        ProviderId::GeminiWeb => "Gemini Web",
         ProviderId::Mock => "Mock",
     }
 }

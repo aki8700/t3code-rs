@@ -99,6 +99,7 @@ pub(crate) fn can_omit_mcp_fallback(
         // agy loads t3rs from its own registry, so injection alone does not guarantee it.
         ProviderId::Antigravity
         | ProviderId::GeminiApp
+        | ProviderId::GeminiWeb
         | ProviderId::Mock
         | ProviderId::Unknown(_) => false,
     }

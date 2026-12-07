@@ -71,7 +71,10 @@ impl RunCoordinator {
                                     .all(|c| c.is_ascii_alphanumeric() || c == b'-')
                         })
                 });
-        let desktop = selection.provider == ProviderId::GeminiApp;
+        let desktop = matches!(
+            selection.provider,
+            ProviderId::GeminiApp | ProviderId::GeminiWeb
+        );
         let handoff = if restarted || desktop {
             None
         } else if previous_run.is_some() && resume_session_id.is_none() {

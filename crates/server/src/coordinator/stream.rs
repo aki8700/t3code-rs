@@ -331,7 +331,7 @@ impl RunCoordinator {
                             && item.kind == TurnItemKind::AssistantMessage
                             && text_value(&item.payload) == Some(&text)
                     }) {
-                        if out.provider == ProviderId::GeminiApp {
+                        if matches!(out.provider, ProviderId::GeminiApp | ProviderId::GeminiWeb) {
                             out.assistant = text;
                         } else {
                             push_capped(&mut out.assistant, &text, out.reasoning.len());

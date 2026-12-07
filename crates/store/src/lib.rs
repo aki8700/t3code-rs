@@ -30,6 +30,18 @@ use t3_core::{
 };
 use uuid::Uuid;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiWebSession {
+    pub thread_id: Uuid,
+    pub conversation_url: String,
+    pub conversation_id: String,
+    pub model: String,
+    pub task_space_id: Option<i64>,
+    pub page_label: Option<String>,
+    pub last_model_turns: usize,
+    pub executed_tool_ids: Vec<String>,
+}
+
 const MIGRATIONS: &[&str] = &[
     "ALTER TABLE projects ADD COLUMN instructions TEXT",
     "ALTER TABLE projects ADD COLUMN verify_command TEXT",
@@ -350,6 +362,74 @@ impl SqliteStore {
             ).map_err(storage_error)?;
             Ok(())
         }).await
+    }
+
+    pub async fn gemini_web_session(&self, thread: Uuid) -> CoreResult<Option<GeminiWebSession>> {
+        self.with_reader(move |connection| {
+            connection
+                .query_row(
+                    "SELECT conversation_url, conversation_id, model, task_space_id, page_label, last_model_turns, executed_tool_ids_json
+                     FROM gemini_web_sessions WHERE thread_id = ?1",
+                    [thread.to_string()],
+                    |row| {
+                        let tools_json: String = row.get(6)?;
+                        let executed_tool_ids =
+                            serde_json::from_str::<Vec<String>>(&tools_json).unwrap_or_default();
+                        let turns_raw: i64 = row.get(5)?;
+                        Ok(GeminiWebSession {
+                            thread_id: thread,
+                            conversation_url: row.get(0)?,
+                            conversation_id: row.get(1)?,
+                            model: row.get(2)?,
+                            task_space_id: row.get(3)?,
+                            page_label: row.get(4)?,
+                            last_model_turns: usize::try_from(turns_raw.max(0)).unwrap_or(0),
+                            executed_tool_ids,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(storage_error)
+        })
+        .await
+    }
+
+    pub async fn upsert_gemini_web_session(&self, session: GeminiWebSession) -> CoreResult<()> {
+        self.with_writer(move |connection| {
+            let tools_json = serde_json::to_string(&session.executed_tool_ids)
+                .map_err(storage_error)?;
+            let turns_i64 = i64::try_from(session.last_model_turns).unwrap_or(i64::MAX);
+            connection
+                .execute(
+                    "INSERT INTO gemini_web_sessions (
+                        thread_id, conversation_url, conversation_id, model,
+                        task_space_id, page_label, last_model_turns, executed_tool_ids_json, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(thread_id) DO UPDATE SET
+                        conversation_url = excluded.conversation_url,
+                        conversation_id = excluded.conversation_id,
+                        model = excluded.model,
+                        task_space_id = excluded.task_space_id,
+                        page_label = excluded.page_label,
+                        last_model_turns = excluded.last_model_turns,
+                        executed_tool_ids_json = excluded.executed_tool_ids_json,
+                        updated_at = excluded.updated_at",
+                    rusqlite::params![
+                        session.thread_id.to_string(),
+                        session.conversation_url,
+                        session.conversation_id,
+                        session.model,
+                        session.task_space_id,
+                        session.page_label,
+                        turns_i64,
+                        tools_json,
+                        Utc::now().to_rfc3339(),
+                    ],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
     }
 
     /// Counter that changes whenever any write may have happened through this store.

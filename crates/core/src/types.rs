@@ -11,6 +11,7 @@ pub enum ProviderId {
     OpenCode,
     Antigravity,
     GeminiApp,
+    GeminiWeb,
     Mock,
     Unknown(String),
 }
@@ -23,6 +24,7 @@ impl ProviderId {
             Self::OpenCode => "opencode",
             Self::Antigravity => "antigravity",
             Self::GeminiApp => "gemini-app",
+            Self::GeminiWeb => "gemini-web",
             Self::Mock => "mock",
             Self::Unknown(value) => value,
         }
@@ -35,6 +37,7 @@ impl ProviderId {
             Self::OpenCode => "OpenCode",
             Self::Antigravity => "Antigravity",
             Self::GeminiApp => "Gemini for Mac",
+            Self::GeminiWeb => "Gemini Web",
             Self::Mock => "Mock (Test)",
             Self::Unknown(_) => "Unknown provider",
         }
@@ -66,6 +69,7 @@ impl<'de> Deserialize<'de> for ProviderId {
             "open-code" => Self::OpenCode,
             "antigravity" => Self::Antigravity,
             "gemini-app" => Self::GeminiApp,
+            "gemini-web" | "gemini_web" => Self::GeminiWeb,
             "mock" => Self::Mock,
             _ => Self::Unknown(value),
         })
@@ -102,6 +106,7 @@ impl<'de> Deserialize<'de> for ProviderInput {
             "opencode" | "open-code" => ProviderId::OpenCode,
             "antigravity" => ProviderId::Antigravity,
             "gemini-app" => ProviderId::GeminiApp,
+            "gemini-web" | "gemini_web" => ProviderId::GeminiWeb,
             "mock" => ProviderId::Mock,
             _ => {
                 return Err(serde::de::Error::custom(format!(
@@ -1146,6 +1151,20 @@ mod tests {
             serde_json::to_string(&ProviderId::Antigravity).unwrap(),
             "\"antigravity\""
         );
+        assert_eq!(
+            serde_json::to_string(&ProviderId::GeminiWeb).unwrap(),
+            "\"gemini-web\""
+        );
+        assert_eq!(ProviderId::GeminiWeb.as_str(), "gemini-web");
+        assert_eq!(ProviderId::GeminiWeb.display_name(), "Gemini Web");
+        assert_eq!(
+            serde_json::from_str::<ProviderId>("\"gemini-web\"").unwrap(),
+            ProviderId::GeminiWeb
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderId>("\"gemini_web\"").unwrap(),
+            ProviderId::GeminiWeb
+        );
     }
 
     #[test]
@@ -1170,6 +1189,12 @@ mod tests {
                 .unwrap()
                 .into_provider_id(),
             ProviderId::Antigravity
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderInput>("\"gemini-web\"")
+                .unwrap()
+                .into_provider_id(),
+            ProviderId::GeminiWeb
         );
         let error = serde_json::from_str::<ProviderInput>("\"future-provider\"")
             .unwrap_err()

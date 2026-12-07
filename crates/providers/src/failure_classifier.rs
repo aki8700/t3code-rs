@@ -79,6 +79,17 @@ impl FailureClassifier {
         if error_code == Some(TOOL_FAILURE_LOOP_ERROR_CODE) {
             return FailureClass::ToolFailureLoop;
         }
+        match error_code {
+            Some("gemini_web_login_required") => return FailureClass::Auth,
+            Some("gemini_web_usage_limit") => return FailureClass::UsageLimit,
+            Some("gemini_web_browser_prompt" | "gemini_web_still_responding") => {
+                return FailureClass::ProviderError;
+            }
+            Some("gemini_web_dom_changed" | "gemini_web_browser_unavailable") => {
+                return FailureClass::HarnessError;
+            }
+            _ => {}
+        }
         let normalized = format!(
             "{} {}",
             normalize(error_code.unwrap_or_default()),
@@ -403,5 +414,38 @@ mod tests {
             FailureClassifier::format_delegated_error(ProviderId::Codex, "gpt-5", &run_err);
         assert!(delegated.contains("usage_limit: provider=codex model=gpt-5"));
         assert!(delegated.contains("reset_at=2026-11-27T03:00:00Z"));
+
+        assert_eq!(
+            FailureClassifier::classify_provider_failure(
+                ProviderId::GeminiWeb,
+                "login required",
+                Some("gemini_web_login_required")
+            ),
+            FailureClass::Auth
+        );
+        assert_eq!(
+            FailureClassifier::classify_provider_failure(
+                ProviderId::GeminiWeb,
+                "limit reached",
+                Some("gemini_web_usage_limit")
+            ),
+            FailureClass::UsageLimit
+        );
+        assert_eq!(
+            FailureClassifier::classify_provider_failure(
+                ProviderId::GeminiWeb,
+                "notification prompt",
+                Some("gemini_web_browser_prompt")
+            ),
+            FailureClass::ProviderError
+        );
+        assert_eq!(
+            FailureClassifier::classify_provider_failure(
+                ProviderId::GeminiWeb,
+                "dom changed",
+                Some("gemini_web_dom_changed")
+            ),
+            FailureClass::HarnessError
+        );
     }
 }

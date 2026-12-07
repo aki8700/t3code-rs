@@ -57,7 +57,7 @@ impl ProviderRegistry {
                 continue;
             }
             let driver: Arc<dyn ProviderDriver> = match id {
-                ProviderId::GeminiApp => continue, // The desktop bridge is supplied by the server.
+                ProviderId::GeminiApp | ProviderId::GeminiWeb => continue, // Supplied by server with store.
                 ProviderId::Antigravity => Arc::new(AntigravityDriver::new(
                     cfg.providers.antigravity_bin.clone(),
                 )),

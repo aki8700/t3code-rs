@@ -58,7 +58,7 @@ impl Parser {
             ProviderId::Antigravity => {
                 string(event, "conversation_id").filter(|_| string(event, "event") == Some("init"))
             }
-            ProviderId::GeminiApp | ProviderId::Mock => None,
+            ProviderId::GeminiApp | ProviderId::GeminiWeb | ProviderId::Mock => None,
             _ => None,
         };
         if let Some(session) = session.filter(|session| !session.is_empty())
@@ -74,7 +74,7 @@ impl Parser {
             ProviderId::Antigravity => self.antigravity(event, &mut out),
             ProviderId::Codex => self.codex(event, &mut out),
             ProviderId::OpenCode => self.opencode(event, &mut out),
-            ProviderId::GeminiApp | ProviderId::Mock => {}
+            ProviderId::GeminiApp | ProviderId::GeminiWeb | ProviderId::Mock => {}
             _ => {}
         }
         out

@@ -15,7 +15,7 @@ const EXCLUDED_TOKENS: &[&str] = &[
 pub fn is_frontier_model(provider: &ProviderId, model: &str) -> bool {
     if matches!(
         provider,
-        ProviderId::Mock | ProviderId::GeminiApp | ProviderId::Unknown(_)
+        ProviderId::Mock | ProviderId::GeminiApp | ProviderId::GeminiWeb | ProviderId::Unknown(_)
     ) {
         return false;
     }

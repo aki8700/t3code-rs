@@ -1915,3 +1915,60 @@ async fn provider_holds_keep_longest_deadline_and_purge_expired_rows() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn gemini_web_session_persists_and_updates_across_reload() {
+    let dir = TempDir::new();
+    let db_path = dir.0.join("state.sqlite");
+    let store = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
+    let project = store
+        .create_project("Web".into(), dir.0.clone())
+        .await
+        .unwrap();
+    let mut thread = thread(project.id, "Gemini Web");
+    thread.model_selection = ModelSelection {
+        provider: ProviderId::GeminiWeb,
+        model: "auto".into(),
+        effort: None,
+        agent: None,
+    };
+    store.create_thread(thread.clone()).await.unwrap();
+
+    assert!(store.gemini_web_session(thread.id).await.unwrap().is_none());
+
+    let initial = GeminiWebSession {
+        thread_id: thread.id,
+        conversation_url: "https://gemini.google.com/app/conv_111".into(),
+        conversation_id: "conv_111".into(),
+        model: "auto".into(),
+        task_space_id: Some(7),
+        page_label: Some("p1".into()),
+        last_model_turns: 1,
+        executed_tool_ids: vec!["tool_a".into()],
+    };
+    store.upsert_gemini_web_session(initial.clone()).await.unwrap();
+    assert_eq!(
+        store.gemini_web_session(thread.id).await.unwrap(),
+        Some(initial)
+    );
+
+    drop(store);
+    let reopened = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
+    let reloaded = reopened.gemini_web_session(thread.id).await.unwrap().unwrap();
+    assert_eq!(
+        reloaded.conversation_url,
+        "https://gemini.google.com/app/conv_111"
+    );
+    assert_eq!(reloaded.executed_tool_ids, vec!["tool_a".to_string()]);
+
+    let updated = GeminiWebSession {
+        last_model_turns: 2,
+        executed_tool_ids: vec!["tool_a".into(), "tool_b".into()],
+        ..reloaded
+    };
+    reopened.upsert_gemini_web_session(updated.clone()).await.unwrap();
+    assert_eq!(
+        reopened.gemini_web_session(thread.id).await.unwrap(),
+        Some(updated)
+    );
+}

@@ -868,6 +868,7 @@ fn provider(name: &str) -> ProviderId {
         "mock" => ProviderId::Mock,
         "claude" => ProviderId::Claude,
         "gemini-app" => ProviderId::GeminiApp,
+        "gemini-web" | "gemini_web" => ProviderId::GeminiWeb,
         "antigravity" => ProviderId::Antigravity,
         _ => ProviderId::Unknown(name.to_owned()),
     }

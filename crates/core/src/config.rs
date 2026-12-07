@@ -59,6 +59,9 @@ pub struct ProviderBinaryConfig {
     /// Optional path to the SwiftCUA `cua` CLI binary for macOS Computer Use MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cua_bin: Option<PathBuf>,
+    /// Optional path to the Ego Lite (`ego-browser`) CLI binary for Gemini Web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ego_browser_bin: Option<PathBuf>,
 }
 
 fn default_antigravity_bin() -> PathBuf {
@@ -73,6 +76,7 @@ impl Default for ProviderBinaryConfig {
             opencode_bin: PathBuf::from("/opt/homebrew/bin/opencode"),
             antigravity_bin: default_antigravity_bin(),
             cua_bin: None,
+            ego_browser_bin: None,
         }
     }
 }
@@ -351,6 +355,25 @@ impl ServerConfig {
             .map(PathBuf::from)?
             .join("Applications/SwiftCUA.app/Contents/MacOS/cua");
         default_path.exists().then_some(default_path)
+    }
+
+    pub fn resolved_ego_browser_bin(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.providers.ego_browser_bin {
+            return Some(path.clone());
+        }
+        if let Some(env_bin) = std::env::var_os("T3_EGO_BROWSER_BIN").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(env_bin));
+        }
+        let home_bin = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join(".local/bin/ego-browser"));
+        home_bin
+            .into_iter()
+            .chain([
+                PathBuf::from("/opt/homebrew/bin/ego-browser"),
+                PathBuf::from("/usr/local/bin/ego-browser"),
+            ])
+            .find(|path| path.is_file())
     }
 
     pub fn is_loopback_host(&self) -> bool {
