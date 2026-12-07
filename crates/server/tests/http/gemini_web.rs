@@ -393,7 +393,15 @@ async fn gemini_web_tool_loop_reads_workspace_prevents_replay_and_guards_stale_c
         })),
     )
     .await;
-    wait_for_thread(&mut events, parent, ThreadStatus::Completed).await;
+    // Two browser round trips (prompt, then tool result) at the production poll
+    // cadence: `cfg!(test)` does not apply to integration tests, so this takes ~5.6s.
+    wait_for_thread_timeout(
+        &mut events,
+        parent,
+        ThreadStatus::Completed,
+        Duration::from_secs(20),
+    )
+    .await;
 
     let items = store.list_turn_items(parent, 50, 0).await.unwrap();
     assert!(
