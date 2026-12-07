@@ -2,6 +2,7 @@
 """Deterministic fake `ego-browser` fixture for t3-server Gemini Web HTTP E2E tests."""
 
 import json
+import mimetypes
 import os
 import re
 import sys
@@ -115,11 +116,32 @@ def main():
     # 3. select_model_and_submit
     if "prompt" in inp:
         prompt = inp["prompt"]
+        images = []
+        image_paths = inp.get("image_paths", [])
+        image_mime_types = inp.get("image_mime_types", [])
+        image_sizes = inp.get("image_sizes", [])
+        if len(image_paths) != len(image_mime_types) or len(image_paths) != len(image_sizes):
+            raise RuntimeError("staged image metadata is incomplete")
+        for index, path in enumerate(image_paths):
+            with open(path, "rb") as image_file:
+                image_bytes = image_file.read()
+            image = {
+                "name": os.path.basename(path),
+                "mime_type": mimetypes.guess_type(path)[0],
+                "size_bytes": len(image_bytes),
+            }
+            if (
+                image["mime_type"] != inp["image_mime_types"][index]
+                or image["size_bytes"] != inp["image_sizes"][index]
+            ):
+                raise RuntimeError("staged image metadata does not match attachment")
+            images.append(image)
         state["calls"].append({
             "op": "submit",
             "model": inp["model"],
             "effort": inp.get("effort"),
             "prompt": prompt,
+            "images": images,
         })
         state["submit_count"] = state.get("submit_count", 0) + 1
 

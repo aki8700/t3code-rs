@@ -1,5 +1,9 @@
 use crate::common::*;
-use axum::http::Method;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+};
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
@@ -35,6 +39,30 @@ fn write_ego_fixture(dir: &Path, initial_state: Value) -> (PathBuf, PathBuf) {
 
 fn read_fixture_state(state_file: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(state_file).unwrap()).unwrap()
+}
+
+async fn upload_test_png(app: &Router, thread_id: uuid::Uuid) -> Value {
+    const BOUNDARY: &str = "gemini-web-image-test";
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic image fixture";
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"tiny.png\"\r\nContent-Type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(PNG);
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    let response = request(
+        app,
+        Request::post(format!("/api/attachments?thread_id={thread_id}"))
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
 }
 
 fn gemini_web_config(data_dir: PathBuf, ego_bin: PathBuf) -> ServerConfig {
@@ -181,6 +209,91 @@ async fn gemini_web_send_persist_restart_and_resume_same_conversation() {
     assert_eq!(submit_calls.len(), 2);
     assert_eq!(submit_calls[0]["model"], "hydrogen");
     assert_eq!(submit_calls[0]["effort"], "high");
+}
+
+#[tokio::test]
+async fn gemini_web_sends_thread_image_as_a_typed_file_attachment() {
+    let tmp = TempDir::new();
+    let (ego_bin, state_file) =
+        write_ego_fixture(&tmp.0, json!({ "turn_answers": ["Image accepted"] }));
+    let state = ServerState::new(
+        gemini_web_config(tmp.0.join("server"), ego_bin),
+        "http://127.0.0.1:3774".into(),
+    )
+    .unwrap();
+    let mut events = state.coordinator.subscribe();
+    let app = router(state);
+    let parent = create_parent(&app, &tmp.0).await;
+    let attachment = upload_test_png(&app, parent).await;
+
+    let _ = json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{parent}/messages"),
+        Some(json!({
+            "prompt": "What is in this picture?",
+            "attachment_ids": [attachment["id"]],
+            "model_selection": { "provider": "gemini-web", "model": "auto" }
+        })),
+    )
+    .await;
+    wait_for_thread(&mut events, parent, ThreadStatus::Completed).await;
+
+    let fixture_state = read_fixture_state(&state_file);
+    let submit = fixture_state["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["op"] == "submit")
+        .unwrap();
+    assert_eq!(submit["prompt"], "What is in this picture?");
+    assert_eq!(
+        submit["images"],
+        json!([{
+            "name": "image-1.png",
+            "mime_type": "image/png",
+            "size_bytes": b"\x89PNG\r\n\x1a\nsynthetic image fixture".len()
+        }])
+    );
+}
+
+#[tokio::test]
+async fn gemini_web_does_not_submit_when_image_storage_cannot_be_read() {
+    let tmp = TempDir::new();
+    let (ego_bin, state_file) = write_ego_fixture(&tmp.0, json!({}));
+    let state = ServerState::new(
+        gemini_web_config(tmp.0.join("server"), ego_bin),
+        "http://127.0.0.1:3774".into(),
+    )
+    .unwrap();
+    let store = state.store.clone();
+    let mut events = state.coordinator.subscribe();
+    let app = router(state);
+    let parent = create_parent(&app, &tmp.0).await;
+    let attachment = upload_test_png(&app, parent).await;
+    std::fs::remove_file(attachment["storage_path"].as_str().unwrap()).unwrap();
+
+    let _ = json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{parent}/messages"),
+        Some(json!({
+            "prompt": "Describe this missing picture",
+            "attachment_ids": [attachment["id"]],
+            "model_selection": { "provider": "gemini-web", "model": "auto" }
+        })),
+    )
+    .await;
+    wait_for_thread(&mut events, parent, ThreadStatus::Failed).await;
+
+    let runs = store.list_runs(parent).await.unwrap();
+    assert!(runs.iter().any(|run| {
+        run.error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("tiny.png")
+    }));
+    assert!(read_fixture_state(&state_file)["calls"].is_null());
 }
 
 #[tokio::test]

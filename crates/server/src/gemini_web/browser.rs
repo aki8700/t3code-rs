@@ -5,7 +5,11 @@ use super::state::{
     canonical_conversation_url, classify_ego_error,
 };
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
 
 const RPC_MARKER: &str = "__T3_GEMINI_WEB__:";
@@ -85,6 +89,9 @@ struct SubmitInput<'a> {
     effort: Option<&'a str>,
     effort_matchers: &'a [&'a str],
     prompt: &'a str,
+    image_paths: &'a [PathBuf],
+    image_mime_types: &'a [String],
+    image_sizes: &'a [u64],
 }
 
 #[derive(Serialize)]
@@ -228,6 +235,9 @@ pub async fn select_model_and_submit(
     model: GeminiWebModel,
     effort: Option<GeminiWebEffort>,
     prompt: &str,
+    image_paths: &[PathBuf],
+    image_mime_types: &[String],
+    image_sizes: &[u64],
 ) -> Result<SubmitResponse, BlockedReason> {
     let effort_str = effort.map(GeminiWebEffort::as_str);
     let effort_matchers = effort.map_or(&[][..], GeminiWebEffort::menu_matchers);
@@ -240,6 +250,9 @@ pub async fn select_model_and_submit(
         effort: effort_str,
         effort_matchers,
         prompt,
+        image_paths,
+        image_mime_types,
+        image_sizes,
     })
     .map_err(|e| BlockedReason::BrowserUnavailable {
         detail: e.to_string(),
@@ -364,6 +377,24 @@ if (INPUT.effort) {{
 }}
 await closeMenuIfOpen();
 
+if (INPUT.image_paths.length) {{
+  const imageInputSelector = 'input[type="file"][accept*="image"]';
+  await page.setInputFiles(imageInputSelector, INPUT.image_paths);
+  const selectedNames = await page.evaluate((selector) => {{
+    const input = document.querySelector(selector);
+    return input ? [...input.files].map(file => ({{ name: file.name, type: file.type, size: file.size }})) : null;
+  }}, imageInputSelector);
+  const expectedNames = INPUT.image_paths.map(path => path.split(/[\\/]/).pop());
+  if (!selectedNames || selectedNames.length !== expectedNames.length
+      || INPUT.image_mime_types.length !== expectedNames.length
+      || INPUT.image_sizes.length !== expectedNames.length
+      || expectedNames.some((name, index) => selectedNames[index].name !== name
+        || selectedNames[index].type !== INPUT.image_mime_types[index]
+        || selectedNames[index].size !== INPUT.image_sizes[index])) {{
+    throw new Error("Gemini image attachment was not prepared");
+  }}
+}}
+
 const editorSelector = 'rich-textarea .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"]';
 await page.waitForSelector(editorSelector, {{ state: "visible", timeout: 8000 }});
 try {{
@@ -379,6 +410,39 @@ const editorFilled = await page.evaluate((sel) => {{
 if (!editorFilled) {{
   await page.focus(editorSelector);
   await page.keyboard.insertText(INPUT.prompt);
+}}
+
+if (INPUT.image_paths.length) {{
+  const expectedNames = INPUT.image_paths.map(path => path.split(/[\\/]/).pop());
+  await page.waitForFunction((selectors) => {{
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const input = document.querySelector(selectors.imageInputSelector);
+    const editor = document.querySelector(selectors.editorSelector);
+    if (!input || !editor || !input.files || input.files.length !== selectors.expectedNames.length) return false;
+
+    let composer = input;
+    while (composer && !composer.contains(editor)) composer = composer.parentElement;
+    if (!composer || composer === document.body || composer === document.documentElement) return false;
+
+    const attachmentNodes = [...composer.querySelectorAll('img, [aria-label], [title], [role="listitem"]')]
+      .filter(visible);
+    const hasNamedAttachments = selectors.expectedNames.every(name => attachmentNodes.some(el =>
+      [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('alt'), el.innerText]
+        .some(value => value && value.trim() === name)));
+    const previews = [...composer.querySelectorAll('img')]
+      .filter(img => visible(img) && (img.currentSrc || img.src || '').startsWith('blob:'));
+    const hasImagePreviews = previews.length >= selectors.expectedNames.length;
+    const uploading = composer.querySelector('[aria-busy="true"], [role="progressbar"], [data-uploading="true"]');
+    const sendEnabled = [...composer.querySelectorAll('button')].some(button => visible(button)
+      && !button.disabled
+      && (button.classList.contains('send-button')
+        || /プロンプトを送信|送信|Send message|Send/i.test(button.getAttribute('aria-label') || '')));
+    return !uploading && (hasNamedAttachments || hasImagePreviews) && sendEnabled;
+  }}, {{
+    imageInputSelector: 'input[type="file"][accept*="image"]',
+    editorSelector,
+    expectedNames
+  }}, {{ timeout: 10000 }});
 }}
 
 let sendTarget = null;
@@ -626,8 +690,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live Ego Lite (ego-browser) binary"]
     async fn live_ego_browser_open_and_probe_smoke() {
-        let bin = Path::new("/Users/apple/.local/bin/ego-browser");
-        let probe = open_and_probe(bin, "https://gemini.google.com/app", None, None)
+        let bin = t3_core::ServerConfig::default()
+            .resolved_ego_browser_bin()
+            .expect("ego-browser not found");
+        let probe = open_and_probe(&bin, "https://gemini.google.com/app", None, None)
             .await
             .expect("live open_and_probe should succeed");
         assert!(probe.url.contains("gemini.google.com/app"));

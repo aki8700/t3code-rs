@@ -20,7 +20,8 @@ use self::{
 use serde_json::json;
 use std::{
     collections::HashMap,
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,8 +29,8 @@ use std::{
     time::Duration,
 };
 use t3_core::{
-    CoreError, CoreResult, ProviderDriver, ProviderHealth, ProviderId, ServerConfig, StreamEvent,
-    TurnItemKind, TurnRequest,
+    Attachment, CoreError, CoreResult, ProviderDriver, ProviderHealth, ProviderId, ServerConfig,
+    StreamEvent, TurnItemKind, TurnRequest,
 };
 use t3_store::{GeminiWebSession, SqliteStore};
 use tokio::{
@@ -37,6 +38,21 @@ use tokio::{
     time::{Instant, sleep},
 };
 use uuid::Uuid;
+
+struct TemporaryImageDirectory(PathBuf);
+
+impl Drop for TemporaryImageDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TurnImages {
+    _directory: Option<TemporaryImageDirectory>,
+    paths: Vec<PathBuf>,
+    mime_types: Vec<String>,
+    sizes: Vec<u64>,
+}
 
 const GEMINI_APP_HOME: &str = "https://gemini.google.com/app";
 const MAX_TOOL_ROUNDS: usize = 3;
@@ -173,11 +189,7 @@ impl ProviderDriver for Driver {
     }
 
     async fn run_turn(&self, req: TurnRequest, tx: UnboundedSender<StreamEvent>) -> CoreResult<()> {
-        if !req.attachments.is_empty() {
-            return Err(CoreError::InvalidArgument(
-                "Gemini Web はテキストのみ受け付けます".into(),
-            ));
-        }
+        let images = checked_image_paths(&req.attachments, &self.config.attachments_dir())?;
         let (model, effort) = validate_selection(&req.model_selection)?;
         let raw_prompt = req.prompt.as_str();
         if raw_prompt.trim().is_empty() {
@@ -298,6 +310,9 @@ impl ProviderDriver for Driver {
                 model,
                 (round == 0).then_some(effort).flatten(),
                 &next_prompt,
+                if round == 0 { &images.paths } else { &[] },
+                if round == 0 { &images.mime_types } else { &[] },
+                if round == 0 { &images.sizes } else { &[] },
                 baseline_user_turns,
                 baseline_model_turns,
             )
@@ -528,6 +543,110 @@ impl ProviderDriver for Driver {
     }
 }
 
+fn checked_image_paths(
+    attachments: &[Attachment],
+    attachments_dir: &Path,
+) -> CoreResult<TurnImages> {
+    if attachments
+        .iter()
+        .any(|attachment| !attachment.mime_type.starts_with("image/"))
+    {
+        return Err(CoreError::InvalidArgument(
+            "Gemini Web は画像添付のみ対応しています".into(),
+        ));
+    }
+    if attachments.is_empty() {
+        return Ok(TurnImages {
+            _directory: None,
+            paths: Vec::new(),
+            mime_types: Vec::new(),
+            sizes: Vec::new(),
+        });
+    }
+
+    let root = std::fs::canonicalize(attachments_dir)
+        .map_err(|_| CoreError::InvalidArgument("Gemini Web の画像添付を読み込めません".into()))?;
+    let directory = std::env::temp_dir().join(format!("t3-gemini-web-images-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory)
+        .map_err(|_| CoreError::InvalidArgument("Gemini Web の画像添付を準備できません".into()))?;
+    let directory = TemporaryImageDirectory(directory);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o700)).map_err(
+            |_| CoreError::InvalidArgument("Gemini Web の画像添付を準備できません".into()),
+        )?;
+    }
+    let mut paths = Vec::with_capacity(attachments.len());
+    let mut mime_types = Vec::with_capacity(attachments.len());
+    let mut sizes = Vec::with_capacity(attachments.len());
+    for (index, attachment) in attachments.iter().enumerate() {
+        let unreadable = || {
+            CoreError::InvalidArgument(format!(
+                "画像「{}」を読み込めません。ファイルを再添付してください",
+                attachment.filename
+            ))
+        };
+        let path = attachment
+            .storage_path
+            .canonicalize()
+            .map_err(|_| unreadable())?;
+        if !path.starts_with(&root) {
+            return Err(unreadable());
+        }
+        let metadata = std::fs::metadata(&path).map_err(|_| unreadable())?;
+        if !metadata.is_file() || metadata.len() != attachment.size_bytes {
+            return Err(unreadable());
+        }
+        let bytes = std::fs::read(&path).map_err(|_| unreadable())?;
+        if bytes.len() as u64 != attachment.size_bytes
+            || blake3::hash(&bytes).to_hex().as_str() != attachment.blake3_hash
+        {
+            return Err(unreadable());
+        }
+        let Some(extension) = image_extension(&attachment.mime_type) else {
+            return Err(unreadable());
+        };
+        let staged_path = directory
+            .0
+            .join(format!("image-{}.{}", index + 1, extension));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut staged_file = options.open(&staged_path).map_err(|_| unreadable())?;
+        staged_file.write_all(&bytes).map_err(|_| unreadable())?;
+        paths.push(staged_path);
+        mime_types.push(attachment.mime_type.clone());
+        sizes.push(attachment.size_bytes);
+    }
+    Ok(TurnImages {
+        _directory: Some(directory),
+        paths,
+        mime_types,
+        sizes,
+    })
+}
+
+fn image_extension(mime_type: &str) -> Option<&'static str> {
+    match mime_type {
+        "image/avif" => Some("avif"),
+        "image/bmp" => Some("bmp"),
+        "image/gif" => Some("gif"),
+        "image/heic" => Some("heic"),
+        "image/heif" => Some("heif"),
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/svg+xml" => Some("svg"),
+        "image/tiff" => Some("tiff"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn submit_or_reconcile(
     bin: &Path,
@@ -537,6 +656,9 @@ async fn submit_or_reconcile(
     model: GeminiWebModel,
     effort: Option<GeminiWebEffort>,
     prompt: &str,
+    image_paths: &[PathBuf],
+    image_mime_types: &[String],
+    image_sizes: &[u64],
     baseline_user_turns: usize,
     baseline_model_turns: usize,
 ) -> Result<String, BlockedReason> {
@@ -548,6 +670,9 @@ async fn submit_or_reconcile(
         model,
         effort,
         prompt,
+        image_paths,
+        image_mime_types,
+        image_sizes,
     )
     .await
     {
