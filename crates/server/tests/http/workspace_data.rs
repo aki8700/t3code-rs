@@ -147,6 +147,29 @@ async fn memory_and_canvas_share_rest_and_mcp_storage() {
     assert_eq!(hits[0].entry.id.to_string(), entry_id);
     let hits = json_req(&test.app, Method::GET, "/api/memory?kind=note", None).await;
     assert_eq!(hits[0]["entry"]["id"], saved.id.to_string());
+    let project_saved = backend
+        .memory_save(
+            id,
+            MemorySaveInput {
+                scope: None,
+                kind: Some(MemoryKind::Core),
+                key: "project-memory".into(),
+                content: "project scoped memory".into(),
+                confidence: None,
+            },
+        )
+        .await
+        .unwrap();
+    let all_hits = json_req(&test.app, Method::GET, "/api/memory", None).await;
+    assert!(
+        all_hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["entry"]["id"] == project_saved.id.to_string()),
+        "GET /api/memory without ?scope= should include project-scoped MCP memories"
+    );
+    assert!(backend.memory_forget(id, project_saved.id).await.unwrap());
     json_req(
         &test.app,
         Method::DELETE,

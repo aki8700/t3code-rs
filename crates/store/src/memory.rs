@@ -47,6 +47,7 @@ impl SqliteStore {
         query: String,
         limit: usize,
     ) -> CoreResult<Vec<MemoryHit>> {
+        let scope = scope.trim().to_owned();
         let query = query.trim();
         if limit == 0 || query.contains('\0') {
             return Ok(Vec::new());
@@ -74,7 +75,7 @@ impl SqliteStore {
                 let mut hits = query_all(tx, &format!(
                     "SELECT id, scope, kind, mem_key, content, confidence, access_count,
                         last_accessed_at, created_at FROM memory_entries AS m
-                     WHERE m.scope = ?1 AND m.superseded_by IS NULL AND {filter}"
+                     WHERE (?1 = '' OR m.scope = ?1) AND m.superseded_by IS NULL AND {filter}"
                 ), params![scope, pattern], |row| {
                     let entry = MemoryEntry {
                         id: parse(row, 0)?,

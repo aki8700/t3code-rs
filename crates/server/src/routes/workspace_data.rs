@@ -54,7 +54,7 @@ async fn recall_memory(
     Ok(Json(
         state
             .coordinator
-            .recall_memory_entries("global".into(), query)
+            .recall_memory_entries(String::new(), query)
             .await?,
     ))
 }

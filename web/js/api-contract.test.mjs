@@ -55,6 +55,8 @@ test('frontend API paths match server route definitions', () => {
     '/api/usage',
     '/api/task-board',
     '/api/attachments',
+    '/api/notifications',
+    '/api/memory',
     '/ws',
   ];
 
