@@ -612,16 +612,33 @@ async fn checkpoints_git_actions_and_queue_endpoints_work() {
             .any(|v| v.as_str() == Some(run_id))
     );
 
-    // Mutate file & add untracked file, then rollback to pre-run checkpoint.
     std::fs::write(workspace.join("a.txt"), "mutated\n").unwrap();
     std::fs::write(workspace.join("extra.txt"), "temp\n").unwrap();
-    let rb = json_req(
+    let rollback = format!("/api/threads/{id}/runs/{run_id}/rollback");
+    let preview = json_req(&app, Method::GET, &format!("{rollback}/preview"), None).await;
+    for path in ["a.txt", "extra.txt"] {
+        assert!(
+            preview
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["path"] == path)
+        );
+    }
+    json_req(
         &app,
         Method::POST,
-        &format!("/api/threads/{id}/runs/{run_id}/rollback"),
-        Some(json!({})),
+        &rollback,
+        Some(json!({"paths":["a.txt"]})),
     )
     .await;
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "initial\n"
+    );
+    assert!(workspace.join("extra.txt").exists());
+
+    let rb = json_req(&app, Method::POST, &rollback, None).await;
     assert_eq!(rb["ok"], true);
     assert_eq!(
         std::fs::read_to_string(workspace.join("a.txt")).unwrap(),

@@ -121,6 +121,7 @@ impl RunCoordinator {
         depth: u8,
     ) -> CoreResult<(SwarmBoardSnapshot, SwarmPostResult)> {
         validate_text(&text)?;
+        let text = self.0.secrets.mask(&text);
         let board = self.require_board(caller_id).await?;
         let (sender, caller, sender_run_id) = if let Some((sender, run_id)) = sender_override {
             (sender.to_owned(), None, run_id)
@@ -144,6 +145,16 @@ impl RunCoordinator {
                 sender_run_id,
             )
             .await?;
+        if post.mentions.iter().any(|name| name == "coordinator") {
+            self.notify(
+                format!("swarm:{}:{}", post.board_id, post.seq),
+                "swarm_mention",
+                board.coordinator_thread_id,
+                "Swarm coordinator mention",
+                &post.text,
+            )
+            .await;
+        }
         let board = self.require_board(caller_id).await?;
         self.emit_board(&board);
         let mut woken = Vec::new();
@@ -269,6 +280,7 @@ impl RunCoordinator {
                     }
                     prompt
                 };
+                let prompt = self.0.secrets.mask(&prompt);
                 let queued = if preserved.is_empty() {
                     None
                 } else {

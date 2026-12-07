@@ -12,3 +12,4 @@ mod providers;
 mod swarm;
 mod system;
 mod threads;
+mod workspace_data;

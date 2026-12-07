@@ -1,14 +1,15 @@
 use crate::coordinator::{Message, RunCoordinator};
 use async_trait::async_trait;
 use t3_core::{
-    CoreError, CoreResult, DelegationSpec, DiffSummary, FollowUpBehavior, McpToolProfile,
-    OrchModelStat, RunStatus, Store, SwarmMemberState, SwarmRole, SwarmWorkerSpec, Thread,
-    ThreadStatus, UndoTier, classify_diff_risk,
+    CanvasFrame, CoreError, CoreResult, DelegationSpec, DiffSummary, FollowUpBehavior,
+    InteractionMode, McpToolProfile, MemoryEntry, MemoryHit, OrchModelStat, RunStatus, Store,
+    SwarmMemberState, SwarmRole, SwarmWorkerSpec, Thread, ThreadStatus, UndoTier,
+    classify_diff_risk,
 };
 use t3_mcp::{
-    Capabilities, DelegateMode, DelegatedTask, ForkOptions, OrchestratorBackend, SwarmMemberResult,
-    SwarmMemberSummary, SwarmPostResult, SwarmReadMessage, SwarmStatusResult, SwarmWorkerResult,
-    TaskMergeResult, ThreadRead,
+    CanvasPutInput, Capabilities, DelegateMode, DelegatedTask, ForkOptions, MemoryRecallInput,
+    MemorySaveInput, OrchestratorBackend, SwarmMemberResult, SwarmMemberSummary, SwarmPostResult,
+    SwarmReadMessage, SwarmStatusResult, SwarmWorkerResult, TaskMergeResult, ThreadRead,
 };
 use t3_providers::{ProviderRegistry, format_delegated_error};
 use uuid::Uuid;
@@ -145,6 +146,53 @@ impl OrchestratorBackend for RunCoordinator {
 
     async fn workspace_root(&self, thread: &Thread) -> CoreResult<std::path::PathBuf> {
         self.workspace(thread).await
+    }
+
+    async fn can_edit_workspace(&self, caller: &Thread) -> CoreResult<bool> {
+        Ok(caller.interaction_mode != InteractionMode::Plan
+            && self.effective_thread(caller.id).await?.interaction_mode != InteractionMode::Plan
+            && !self.get_board(caller.id).await?.is_some_and(|board| {
+                board.members.iter().any(|member| {
+                    member.thread_id == caller.id && member.role == SwarmRole::Reviewer
+                })
+            }))
+    }
+
+    async fn memory_save(
+        &self,
+        caller_id: Uuid,
+        input: MemorySaveInput,
+    ) -> CoreResult<MemoryEntry> {
+        let caller = self.0.store.get_thread(caller_id).await?;
+        self.save_memory_entry(caller.project_id.to_string(), input)
+            .await
+    }
+
+    async fn memory_recall(
+        &self,
+        caller_id: Uuid,
+        input: MemoryRecallInput,
+    ) -> CoreResult<Vec<MemoryHit>> {
+        let caller = self.0.store.get_thread(caller_id).await?;
+        self.recall_memory_entries(caller.project_id.to_string(), input)
+            .await
+    }
+
+    async fn memory_forget(&self, _caller_id: Uuid, id: Uuid) -> CoreResult<bool> {
+        self.0.store.forget_memory(id).await
+    }
+
+    async fn canvas_put(&self, thread_id: Uuid, input: CanvasPutInput) -> CoreResult<CanvasFrame> {
+        self.save_canvas_frame(thread_id, input).await
+    }
+
+    async fn canvas_list(&self, thread_id: Uuid) -> CoreResult<Vec<CanvasFrame>> {
+        self.0.store.get_thread(thread_id).await?;
+        self.0.store.list_canvas_frames(thread_id).await
+    }
+
+    async fn canvas_delete(&self, thread_id: Uuid, frame_id: String) -> CoreResult<bool> {
+        self.remove_canvas_frame(thread_id, frame_id).await
     }
 
     async fn capabilities(&self) -> CoreResult<Capabilities> {

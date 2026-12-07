@@ -66,7 +66,7 @@ impl RunCoordinator {
         Ok(())
     }
 
-    pub(super) async fn effective_thread(&self, id: Uuid) -> CoreResult<Thread> {
+    pub(crate) async fn effective_thread(&self, id: Uuid) -> CoreResult<Thread> {
         let mut thread = self.0.store.get_thread(id).await?;
         if let Some(run) = self.active().get(&id) {
             thread.runtime_mode = thread.runtime_mode.min(run.runtime_mode);

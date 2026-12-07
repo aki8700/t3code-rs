@@ -92,6 +92,7 @@ impl RunCoordinator {
         };
 
         let mut outcome = Outcome {
+            first_token_since: Some(Instant::now()),
             provider: request.model_selection.provider.clone(),
             model: request.model_selection.model.clone(),
             session: request.resume_session_id.clone(),
@@ -430,6 +431,10 @@ impl RunCoordinator {
         if !may_notify {
             drop(board_guard.take());
         }
+        let explicit_reset = outcome
+            .reset_at
+            .as_deref()
+            .and_then(crate::provider_hold::parse_reset_at);
         let mut swarm_reset = None;
         if matches!(status, RunStatus::Failed | RunStatus::RateLimited)
             && let Some(message) = error.as_deref()
@@ -441,6 +446,7 @@ impl RunCoordinator {
                     classify_provider_failure(outcome.provider.clone(), message, None)
                 }
             });
+            error_class = Some(class);
             if (status == RunStatus::RateLimited || class == FailureClass::UsageLimit)
                 && (swarm.is_some() || thread.relationship.as_deref() == Some("swarm-worker"))
             {
@@ -484,6 +490,7 @@ impl RunCoordinator {
                 outcome.reset_at.as_deref(),
             ));
         }
+        error = error.map(|message| self.0.secrets.mask(&message));
         let reported = crate::coordinator::RunTokens {
             input: outcome.input,
             output: outcome.output,
@@ -540,7 +547,7 @@ impl RunCoordinator {
             error_message: error.clone(),
         };
         let followup_params = scheduled_auto_followup.map(|(followup_msg, followup_meta)| {
-            queue::build_queued_run_params(&thread, followup_msg, followup_meta)
+            queue::build_queued_run_params(&self.0.secrets, &thread, followup_msg, followup_meta)
         });
         const FINISH_PERSIST_ATTEMPTS: usize = 2;
         const FINISH_PERSIST_RETRY_DELAY: std::time::Duration =
@@ -596,29 +603,45 @@ impl RunCoordinator {
         self.settle_live_state(thread_id, run_id, outcome.session)
             .await;
         // Before any wake below (parent, coordinator) so a woken run on this provider is held.
-        if let Some(until) = outcome.limited_until.filter(|until| *until > Utc::now())
-            && (status == RunStatus::RateLimited
-                || (status == RunStatus::Failed
-                    && outcome.failure_class == Some(FailureClass::UsageLimit)))
-        {
-            let reason = error.clone().unwrap_or_default();
-            self.hold_provider(ProviderHold {
-                provider: outcome.provider.clone(),
-                model: limit_model(&outcome.provider, &outcome.model, &reason),
-                until,
-                reason,
-            });
-        } else if status == RunStatus::Completed {
+        if status == RunStatus::Completed {
             self.0.holds.record_success(&thread.model_selection);
-        } else if status == RunStatus::Failed && outcome.provider != ProviderId::Mock {
+        } else if matches!(status, RunStatus::Failed | RunStatus::RateLimited) {
+            let now = Utc::now();
             let reason = error.as_deref().unwrap_or("run failed");
-            if let Some(hold) =
+            let class = error_class
+                .or(outcome.failure_class)
+                .unwrap_or(FailureClass::Unknown);
+            let hold = if let Some(until) = explicit_reset.filter(|until| *until > now) {
+                Some(ProviderHold {
+                    provider: outcome.provider.clone(),
+                    model: limit_model(&outcome.provider, &outcome.model, reason),
+                    until,
+                    reason: reason.into(),
+                })
+            } else {
                 self.0
                     .holds
-                    .record_failure(&thread.model_selection, reason, Utc::now())
-            {
-                self.hold_provider(hold);
+                    .record_failure(&thread.model_selection, class, reason, now)
+            };
+            if let Some(hold) = hold {
+                self.persist_provider_hold(hold, class).await;
             }
+        }
+        let notification_kind = match status {
+            RunStatus::Completed => Some("run_completed"),
+            RunStatus::Failed => Some("run_failed"),
+            RunStatus::RateLimited => Some("run_rate_limited"),
+            _ => None,
+        };
+        if let Some(kind) = notification_kind {
+            self.notify(
+                format!("run:{run_id}:{kind}"),
+                kind,
+                thread_id,
+                &kind.replace('_', " "),
+                error.as_deref().unwrap_or("Run completed"),
+            )
+            .await;
         }
         let mut enqueued_followup = false;
         let mut followup_run_id = None;
