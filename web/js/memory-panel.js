@@ -59,22 +59,40 @@ export function renderMemoryPanel(container, { entries, query, kind, onSearch, o
 
   const draft = element(container, 'textarea');
   draft.setAttribute('aria-label', '記憶の内容');
-  button(container, '保存', () => {
+  const save = button(container, '保存', async () => {
     const content = draft.value.trim();
-    if (content) onSave({ kind: select.value === 'all' ? 'note' : select.value, content });
+    if (!content || save.disabled) return;
+    const value = draft.value;
+    save.disabled = true;
+    try {
+      const saved = await onSave({ kind: select.value === 'all' ? 'note' : select.value, content });
+      if (saved === true && draft.value === value) draft.value = '';
+    } finally {
+      save.disabled = false;
+    }
   });
 
-  const now = Date.now();
-  for (const [scope, group] of groupMemoriesByScope(filterAndSortMemories(entries, { query, kind }))) {
-    element(container, 'h3', scope);
-    const list = element(container, 'ul');
-    for (const entry of group) {
-      const row = element(list, 'li');
-      element(row, 'span', kindLabels.get(entry.kind) ?? entry.kind);
-      element(row, 'p', entry.content);
-      const badge = computeDecayBadge(entry, now);
-      element(row, 'span', entry.kind === 'core' ? badge.label : `${badge.label} ${badge.percent}%`);
-      button(row, '忘れる', () => onForget(entry.id));
+  const results = element(container, 'div');
+  function updateResults(matches) {
+    results.replaceChildren();
+    if (matches === null) {
+      element(results, 'p', '長期記憶を読み込めませんでした').setAttribute('role', 'status');
+      return;
+    }
+    const now = Date.now();
+    for (const [scope, group] of groupMemoriesByScope(matches)) {
+      element(results, 'h3', scope);
+      const list = element(results, 'ul');
+      for (const entry of group) {
+        const row = element(list, 'li');
+        element(row, 'span', kindLabels.get(entry.kind) ?? entry.kind);
+        element(row, 'p', entry.content);
+        const badge = computeDecayBadge(entry, now);
+        element(row, 'span', entry.kind === 'core' ? badge.label : `${badge.label} ${badge.percent}%`);
+        button(row, '忘れる', () => onForget(entry.id));
+      }
     }
   }
+  updateResults(filterAndSortMemories(entries, { query, kind }));
+  return updateResults;
 }

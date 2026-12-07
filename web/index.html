@@ -65,6 +65,7 @@
       <button type="button" class="foot-row" id="btn-theme" data-icon="palette" aria-label="テーマ" aria-haspopup="true" title="テーマ"><span>テーマ</span><small id="theme-name"></small></button>
       <button type="button" class="foot-row usage-row" id="btn-usage" data-icon="chart" aria-label="使用量" aria-haspopup="dialog" title="使用量"><span>使用量</span><small class="usage-pill" id="usage-pill">…</small></button>
       <button type="button" class="foot-row" id="btn-routine" data-icon="refresh" aria-label="ルーティン" aria-haspopup="dialog" title="ルーティン"><span>ルーティン</span><small class="usage-pill" id="routine-pill" hidden></small></button>
+      <button type="button" class="foot-row" id="btn-memory" data-icon="archive" title="記憶" aria-label="記憶" aria-controls="memory-panel" aria-pressed="false"><span>記憶</span></button>
       <button type="button" class="foot-row" id="btn-settings" data-icon="tool" aria-label="設定" aria-haspopup="dialog" title="設定"><span>設定</span></button>
       <div class="conn" id="conn" title="WebSocket 接続状態"><span class="dot"></span><span id="conn-text">接続中…</span></div>
     </div>
@@ -77,6 +78,7 @@
       <button type="button" class="ibtn sb-open" id="btn-sb-open" data-icon="panel" data-kbd="B" data-title="サイドバーを開く" aria-label="サイドバーを開く"></button>
       <div class="tb-title" id="tb-title"></div>
       <div class="tb-actions">
+        <div id="activity-bell-slot" class="activity-bell-slot"></div>
         <button type="button" class="tbtn thread-only" id="btn-diff" data-icon="diff" data-kbd="D" data-title="Git 差分" aria-pressed="false"><span class="lbl">Diff</span><span class="diff-badge" id="diff-badge" hidden></span></button>
         <button type="button" class="tbtn swarm-btn" id="btn-swarm" data-icon="swarm" aria-pressed="false" aria-controls="swarm-panel" aria-keyshortcuts="Alt+S" hidden><span class="lbl">Swarm</span><b class="swarm-count">0</b><span class="pulse" aria-hidden="true" hidden></span></button>
         <button type="button" class="tbtn ctx-btn" id="btn-context" data-kbd="I" data-title="コンテキスト・スレッド詳細" aria-label="コンテキスト・スレッド詳細" aria-pressed="false" aria-controls="context-panel"><span class="ctx-ring-slot" id="tb-ctx-ring" aria-hidden="true"></span><span class="lbl" id="tb-ctx-label">コンテキスト</span></button>
@@ -104,6 +106,7 @@
       <div id="hero" class="hero"></div>
       <div id="approval" class="approval-stack"></div>
 
+      <div id="queue-tray" class="queue-tray" hidden></div>
       <form id="composer" class="composer" autocomplete="off">
         <div id="cmd-palette" class="cmd-palette" role="listbox" aria-label="コマンド候補" hidden></div>
         <div id="swarm-hint" class="swarm-hint" role="status"></div>
@@ -165,6 +168,8 @@
         <button type="button" role="tab" class="rail-tab on" data-rail-tab="context" aria-controls="context-panel" aria-selected="true">コンテキスト</button>
         <button type="button" role="tab" class="rail-tab" data-rail-tab="diff" aria-controls="diff-panel" aria-selected="false">差分<span class="rail-tab-badge" id="ctx-tab-diff-badge" hidden></span></button>
         <button type="button" role="tab" class="rail-tab" data-rail-tab="swarm" aria-controls="swarm-panel" aria-selected="false" hidden>Swarm</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="canvas" aria-controls="canvas-panel" aria-selected="false">Canvas</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="memory" aria-controls="memory-panel" aria-selected="false">記憶</button>
       </div>
       <span class="grow"></span>
       <button type="button" class="ibtn sm" id="btn-ctx-refresh" data-icon="refresh" title="更新" aria-label="コンテキスト情報を更新"></button>
@@ -180,6 +185,8 @@
         <button type="button" role="tab" class="rail-tab" data-rail-tab="context" aria-controls="context-panel" aria-selected="false">コンテキスト</button>
         <button type="button" role="tab" class="rail-tab on" data-rail-tab="diff" aria-controls="diff-panel" aria-selected="true">差分</button>
         <button type="button" role="tab" class="rail-tab" data-rail-tab="swarm" aria-controls="swarm-panel" aria-selected="false" hidden>Swarm</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="canvas" aria-controls="canvas-panel" aria-selected="false">Canvas</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="memory" aria-controls="memory-panel" aria-selected="false">記憶</button>
       </div>
       <span class="dp-sum" id="diff-sum"></span>
       <span class="grow"></span>
@@ -214,6 +221,8 @@
         <button type="button" role="tab" class="rail-tab" data-rail-tab="context" aria-controls="context-panel" aria-selected="false">コンテキスト</button>
         <button type="button" role="tab" class="rail-tab" data-rail-tab="diff" aria-controls="diff-panel" aria-selected="false">差分</button>
         <button type="button" role="tab" class="rail-tab on" data-rail-tab="swarm" aria-controls="swarm-panel" aria-selected="true">Swarm</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="canvas" aria-controls="canvas-panel" aria-selected="false">Canvas</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="memory" aria-controls="memory-panel" aria-selected="false">記憶</button>
       </div>
     </div>
     <section class="sw-roster" aria-label="ワーカー一覧">
@@ -231,6 +240,36 @@
         <button type="submit" class="round-btn send" id="btn-swarm-send" data-icon="arrowUp" title="投稿" aria-label="ボードに投稿" disabled></button>
       </div>
     </form>
+  </aside>
+
+  <aside id="canvas-panel" class="rail-panel canvas-panel" aria-label="Canvas" hidden>
+    <div class="dp-head drag-region">
+      <div class="rail-tabs" role="tablist" aria-label="右パネル">
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="context" aria-controls="context-panel" aria-selected="false">コンテキスト</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="diff" aria-controls="diff-panel" aria-selected="false">差分</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="swarm" aria-controls="swarm-panel" aria-selected="false" hidden>Swarm</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="canvas" aria-controls="canvas-panel" aria-selected="false">Canvas</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="memory" aria-controls="memory-panel" aria-selected="false">記憶</button>
+      </div>
+      <span class="grow"></span>
+      <button type="button" class="ibtn sm" id="btn-canvas-close" data-icon="close" title="閉じる" aria-label="Canvasを閉じる"></button>
+    </div>
+    <div class="ult-panel-body" id="canvas-body"></div>
+  </aside>
+
+  <aside id="memory-panel" class="rail-panel memory-panel" aria-label="長期記憶" hidden>
+    <div class="dp-head drag-region">
+      <div class="rail-tabs" role="tablist" aria-label="右パネル">
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="context" aria-controls="context-panel" aria-selected="false">コンテキスト</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="diff" aria-controls="diff-panel" aria-selected="false">差分</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="swarm" aria-controls="swarm-panel" aria-selected="false" hidden>Swarm</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="canvas" aria-controls="canvas-panel" aria-selected="false">Canvas</button>
+        <button type="button" role="tab" class="rail-tab" data-rail-tab="memory" aria-controls="memory-panel" aria-selected="false">記憶</button>
+      </div>
+      <span class="grow"></span>
+      <button type="button" class="ibtn sm" id="btn-memory-close" data-icon="close" title="閉じる" aria-label="長期記憶を閉じる"></button>
+    </div>
+    <div class="ult-panel-body" id="memory-body"></div>
   </aside>
 
   <!-- ===== モバイル下部ナビゲーション (<= 640px) ===== -->

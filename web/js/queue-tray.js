@@ -27,15 +27,15 @@ export function reconcileQueueWithServer(state, serverItems, epoch) {
   return applyQueueSnapshot({ ...state, epoch }, serverItems);
 }
 
-export function renderQueueTray(container, { items, onPromote, onToggleHold, onWithdraw }) {
+export function renderQueueTray(container, { items, disabled = false, onPromote, onToggleHold, onWithdraw }) {
   container.replaceChildren();
   element(container, 'h2', '待機キュー');
   const list = element(container, 'ul');
   for (const item of items) {
     const row = element(list, 'li');
     element(row, 'span', item.title ?? item.run_id);
-    button(row, '先頭へ', () => onPromote(item.run_id));
-    button(row, item.held ? '再開' : '保留', () => onToggleHold(item.run_id, !item.held));
-    button(row, '取消', () => onWithdraw(item.run_id));
+    button(row, '先頭へ', () => onPromote(item.run_id)).disabled = disabled;
+    button(row, item.held ? '再開' : '保留', () => onToggleHold(item.run_id, !item.held)).disabled = disabled;
+    button(row, '取消', () => onWithdraw(item.run_id)).disabled = disabled;
   }
 }

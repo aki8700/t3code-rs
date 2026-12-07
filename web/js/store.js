@@ -18,7 +18,7 @@ export function createInitialState({
   let rail;
   if (savedRail === 'none' || savedRail === '') {
     rail = null;
-  } else if (['context', 'diff', 'swarm'].includes(savedRail)) {
+  } else if (['context', 'diff', 'swarm', 'canvas', 'memory'].includes(savedRail)) {
     rail = savedRail;
   } else {
     rail = viewportWidth > 1180 ? 'context' : null;
