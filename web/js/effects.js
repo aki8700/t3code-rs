@@ -23,6 +23,7 @@ import { createOverlays } from './ui-overlays.js';
 import { createWsClient } from './ws-client.js';
 import { createDiffPanel } from './diff-panel.js';
 import { createContextPanel } from './context-panel.js';
+import { createUltPanels } from './ult-panels.js';
 import { createSidebarView } from './sidebar-view.js';
 import { createComposerShell } from './composer-shell.js';
 import { createUsageMonitor } from './usage-monitor.js';
@@ -1224,6 +1225,9 @@ export function createEffects({ store }) {
     $('#context-panel').hidden = shown !== 'context';
     $('#diff-panel').hidden = shown !== 'diff';
     $('#swarm-panel').hidden = shown !== 'swarm';
+    $('#canvas-panel').hidden = shown !== 'canvas';
+    $('#memory-panel').hidden = shown !== 'memory';
+    $('#btn-memory').setAttribute('aria-pressed', String(shown === 'memory'));
     const resizer = $('#rail-resizer');
     if (resizer) resizer.hidden = !shown;
     $('#app').dataset.rail = shown || 'none';
@@ -1240,10 +1244,10 @@ export function createEffects({ store }) {
     });
   }
   function setRail(name) {
-    if (name === 'diff' || name === 'context') {
+    if (name && name !== 'swarm') {
       if (shownRail() !== name) {
         const active = document.activeElement;
-        const fromPanel = active?.closest?.('#context-panel, #diff-panel, #swarm-panel');
+        const fromPanel = active?.closest?.('.rail-panel');
         railReturnFocus.set(name, active && active !== document.body && !fromPanel
           ? active : $(`#btn-${name}`));
       }
@@ -1360,6 +1364,7 @@ export function createEffects({ store }) {
       loadThreadsSoon();
       if (S.threadId) { loadDetailSoon(); loadSwarm(S.threadId); }
       reconcilePendingAfterReconnect();
+      void ultPanels.refreshNotifications();
     },
     onClose: () => renderStatPill(),
     onResync: () => { loadDetailSoon(); loadThreadsSoon(); },
@@ -1430,7 +1435,13 @@ export function createEffects({ store }) {
     if (!t?.parent_thread_id || t.relationship === 'fork') notifyUser(title, cleanTitle(t?.title) || threadId, threadId, `run:${title}`);
   }
 
+  const ultPanels = createUltPanels({
+    api, storage: ls, openThread, reportError: (message) => toast(message, 'err'),
+    els: { bell: $('#activity-bell-slot'), queue: $('#queue-tray'), canvas: $('#canvas-body'), memory: $('#memory-body') },
+  });
+
   function handleWs(m) {
+    ultPanels.onEvent(m);
     const cur = S.threadId;
     switch (m.type) {
       case 'hello':
@@ -1604,6 +1615,16 @@ export function createEffects({ store }) {
     $('#btn-monitor').onclick = () => monitorDialog();
     $('#stat-pill').onclick = (e) => usageDialog(e.target.closest('[data-utab]')?.dataset.utab || 'model');
     renderUsagePill();
+    $('#btn-memory').onclick = () => {
+      closeDrawer();
+      if (shownRail() === 'memory') closeRail();
+      else setRail('memory');
+    };
+    $('#btn-canvas-close').onclick = closeRail;
+    $('#btn-memory-close').onclick = closeRail;
+    document.addEventListener('click', (e) => {
+      if (!e.composedPath().includes($('#activity-bell-slot'))) ultPanels.closeBell();
+    });
     $('#btn-diff').onclick = toggleDiff;
     $('#btn-diff-close').onclick = closeRail;
     $('#btn-context').onclick = toggleContext;
@@ -1727,10 +1748,8 @@ export function createEffects({ store }) {
         if (e.defaultPrevented) return;
         if (getPopover()) { e.preventDefault(); const a = getPopover().anchor; closePopover(); a.focus(); } else if ($('#app').dataset.drawer === 'open') closeDrawer();
         else if (!$('dialog[open]') && shownRail() === 'swarm' && (railOverlay() || $('#swarm-panel').contains(e.target))) { e.preventDefault(); closeSwarm(); }
-        else if (!$('dialog[open]') && shownRail() === 'context' && (railOverlay() || $('#context-panel').contains(e.target))) {
-          e.preventDefault();
-          closeRail();
-        } else if (!$('dialog[open]') && shownRail() === 'diff' && (railOverlay() || $('#diff-panel').contains(e.target))) {
+        else if (!$('dialog[open]') && ultPanels.closeBell()) e.preventDefault();
+        else if (!$('dialog[open]') && shownRail() && (railOverlay() || $(`#${shownRail()}-panel`).contains(e.target))) {
           e.preventDefault();
           closeRail();
         } else if (!typing && !$('dialog[open]')) { e.preventDefault(); ta().focus(); }
@@ -1778,6 +1797,12 @@ export function createEffects({ store }) {
   // ───────────────────────── boot ─────────────────────────
   async function boot() {
     wire();
+    store.subscribe((state, action, prev) => {
+      if (state.threadId !== prev.threadId || state.rail !== prev.rail) ultPanels.sync(state.threadId, state.rail);
+      if (action.type === 'SET_DETAIL') void ultPanels.refreshQueue();
+    });
+    ultPanels.sync(S.threadId, S.rail);
+    void ultPanels.refreshNotifications();
     dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(S.projectId) } });
     const hashId = threadFromHash();
     const onBoard = boardFromLocation();

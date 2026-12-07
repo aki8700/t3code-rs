@@ -28,15 +28,19 @@ export function renderActivityBell(container, { items, watermarkSeq, open, onTog
   container.replaceChildren();
   const count = unreadNotifications(items, watermarkSeq, Date.now()).length;
   const toggle = button(container, count ? `通知 (${count})` : '通知', () => onToggle(!open));
+  toggle.className = 'tbtn';
   toggle.setAttribute('aria-expanded', String(open));
   if (!open) return;
 
-  if (count) button(container, 'すべて既読', () => onMarkRead(nextWatermark(items, watermarkSeq)));
-  const list = element(container, 'ul');
+  const menu = element(container, 'div');
+  menu.className = 'activity-bell-menu';
+  if (count) button(menu, 'すべて既読', () => onMarkRead(nextWatermark(items, watermarkSeq)));
+  const list = element(menu, 'ul');
   for (const item of items) {
     const row = element(list, 'li');
     const label = item.title ?? item.message ?? '通知';
     if (item.thread_id) button(row, label, () => onSelectThread(item.thread_id));
-    else row.textContent = label;
+    else element(row, 'span', label);
+    if (item.body) element(row, 'p', item.body);
   }
 }
