@@ -52,11 +52,11 @@ impl RunCoordinator {
             }
         };
         let project = store.get_project(thread.project_id).await?;
-        let original_prompt = queued.prompt.clone();
+        let original_prompt = self.0.secrets.mask(&queued.prompt);
         let request_prompt = if restarted {
             crate::resume::RESTART_PROMPT.to_owned()
         } else {
-            queued.prompt
+            original_prompt.clone()
         };
         let claude_slash = selection.provider == ProviderId::Claude
             && request_prompt
@@ -171,13 +171,15 @@ impl RunCoordinator {
         } else {
             (None, None)
         };
-        let assembled_prompt = crate::swarm::assemble_turn_prompt(
+        let mut assembled_prompt = crate::swarm::assemble_turn_prompt(
             project_instructions,
             swarm_sections.as_ref(),
             handoff.as_deref(),
             &request_prompt,
             claude_slash,
         );
+        assembled_prompt.push_str(&self.memory_pack(thread.project_id).await);
+        let assembled_prompt = self.0.secrets.mask(&assembled_prompt);
         let prompt = if claude_slash {
             PromptPayload::claude_slash(request_prompt, Some(assembled_prompt.trim().to_owned()))
         } else {

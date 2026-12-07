@@ -374,6 +374,112 @@ mod startup_tests {
     }
 
     #[tokio::test]
+    async fn persisted_provider_hold_blocks_queue_before_startup_dispatch() {
+        let dir = TempDir::new();
+        let config = ServerConfig {
+            data_dir: dir.0.join("server"),
+            enabled_providers: vec![ProviderId::Mock],
+            ..ServerConfig::default()
+        };
+        let state = ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+        let project = state
+            .store
+            .create_project("Hold restart".into(), dir.0.clone())
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let selection = ModelSelection {
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            ..ModelSelection::default()
+        };
+        let thread = state
+            .store
+            .create_thread(Thread {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "Held thread".into(),
+                model_selection: selection.clone(),
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                interaction_mode: InteractionMode::Default,
+                status: ThreadStatus::Idle,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        state.coordinator.set_pause_all(true).await.unwrap();
+        let run_id = state
+            .coordinator
+            .send(
+                thread.id,
+                crate::coordinator::Message {
+                    prompt: "queued across restart".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let until = now + chrono::Duration::minutes(30);
+        state
+            .coordinator
+            .persist_provider_hold(
+                crate::provider_hold::ProviderHold {
+                    provider: ProviderId::Mock,
+                    model: Some(selection.model),
+                    until,
+                    reason: "capacity".into(),
+                },
+                t3_providers::FailureClass::Capacity,
+            )
+            .await;
+        drop(state);
+
+        let (state, recovered) = ServerState::recover(config, "http://127.0.0.1".into()).unwrap();
+        let state = StartupRecovery::new(state, recovered)
+            .stop_orphans()
+            .await
+            .unwrap()
+            .resume_queued_runs()
+            .await
+            .unwrap();
+        assert!(!state.coordinator.pause_all());
+        assert_eq!(
+            state.store.list_queued_runs(thread.id).await.unwrap()[0].id,
+            run_id
+        );
+        assert!(!state.coordinator.active().contains_key(&thread.id));
+        state
+            .coordinator
+            .release_provider_hold(ProviderId::Mock)
+            .await;
+        assert!(
+            state
+                .store
+                .list_active_provider_holds(Utc::now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .store
+                .list_queued_runs(thread.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn healthz_responds_while_startup_git_snapshot_prune_is_blocked() {
         let dir = TempDir::new();
         let workspace = dir.0.join("workspace");
@@ -513,6 +619,8 @@ mod startup_tests {
                     searchable_text: None,
                 },
                 QueuedRunInput {
+                    held: false,
+                    priority: 0,
                     model_selection: selection.clone(),
                     attachment_ids: Vec::new(),
                     notify_parent: false,
@@ -662,6 +770,8 @@ mod startup_tests {
                         searchable_text: None,
                     },
                     QueuedRunInput {
+                        held: false,
+                        priority: 0,
                         model_selection: selection.clone(),
                         attachment_ids: Vec::new(),
                         notify_parent: false,

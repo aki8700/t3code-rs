@@ -50,6 +50,19 @@ impl RunCoordinator {
         event: StreamEvent,
         out: &mut Outcome,
     ) -> CoreResult<()> {
+        if matches!(&event, StreamEvent::AssistantDelta { text } | StreamEvent::ReasoningDelta { text } if !text.is_empty())
+            && let Some(started) = out.first_token_since.take()
+        {
+            self.0
+                .latency
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .record_ttft(
+                    out.provider.clone(),
+                    out.model.clone(),
+                    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                );
+        }
         match event {
             #[cfg(unix)]
             StreamEvent::ProcessStarted {
@@ -95,7 +108,7 @@ impl RunCoordinator {
                     thread_id,
                     run_id,
                     channel: DeltaChannel::Assistant,
-                    text,
+                    text: self.0.secrets.mask(&text),
                 });
             }
             StreamEvent::ReasoningDelta { text } => {
@@ -106,7 +119,7 @@ impl RunCoordinator {
                     thread_id,
                     run_id,
                     channel: DeltaChannel::Reasoning,
-                    text,
+                    text: self.0.secrets.mask(&text),
                 });
             }
             StreamEvent::Item {
@@ -165,6 +178,16 @@ impl RunCoordinator {
                 .await?;
             }
             StreamEvent::PendingApproval { mut request } => {
+                request.title = self.0.secrets.mask(&request.title);
+                mask_json(&self.0.secrets, &mut request.payload);
+                self.notify(
+                    format!("approval:{run_id}:{}", request.id),
+                    "pending_approval",
+                    thread_id,
+                    &request.title,
+                    "Approval requested",
+                )
+                .await;
                 request.thread_id = thread_id;
                 request.run_id = run_id;
                 if let Some(run) = self.active().get_mut(&thread_id) {
@@ -345,7 +368,10 @@ impl RunCoordinator {
         Ok(())
     }
 
-    pub(crate) async fn append(&self, new: NewTurnItem) -> CoreResult<TurnItem> {
+    pub(crate) async fn append(&self, mut new: NewTurnItem) -> CoreResult<TurnItem> {
+        new.summary = new.summary.map(|text| self.0.secrets.mask(&text));
+        new.searchable_text = new.searchable_text.map(|text| self.0.secrets.mask(&text));
+        mask_json(&self.0.secrets, &mut new.payload);
         let item = self.0.store.append_turn_item(new).await?;
         self.emit(WsServerMessage::TurnItemAdded {
             thread_id: item.thread_id,
@@ -362,7 +388,7 @@ impl RunCoordinator {
         buf: &mut String,
     ) -> CoreResult<()> {
         if !buf.is_empty() {
-            let text = std::mem::take(buf);
+            let text = self.0.secrets.mask(&std::mem::take(buf));
             self.append(NewTurnItem {
                 thread_id,
                 run_id,
@@ -395,13 +421,34 @@ impl RunCoordinator {
             thread_id,
             LiveStreamSnapshot {
                 run_id,
-                assistant: tail(assistant),
-                reasoning: tail(reasoning),
+                assistant: tail(&self.0.secrets.mask(assistant)),
+                reasoning: tail(&self.0.secrets.mask(reasoning)),
             },
         );
     }
 
     /// Holds new runs for a limited provider and dispatches them again once the limit resets.
+    pub(crate) async fn persist_provider_hold(&self, mut hold: ProviderHold, class: FailureClass) {
+        hold.reason = self.0.secrets.mask(&hold.reason);
+        let _update = self.0.hold_updates.lock().await;
+        self.hold_provider(hold.clone());
+        if let Err(error) = self
+            .0
+            .store
+            .upsert_provider_hold(PersistedProviderHold {
+                provider: hold.provider.clone(),
+                model: hold.model.clone(),
+                until: hold.until,
+                reason: hold.reason.clone(),
+                failure_class: class.as_str().into(),
+                updated_at: Utc::now(),
+            })
+            .await
+        {
+            tracing::warn!(%error, "Could not persist provider hold");
+        }
+    }
+
     pub(super) fn hold_provider(&self, hold: ProviderHold) {
         let until = hold.until;
         tracing::warn!(provider = hold.provider.as_str(), model = ?hold.model, %until, "Holding queued runs until the provider limit resets");
@@ -423,16 +470,30 @@ impl RunCoordinator {
 
     /// Releases a provider hold early, e.g. after its quota was reset by a credit.
     pub(crate) async fn release_provider_hold(&self, provider: ProviderId) {
+        let update = self.0.hold_updates.lock().await;
         let released_at = Utc::now();
-        if let Err(error) = self
-            .0
-            .store
-            .record_provider_hold_release(&provider, released_at)
-            .await
-        {
+        let result = async {
+            self.0
+                .store
+                .record_provider_hold_release(&provider, released_at)
+                .await?;
+            for hold in self.0.store.list_active_provider_holds(released_at).await? {
+                if hold.provider == provider {
+                    self.0
+                        .store
+                        .delete_provider_hold(provider.clone(), hold.model)
+                        .await?;
+                }
+            }
+            CoreResult::Ok(())
+        }
+        .await;
+        if let Err(error) = result {
             tracing::warn!(%error, provider = provider.as_str(), "Could not persist provider hold release");
+            return;
         }
         self.0.holds.release(provider);
+        drop(update);
         if let Err(error) = self.resume_queued_runs().await {
             tracing::warn!(%error, "Could not resume runs after releasing a provider hold");
         }
@@ -527,5 +588,18 @@ impl RunCoordinator {
                     && self.0.providers.get(m.provider.clone()).is_some()
             })
             .map(|(idx, m)| (m, (idx + 1).min(u8::MAX as usize) as u8))
+    }
+}
+
+fn mask_json(secrets: &SecretMasker, value: &mut Value) {
+    match value {
+        Value::String(text) => *text = secrets.mask(text),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| mask_json(secrets, value)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| mask_json(secrets, value)),
+        _ => {}
     }
 }

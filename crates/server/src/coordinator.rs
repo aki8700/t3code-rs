@@ -6,6 +6,7 @@ mod settle;
 mod start;
 mod state;
 mod stream;
+mod workspace_data;
 use crate::auth::{ActiveMcpToken, McpTokens, RunMcpToken};
 use crate::provider_hold::{ProviderHold, ProviderHolds, limit_model, limited_until};
 use crate::swarm::{SwarmTurn, is_swarm_command};
@@ -67,6 +68,9 @@ pub(crate) struct Coordinator {
     tokens: McpTokens,
     limits: Arc<crate::limits::UsageLimitsCache>,
     pub(crate) holds: ProviderHolds,
+    hold_updates: Mutex<()>,
+    pub(crate) secrets: SecretMasker,
+    latency: StdMutex<t3_providers::latency::LatencyTracker>,
     quota_timers: quota_resume::Timers,
     user_runs: StdMutex<HashSet<Uuid>>,
     queued_tickets: StdMutex<HashMap<Uuid, watch::Sender<bool>>>,
@@ -187,6 +191,7 @@ pub struct MonitorSnapshot {
 }
 
 struct Outcome {
+    first_token_since: Option<Instant>,
     provider: ProviderId,
     model: String,
     session: Option<String>,
@@ -259,6 +264,14 @@ impl RunCoordinator {
             tokens,
             limits,
             holds: ProviderHolds::default(),
+            hold_updates: Mutex::default(),
+            secrets: std::env::var_os("T3_SECRETS_FILE").map_or_else(SecretMasker::new, |path| {
+                SecretMasker::from_env_file(path).unwrap_or_else(|error| {
+                    tracing::warn!(kind = ?error.kind(), "Could not load configured secrets file");
+                    SecretMasker::new()
+                })
+            }),
+            latency: StdMutex::default(),
             quota_timers: Default::default(),
             user_runs: StdMutex::default(),
             queued_tickets: StdMutex::default(),
@@ -310,7 +323,41 @@ impl RunCoordinator {
     }
 
     pub async fn rollback_run(&self, thread_id: Uuid, run_id: Uuid) -> CoreResult<()> {
+        self.rollback_run_paths(thread_id, run_id, &[]).await
+    }
+
+    pub(crate) async fn rollback_run_paths(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+        paths: &[String],
+    ) -> CoreResult<()> {
         let _thread = self.lock_thread(thread_id).await;
+        let (workspace, pre_tree) = self.rollback_target(thread_id, run_id).await?;
+        if paths.is_empty() {
+            GitManager::restore_tree(&workspace, &pre_tree).await
+        } else {
+            GitManager::restore_tree_paths(&workspace, &pre_tree, paths)
+                .await
+                .map(|_| ())
+        }
+    }
+
+    pub(crate) async fn rollback_preview(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+    ) -> CoreResult<Vec<t3_git::RestorePreviewEntry>> {
+        let _thread = self.lock_thread(thread_id).await;
+        let (workspace, pre_tree) = self.rollback_target(thread_id, run_id).await?;
+        GitManager::preview_restore_tree(&workspace, &pre_tree, None).await
+    }
+
+    async fn rollback_target(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+    ) -> CoreResult<(std::path::PathBuf, String)> {
         if self.active().contains_key(&thread_id) {
             return Err(CoreError::InvalidArgument(
                 "cannot rollback while thread has an active run".into(),
@@ -327,7 +374,7 @@ impl RunCoordinator {
             .await?
             .ok_or_else(|| CoreError::NotFound("run checkpoint".into()))?;
         let workspace = self.workspace(&thread).await?;
-        GitManager::restore_tree(&workspace, &pre_tree).await
+        Ok((workspace, pre_tree))
     }
 }
 

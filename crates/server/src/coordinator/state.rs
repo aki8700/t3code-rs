@@ -15,18 +15,48 @@ impl RunCoordinator {
         let thread_id = guard.id;
         let cancelled = self.0.store.cancel_queued_run(thread_id, run_id).await?;
         if cancelled {
-            self.clear_wake_delivery_cache(thread_id, run_id);
-            self.clear_user_run(run_id);
-            self.complete_queued_ticket(run_id);
-            self.emit(WsServerMessage::RunStatusChanged {
-                thread_id,
-                run_id,
-                status: RunStatus::Cancelled,
-                followup: false,
-                error: Some("Cancelled".into()),
-            });
+            self.finish_withdrawal(thread_id, run_id);
         }
         Ok(cancelled)
+    }
+
+    fn finish_withdrawal(&self, thread_id: Uuid, run_id: Uuid) {
+        self.clear_wake_delivery_cache(thread_id, run_id);
+        self.clear_user_run(run_id);
+        self.complete_queued_ticket(run_id);
+        self.emit(WsServerMessage::RunStatusChanged {
+            thread_id,
+            run_id,
+            status: RunStatus::Cancelled,
+            followup: false,
+            error: Some("Cancelled".into()),
+        });
+    }
+
+    pub(crate) async fn mutate_queue(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+        action: t3_core::QueuedRunAction,
+    ) -> CoreResult<Vec<t3_store::QueuedRunSummary>> {
+        use t3_core::QueuedRunAction;
+        let guard = self.lock_thread(thread_id).await;
+        let thread = self.0.store.get_thread(thread_id).await?;
+        self.0
+            .store
+            .mutate_queued_run(thread_id, run_id, action)
+            .await?;
+        if action == QueuedRunAction::Withdraw {
+            self.finish_withdrawal(thread_id, run_id);
+        }
+        if matches!(action, QueuedRunAction::Promote | QueuedRunAction::Unhold)
+            && !self.0.shutting_down.load(Ordering::SeqCst)
+            && !self.active().contains_key(&thread_id)
+            && let Some((_, turn)) = self.start_next(&guard, thread.project_id, None).await?
+        {
+            self.spawn(turn);
+        }
+        self.0.store.list_queued_runs(thread_id).await
     }
 
     pub async fn monitor_snapshot(&self, active_shells: usize) -> CoreResult<MonitorSnapshot> {

@@ -941,6 +941,8 @@ async fn cancelled_max_depth_wake_does_not_suppress_wakes_after_restart() {
                 searchable_text: None,
             },
             t3_store::QueuedRunInput {
+                held: false,
+                priority: 0,
                 model_selection: selection,
                 attachment_ids: Vec::new(),
                 notify_parent: false,

@@ -1,6 +1,4 @@
 //! In-memory "limited until reset" state per provider (or per model when the limit names it).
-//!
-//! A restart forgets every hold; the first run after it rediscovers the limit.
 
 use chrono::{DateTime, Duration, Utc};
 use std::{
@@ -13,9 +11,7 @@ use std::{
 use t3_core::{ModelSelection, ProviderId};
 use uuid::Uuid;
 
-pub(crate) const CRASH_LOOP_WINDOW_SECS: i64 = 300;
-pub(crate) const CRASH_LOOP_THRESHOLD: usize = 3;
-pub(crate) const CRASH_LOOP_HOLD_SECS: i64 = 300;
+use t3_providers::{FailureClass, HoldPolicy};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProviderHold {
@@ -31,7 +27,7 @@ struct Entry {
     announced: HashSet<Uuid>,
 }
 
-type FailureHistory = HashMap<(ProviderId, String), VecDeque<DateTime<Utc>>>;
+type FailureHistory = HashMap<(ProviderId, Option<String>, FailureClass), VecDeque<DateTime<Utc>>>;
 
 #[derive(Default)]
 pub(crate) struct ProviderHolds(
@@ -113,47 +109,46 @@ impl ProviderHolds {
         entries.retain(|entry| entry.hold.provider != provider);
     }
 
-    /// Tracks recent consecutive failures per (provider, model). When `CRASH_LOOP_THRESHOLD`
-    /// failures occur within `CRASH_LOOP_WINDOW_SECS`, automatically records a temporary hold
-    /// so broken/unauthenticated providers stop burning tokens in tight retry loops.
     pub(crate) fn record_failure(
         &self,
         selection: &ModelSelection,
+        class: FailureClass,
         reason: &str,
         now: DateTime<Utc>,
     ) -> Option<ProviderHold> {
-        let cutoff = now - Duration::seconds(CRASH_LOOP_WINDOW_SECS);
-        let triggered_count = {
-            let mut failures = self.3.lock().unwrap_or_else(|e| e.into_inner());
-            let history = failures
-                .entry((selection.provider.clone(), selection.model.clone()))
-                .or_default();
-            history.retain(|&ts| ts >= cutoff);
-            history.push_back(now);
-            if history.len() >= CRASH_LOOP_THRESHOLD {
-                let count = history.len();
-                history.clear();
-                Some(count)
-            } else {
-                None
-            }
+        let rule = HoldPolicy::default().resolve(class);
+        let model = match class {
+            FailureClass::Auth => None,
+            FailureClass::UsageLimit => limit_model(&selection.provider, &selection.model, reason),
+            _ => Some(selection.model.clone()),
         };
-        let count = triggered_count?;
-        let hold = ProviderHold {
+        let cutoff = now - Duration::seconds(rule.window_secs as i64);
+        let mut failures = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        let history = failures
+            .entry((selection.provider.clone(), model.clone(), class))
+            .or_default();
+        history.retain(|&ts| ts >= cutoff);
+        history.push_back(now);
+        if history.len() < rule.allowed_fails as usize {
+            return None;
+        }
+        history.clear();
+        Some(ProviderHold {
             provider: selection.provider.clone(),
-            model: Some(selection.model.clone()),
-            until: now + Duration::seconds(CRASH_LOOP_HOLD_SECS),
-            reason: format!(
-                "crash_loop: {count} consecutive failures within {CRASH_LOOP_WINDOW_SECS}s ({reason})"
-            ),
-        };
-        self.record(hold.clone());
-        Some(hold)
+            model,
+            until: now + Duration::seconds(rule.hold_secs as i64),
+            reason: format!("{}: {reason}", class.as_str()),
+        })
     }
 
     pub(crate) fn record_success(&self, selection: &ModelSelection) {
         let mut failures = self.3.lock().unwrap_or_else(|e| e.into_inner());
-        failures.remove(&(selection.provider.clone(), selection.model.clone()));
+        failures.retain(|(provider, model, _), _| {
+            *provider != selection.provider
+                || model
+                    .as_ref()
+                    .is_some_and(|model| *model != selection.model)
+        });
     }
 }
 
@@ -337,67 +332,114 @@ mod tests {
     }
 
     #[test]
-    fn crash_loop_holds_on_third_failure_within_window() {
+    fn auth_and_usage_limit_hold_on_first_failure() {
+        let holds = ProviderHolds::default();
+        let sel = selection(ProviderId::Codex, "gpt-6-luna");
+        let now = Utc::now();
+        for (class, seconds) in [(FailureClass::Auth, 600), (FailureClass::UsageLimit, 1800)] {
+            let hold = holds
+                .record_failure(&sel, class, "provider failure", now)
+                .unwrap();
+            assert_eq!(hold.model, None);
+            assert_eq!(hold.until, now + Duration::seconds(seconds));
+        }
+    }
+
+    #[test]
+    fn capacity_holds_on_third_failure_within_window() {
         let holds = ProviderHolds::default();
         let sel = selection(ProviderId::Codex, "gpt-6-luna");
         let t0 = Utc::now();
 
-        assert!(holds.record_failure(&sel, "exit 1", t0).is_none());
         assert!(
             holds
-                .record_failure(&sel, "exit 1", t0 + Duration::seconds(60))
+                .record_failure(&sel, FailureClass::Capacity, "exit 1", t0)
+                .is_none()
+        );
+        assert!(
+            holds
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "exit 1",
+                    t0 + Duration::seconds(60)
+                )
                 .is_none()
         );
         assert!(holds.blocking(&sel, None).is_none());
 
         let t_trigger = t0 + Duration::seconds(120);
         let hold = holds
-            .record_failure(&sel, "exit 1", t_trigger)
-            .expect("third failure should trigger crash_loop hold");
+            .record_failure(&sel, FailureClass::Capacity, "exit 1", t_trigger)
+            .expect("third capacity failure should trigger hold");
         assert_eq!(hold.provider, ProviderId::Codex);
         assert_eq!(hold.model.as_deref(), Some("gpt-6-luna"));
-        assert_eq!(
-            hold.until,
-            t_trigger + Duration::seconds(CRASH_LOOP_HOLD_SECS)
-        );
-        assert!(
-            hold.reason
-                .starts_with("crash_loop: 3 consecutive failures")
-        );
+        assert_eq!(hold.until, t_trigger + Duration::seconds(120));
+        assert!(hold.reason.starts_with("capacity:"));
+        assert!(holds.record(hold));
         assert!(holds.blocking(&sel, None).is_some());
         assert!(
             holds
-                .record_failure(&sel, "exit 1", t_trigger + Duration::seconds(10))
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "exit 1",
+                    t_trigger + Duration::seconds(10)
+                )
                 .is_none()
         );
     }
 
     #[test]
-    fn record_success_resets_crash_loop_counter() {
+    fn record_success_resets_failure_counter() {
         let holds = ProviderHolds::default();
         let sel = selection(ProviderId::Claude, "claude-haiku-5-5");
         let t0 = Utc::now();
 
-        assert!(holds.record_failure(&sel, "sigkill", t0).is_none());
         assert!(
             holds
-                .record_failure(&sel, "sigkill", t0 + Duration::seconds(30))
+                .record_failure(&sel, FailureClass::Capacity, "sigkill", t0)
+                .is_none()
+        );
+        assert!(
+            holds
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "sigkill",
+                    t0 + Duration::seconds(30)
+                )
                 .is_none()
         );
         holds.record_success(&sel);
         assert!(
             holds
-                .record_failure(&sel, "sigkill", t0 + Duration::seconds(60))
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "sigkill",
+                    t0 + Duration::seconds(60)
+                )
                 .is_none()
         );
         assert!(
             holds
-                .record_failure(&sel, "sigkill", t0 + Duration::seconds(90))
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "sigkill",
+                    t0 + Duration::seconds(90)
+                )
                 .is_none()
         );
         assert!(
             holds
-                .record_failure(&sel, "sigkill", t0 + Duration::seconds(120))
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "sigkill",
+                    t0 + Duration::seconds(120)
+                )
                 .is_some()
         );
     }
@@ -408,22 +450,45 @@ mod tests {
         let sel = selection(ProviderId::Codex, "gpt-6-luna");
         let t0 = Utc::now();
 
-        assert!(holds.record_failure(&sel, "err", t0).is_none());
         assert!(
             holds
-                .record_failure(&sel, "err", t0 + Duration::seconds(1))
-                .is_none()
-        );
-        let t_later = t0 + Duration::seconds(CRASH_LOOP_WINDOW_SECS + 5);
-        assert!(holds.record_failure(&sel, "err", t_later).is_none());
-        assert!(
-            holds
-                .record_failure(&sel, "err", t_later + Duration::seconds(10))
+                .record_failure(&sel, FailureClass::Capacity, "err", t0)
                 .is_none()
         );
         assert!(
             holds
-                .record_failure(&sel, "err", t_later + Duration::seconds(20))
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "err",
+                    t0 + Duration::seconds(1)
+                )
+                .is_none()
+        );
+        let t_later = t0 + Duration::seconds(305);
+        assert!(
+            holds
+                .record_failure(&sel, FailureClass::Capacity, "err", t_later)
+                .is_none()
+        );
+        assert!(
+            holds
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "err",
+                    t_later + Duration::seconds(10)
+                )
+                .is_none()
+        );
+        assert!(
+            holds
+                .record_failure(
+                    &sel,
+                    FailureClass::Capacity,
+                    "err",
+                    t_later + Duration::seconds(20)
+                )
                 .is_some()
         );
     }

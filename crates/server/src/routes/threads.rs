@@ -16,7 +16,7 @@ use axum::{
 use context::{build_thread_context, run_costs_map};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use t3_core::{CoreError, DelegationSpec, PendingResponse, Run, Store, Thread, TurnItemKind};
+use t3_core::{CoreError, DelegationSpec, PendingResponse, Store, Thread, TurnItemKind};
 use t3_mcp::{ForkOptions, OrchestratorBackend};
 use uuid::Uuid;
 
@@ -29,6 +29,14 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/threads/{id}/gemini-app", post(gemini_app))
         .route("/api/threads/{id}/interrupt", post(interrupt))
         .route("/api/threads/{id}/queue", get(thread_queue))
+        .route(
+            "/api/threads/{id}/queue/{run_id}/action",
+            post(queue_action),
+        )
+        .route(
+            "/api/threads/{id}/runs/{run_id}/rollback/preview",
+            get(rollback_preview),
+        )
         .route(
             "/api/threads/{id}/queue/{run_id}",
             delete(cancel_queued_run),
@@ -192,6 +200,8 @@ async fn thread_detail(
                 "id": run.id,
                 "prompt": run.prompt,
                 "started_at": run.started_at,
+                "held": run.held,
+                "priority": run.priority,
             })
         })
         .collect();
@@ -305,9 +315,27 @@ async fn interrupt(
 async fn thread_queue(
     State(state): State<ServerState>,
     Path(id): Path<Uuid>,
-) -> ApiResult<Json<Vec<Run>>> {
+) -> ApiResult<Json<Vec<t3_store::QueuedRunSummary>>> {
     let _ = state.store.get_thread(id).await?;
     Ok(Json(state.store.list_queued_runs(id).await?))
+}
+
+async fn queue_action(
+    State(state): State<ServerState>,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<QueueAction>,
+) -> ApiResult<Json<Vec<t3_store::QueuedRunSummary>>> {
+    Ok(Json(
+        state
+            .coordinator
+            .mutate_queue(id, run_id, input.action)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct QueueAction {
+    action: t3_core::QueuedRunAction,
 }
 
 async fn cancel_queued_run(
@@ -320,11 +348,36 @@ async fn cancel_queued_run(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn rollback_preview(
+    State(state): State<ServerState>,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Vec<t3_git::RestorePreviewEntry>>> {
+    Ok(Json(state.coordinator.rollback_preview(id, run_id).await?))
+}
+
+#[derive(Default, Deserialize)]
+struct RollbackInput {
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
 async fn rollback_run(
     State(state): State<ServerState>,
     Path((id, run_id)): Path<(Uuid, Uuid)>,
+    input: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    state.coordinator.rollback_run(id, run_id).await?;
+    let input: Option<RollbackInput> = if input.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_slice(&input)
+                .map_err(|error| CoreError::InvalidArgument(error.to_string()))?,
+        )
+    };
+    state
+        .coordinator
+        .rollback_run_paths(id, run_id, &input.unwrap_or_default().paths)
+        .await?;
     Ok(Json(json!({"ok": true})))
 }
 

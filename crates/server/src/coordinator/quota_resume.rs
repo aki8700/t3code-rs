@@ -70,6 +70,22 @@ fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<Da
 impl RunCoordinator {
     async fn restore_provider_holds(&self) -> CoreResult<()> {
         let releases = self.0.store.load_provider_hold_releases().await?;
+        for hold in self.0.store.list_active_provider_holds(Utc::now()).await? {
+            let provider = serde_json::to_string(&hold.provider)
+                .map_err(|error| CoreError::Storage(error.to_string()))?;
+            if releases
+                .get(&provider)
+                .is_some_and(|released_at| hold.updated_at <= *released_at)
+            {
+                continue;
+            }
+            self.hold_provider(ProviderHold {
+                provider: hold.provider,
+                model: hold.model,
+                until: hold.until,
+                reason: hold.reason,
+            });
+        }
         let rows = self.0.store.list_rate_limited_runs().await?;
         for (provider, model, error, ended) in rows {
             let ended_at = DateTime::parse_from_rfc3339(&ended)
