@@ -101,8 +101,8 @@ pub fn read_local_runs(path: &Path, since: DateTime<Utc>) -> CoreResult<Vec<Loca
         let mut query = db.prepare(
             "SELECT provider, thread_id, model, input_tokens, output_tokens, cache_read_tokens,
                 cache_creation_tokens, reasoning_tokens, coalesce(completed_at, started_at)
-             FROM runs WHERE provider IN (?1, ?2, ?3, ?4)
-             AND julianday(coalesce(completed_at, started_at)) >= julianday(?5)",
+             FROM runs WHERE provider IN (?1, ?2, ?3, ?4, ?5, ?6)
+             AND julianday(coalesce(completed_at, started_at)) >= julianday(?7)",
         )?;
         query
             .query_map(
@@ -111,7 +111,9 @@ pub fn read_local_runs(path: &Path, since: DateTime<Utc>) -> CoreResult<Vec<Loca
                     r#""unknown""#,
                     r#""open-code""#,
                     r#""mock""#,
-                    since.to_rfc3339()
+                    r#""gemini-app""#,
+                    r#""gemini-web""#,
+                    since.to_rfc3339(),
                 ],
                 |row| {
                     let raw_provider = row.get_ref(0)?.as_str()?;
@@ -920,6 +922,57 @@ mod tests {
             (7, 3, 1)
         );
         assert!((stats[0].success_rate - 3.0 / 5.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn read_local_runs_includes_gemini_web_and_app_within_period() {
+        let (dir, config) = fixture();
+        let path = config.db_path();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE runs ADD COLUMN thread_id TEXT;
+                 ALTER TABLE runs ADD COLUMN completed_at TEXT;
+                 ALTER TABLE runs ADD COLUMN started_at TEXT NOT NULL DEFAULT '2026-12-01T00:00:00Z';",
+            )
+            .unwrap();
+        let db = Connection::open(&path).unwrap();
+        let at = |days_ago: i64| (Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339();
+        let insert = |provider: &str, days_ago: i64| {
+            db.execute(
+                "INSERT INTO runs (id, provider, model, input_tokens, output_tokens, thread_id, completed_at, started_at)
+                 VALUES (?1, ?2, 'synthetic-model', 20, 5, ?3, ?4, ?4)",
+                params![Uuid::new_v4().to_string(), serde_json::to_string(provider).unwrap(), Uuid::new_v4().to_string(), at(days_ago)],
+            ).unwrap();
+        };
+        insert("gemini-app", 2);
+        insert("gemini-web", 3);
+        insert("gemini-app", 10);
+        insert("antigravity", 1);
+
+        let records = read_local_runs(&path, Utc::now() - chrono::Duration::days(7)).unwrap();
+        assert_eq!(records.len(), 3);
+        assert!(
+            records
+                .iter()
+                .any(|record| record.provider == ProviderId::GeminiApp)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.provider == ProviderId::GeminiWeb)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.provider == ProviderId::Antigravity)
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.at >= Utc::now() - chrono::Duration::days(7))
+        );
+        drop(dir);
     }
 
     #[tokio::test]

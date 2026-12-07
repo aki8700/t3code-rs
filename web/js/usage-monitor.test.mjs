@@ -132,6 +132,54 @@ test('loadUsage updates cache and renders usage pill', async () => {
   assert.match(els.get('#usage-pill').textContent, /7日/);
 });
 
+test('usage view separates Gemini T3 run counts from unavailable costs and tokens', async () => {
+  setupDom();
+  globalThis.matchMedia = () => ({ matches: false });
+  const calls = [];
+  let modalBody;
+  const payload = {
+    window: { days: 7, resolution: 'day' },
+    totals: { cost_usd: 0.1, total_tokens: 12, sessions: 3, requests: 9 },
+    providers: [
+      { provider: 'gemini-web', label: 'Gemini Web', cost_usd: 0, total_tokens: 0, sessions: 1, requests: 2 },
+      { provider: 'gemini-app', label: 'Gemini for Mac', cost_usd: 0, total_tokens: 0, sessions: 1, requests: 3 },
+      { provider: 'codex', label: 'Codex', cost_usd: 0.1, total_tokens: 12, sessions: 1, requests: 4 },
+    ],
+    models: [], buckets: [],
+  };
+  const { monitor, state } = makeMonitor(async (path) => { calls.push(path); return payload; }, (_title, render, options) => {
+    options.head(() => {});
+    modalBody = makeEl();
+    render(modalBody, () => {}, makeEl('dialog'));
+  });
+  const findAll = (node, predicate) => [ ...(predicate(node) ? [node] : []), ...(node.children || []).flatMap((child) => findAll(child, predicate)) ];
+  const allText = (node) => [node.textContent || '', ...(node.children || []).map(allText)].join(' ');
+
+  state.usage.days = 30;
+  monitor.usageDialog();
+  await new Promise(setImmediate);
+  assert.match(calls[0], /\/api\/usage\?days=30&/);
+  let rendered = allText(modalBody);
+  const geminiRows = findAll(modalBody, (node) => node.className?.includes('u-prov') && node.dataset?.provider?.startsWith('gemini-'));
+  assert.equal(geminiRows.length, 2);
+  assert.match(rendered, /Gemini Web/);
+  assert.match(rendered, /Gemini for Mac/);
+  assert.match(rendered, /T3実行記録 2 回/);
+  assert.match(rendered, /T3実行記録 3 回/);
+  assert.match(rendered, /Googleの利用上限ではありません/);
+  assert.match(rendered, /料金未取得/);
+  assert.deepEqual(geminiRows.map((row) => row.children[0].children[2].textContent), ['—', '—']);
+  assert.match(rendered, /Codex/);
+  assert.match(rendered, /1 セッション/);
+
+  state.usage.metric = 'tokens';
+  monitor.usageDialog();
+  await new Promise(setImmediate);
+  rendered = allText(modalBody);
+  assert.match(rendered, /トークン数未取得/);
+  assert.deepEqual(calls.length, 2);
+});
+
 test('loadUsageLimits renders limit alert when selected provider is exhausted', async () => {
   const els = setupDom();
   const { monitor } = makeMonitor(async () => ({

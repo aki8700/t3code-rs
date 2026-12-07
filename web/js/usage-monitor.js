@@ -719,15 +719,19 @@ export function createUsageMonitor({
     const t = view.totals;
     const providers = view.ranked.map((p) => {
       const off = state.usage.hidden.has(p.id);
+      const gemini = p.id === 'gemini-web' || p.id === 'gemini-app';
+      const unavailable = gemini && (cost || !p.total_tokens);
       const share = off ? 0 : view.share(p);
       return h('button', {
         type: 'button', class: `u-prov${off ? ' off' : ''}`, dataset: { provider: p.id }, 'aria-pressed': String(!off),
         title: off ? `${p.label} を表示する` : `${p.label} を非表示にする`,
         onclick: () => { off ? state.usage.hidden.delete(p.id) : state.usage.hidden.add(p.id); rerender(); },
       },
-      h('span', { class: 'u-prov-top' }, uDot(p.color), h('span', { class: 'u-prov-name', text: p.label }), h('span', { class: 'u-prov-val', text: off ? '–' : uFormat(p[view.key]) })),
+      h('span', { class: 'u-prov-top' }, uDot(p.color), h('span', { class: 'u-prov-name', text: p.label }), h('span', { class: 'u-prov-val', text: off || unavailable ? '—' : uFormat(p[view.key]) })),
       uBar(share, p.color),
-      h('span', { class: 'u-prov-sub' }, h('span', { text: off ? '非表示' : `${fmtNum(p.sessions)} セッション` }), h('span', { text: off ? '' : fmtShare(share) })));
+      h('span', { class: 'u-prov-sub' }, h('span', { text: off ? '非表示' : gemini
+        ? `T3実行記録 ${fmtNum(p.requests)} 回（失敗を含む記録件数・Googleの利用上限ではありません）${unavailable ? ` · ${cost ? '料金' : 'トークン数'}未取得` : ''}`
+        : `${fmtNum(p.sessions)} セッション` }), h('span', { text: off || gemini ? '' : fmtShare(share) })));
     });
     return h('div', { class: 'u-summary' },
       h('div', { class: 'u-headline' },

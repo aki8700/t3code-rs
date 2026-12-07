@@ -3,6 +3,7 @@ mod cache;
 mod claude;
 mod cli;
 mod codex;
+mod gemini;
 #[cfg(test)]
 mod tests;
 
@@ -125,6 +126,7 @@ pub enum LimitSource {
     CodexAppServer,
     CodexSessionLog,
     AntigravityCli,
+    GeminiApps,
     Runtime,
     None,
 }

@@ -159,7 +159,7 @@ export function fmtResetAt(ts, now) {
 
 export const LIMIT_SOURCES = {
   'claude-cli': 'CLI', 'codex-app-server': 'CLI', 'codex-session-log': 'ローカルログ',
-  'antigravity-cli': 'Antigravity CLI', runtime: '実行時検知',
+  'antigravity-cli': 'Antigravity CLI', 'gemini-apps': 'Gemini Web のアカウント', runtime: '実行時検知',
 };
 
 export const limitSource = (s) => (Object.hasOwn(LIMIT_SOURCES, s) ? LIMIT_SOURCES[s] : '');

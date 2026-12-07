@@ -428,7 +428,10 @@ async fn probe_all(
     let codex_bin = config.providers.codex_bin.clone();
     let home_owned = home.map(Path::to_path_buf);
 
-    let (claude_res, codex_res, antigravity_res) = tokio::join!(
+    let wants_gemini = config.computer_use_enabled
+        || order.contains(&ProviderId::GeminiWeb)
+        || order.contains(&ProviderId::GeminiApp);
+    let (claude_res, codex_res, antigravity_res, gemini) = tokio::join!(
         async {
             if wants_claude {
                 Some(probe_claude(&claude_bin, now).await)
@@ -446,6 +449,13 @@ async fn probe_all(
         async {
             if wants_antigravity {
                 Some(probe_antigravity(&config.providers.antigravity_bin, now).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if wants_gemini {
+                Some(super::gemini::probe(config, now).await)
             } else {
                 None
             }
@@ -501,6 +511,7 @@ async fn probe_all(
         providers.push(item);
     }
 
+    providers.extend(gemini);
     UsageLimitsResponse {
         checked_at,
         providers,
