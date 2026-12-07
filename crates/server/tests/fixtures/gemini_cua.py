@@ -18,6 +18,7 @@ def button(i, identifier, label="", selected=False):
 
 if method == "getAppState":
     scoped_reads = 0
+    resume_truncated = False
     if "windowId" in args and s.get("scenario") in (
         "scoped_truncated_once", "scoped_truncated_always", "scoped_truncated_window_changed"
     ):
@@ -62,14 +63,24 @@ if method == "getAppState":
         controls.append(button(7, "sidebar_header_search"))
         if s.get("scenario") in ("sidebar_new_chat", "truncated_long_chat"):
             controls.append(button(6, None, "新しいチャット"))
+        resume_case = s.get("resume_case")
+        if resume_case == "truncated":
+            s["resume_reads"] = s.get("resume_reads", 0) + 1
+            resume_truncated = s["resume_reads"] <= 2
         for chat in range(len(s["conversations"])):
             label = f"task-{chat}"
+            identifier = f"sidebar.conversation.{chat}"
+            if resume_case:
+                if chat == 1 and (resume_case == "missing" or resume_truncated):
+                    continue
+                identifier = "sidebar.conversation.fixture" + ("" if chat == 1 else "-other")
+                label = "Same title"
             if s.get("scenario") == "task_parallel":
                 rem = s.get("conv_running_polls", {}).get(str(chat), 0)
                 if rem > 0:
                     s["conv_running_polls"][str(chat)] = rem - 1
                     label = f"{label}、処理中"
-            controls.append(button(100 + chat, f"sidebar.conversation.{chat}", label, selected=chat == s["chat"]))
+            controls.append(button(100 + chat, identifier, label, selected=chat == s["chat"]))
     history = s["conversations"][s["chat"]]
     for turn, prompt in enumerate(history):
         controls.append(dict(role="AXHeading", description=prompt))
@@ -106,7 +117,7 @@ if method == "getAppState":
         controls = [item for node in controls if (item := filtered(node, q))]
     window_id = 2 if scoped_reads > 1 and s.get("scenario") == "scoped_truncated_window_changed" else 1
     state = {"info":{"window":{"id":window_id}},"accessibility":{"nodes":controls}}
-    if scoped_truncated or long_chat_truncated:
+    if scoped_truncated or long_chat_truncated or resume_truncated:
         state["accessibility"]["truncated"] = True
     print(json.dumps({"state":state}))
 elif method == "setValue":
@@ -140,7 +151,7 @@ elif method == "click":
         s["sent"], s["draft"] = s["draft"], ""
         s["submitted"].append(s["sent"])
         s["conversations"][s["chat"]].append(s["sent"])
-        s["retried"] = s.get("scenario") == "task_parallel"
+        s["retried"] = s.get("scenario") == "task_parallel" or bool(s.get("resume_case"))
         if s.get("scenario") == "task_parallel":
             s.setdefault("conv_running_polls", {})[str(s["chat"])] = 10
             if s.get("selected_folder"):
@@ -166,10 +177,11 @@ elif method == "click":
         s["folder_menu"] = False
         s["pending_sheet"] = True
     elif i >= 100:
-        s["chat"] = i - 100
-        history = s["conversations"][s["chat"]]
-        s["sent"] = history[-1] if history else ""
-        s["retried"] = True
+        if s.get("resume_case") != "stuck":
+            s["chat"] = i - 100
+            history = s["conversations"][s["chat"]]
+            s["sent"] = history[-1] if history else ""
+            s["retried"] = True
     print('{"accepted":true}')
 else:
     raise AssertionError(method)

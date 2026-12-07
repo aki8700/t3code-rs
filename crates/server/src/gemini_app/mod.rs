@@ -1,4 +1,6 @@
 //! Direct, accessibility-only access to Gemini for Mac chats and tasks.
+#[cfg(all(test, unix))]
+mod resume_tests;
 mod task;
 
 use crate::{ServerState, shell};
@@ -456,16 +458,15 @@ impl Desktop<'_> {
         self.snapshot_query(Some("AXButton")).await
     }
 
-    async fn snapshot_query(&self, _query: Option<&str>) -> CoreResult<Value> {
+    async fn snapshot_query(&self, query: Option<&str>) -> CoreResult<Value> {
         // The real SwiftCUA `query` filter does not match role names such as
         // "AXTextArea" (it returned 0 nodes while the composer was on screen), so
-        // the composer was never found. Always read the full tree.
-        let state = self
-            .call(
-                "getAppState",
-                json!({"includeScreenshot":false, "disableDiff":true, "limit":6000}),
-            )
-            .await?;
+        // only use it for a known conversation identifier.
+        let mut params = json!({"includeScreenshot":false, "disableDiff":true, "limit":6000});
+        if let Some(id) = query.filter(|id| id.starts_with("sidebar.conversation.")) {
+            params["query"] = json!(id);
+        }
+        let state = self.call("getAppState", params).await?;
         let window = state
             .pointer("/state/info/window/id")
             .and_then(Value::as_u64)
@@ -680,13 +681,14 @@ impl Desktop<'_> {
     /// a stale element index (`[1005]`, AX error -25202) because the UI changed.
     async fn press_node(&self, node: &Value) -> CoreResult<()> {
         let mut target = index(node)?;
+        let id = node["identifier"].as_str();
         for _ in 0..3 {
             match self.press(target).await {
                 // AX -25204: the press often lands while the app is busy animating.
                 // Callers confirm the outcome by waiting for the next state.
                 Err(error) if error.to_string().contains("(エラー 1007)") => return Ok(()),
                 Err(error) if error.to_string().contains("(エラー 1008)") => {
-                    let fresh = self.snapshot_query(None).await?;
+                    let fresh = self.snapshot_query(id).await?;
                     let nodes = nodes(&fresh);
                     let Some(found) = same_element(&nodes, node) else {
                         return Err(error);
@@ -707,7 +709,7 @@ impl Desktop<'_> {
                 }
                 Err(error) if error.to_string().contains("(エラー 1005)") => {
                     sleep(Duration::from_millis(500)).await;
-                    let fresh = self.snapshot_query(None).await?;
+                    let fresh = self.snapshot_query(id).await?;
                     let nodes = nodes(&fresh);
                     let Some(found) = same_element(&nodes, node) else {
                         return Err(error);
@@ -1065,6 +1067,45 @@ fn selected_conversation<'a>(nodes: &[&'a Value]) -> Option<&'a str> {
         .and_then(|node| node["identifier"].as_str())
 }
 
+async fn select_conversation(desktop: &Desktop<'_>, conversation: &str) -> CoreResult<()> {
+    let mut state = desktop.sidebar(true).await?;
+    for attempt in 0..=3 {
+        let rows = nodes(&state);
+        if selected_conversation(&rows) == Some(conversation) {
+            return Ok(());
+        }
+        if let Some(target) = button(&rows, conversation) {
+            // AXPress can report an error during a transition even when it lands.
+            let _ = desktop.press_node(target).await;
+            for _ in 0..6 {
+                let confirmed = desktop.snapshot_query(Some(conversation)).await?;
+                if selected_conversation(&nodes(&confirmed)) == Some(conversation) {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+            return Err(failure(
+                "Gemini で元の会話に切り替わったことを確認できません。元の会話を開いて再送してください",
+            ));
+        }
+        if attempt == 3 || (attempt > 0 && snapshot_complete(&state)) {
+            break;
+        }
+        // SwiftCUA filters after capture. A fresh read may include a row missed by
+        // the previous capture, and the returned row still needs an exact ID match.
+        sleep(Duration::from_millis(250)).await;
+        state = desktop.snapshot_query(Some(conversation)).await?;
+    }
+    if !snapshot_complete(&state) {
+        return Err(failure(
+            "Gemini の履歴を完全に取得できません。Gemini で元の会話を開いて再送してください",
+        ));
+    }
+    Err(failure(
+        "このスレッドの Gemini 会話を履歴で特定できません。元の会話を開いて再送してください。削除済みなら `/gemini --new 元の質問`（タスクは `/gemini --new --task 元の質問`）で新規会話を始めてください。CLI では --conversation を外してください",
+    ))
+}
+
 async fn composer_without_foreign_draft(desktop: &Desktop<'_>) -> CoreResult<u64> {
     let state = desktop.snapshot_query(Some("AXTextArea")).await?;
     let field = composer(&state).ok_or_else(|| {
@@ -1127,15 +1168,7 @@ async fn send(
     desktop.sidebar(false).await?;
     composer_without_foreign_draft(desktop).await?;
     if let Some(conversation) = resume {
-        let sidebar = desktop.sidebar(true).await?;
-        let rows = nodes(&sidebar);
-        if selected_conversation(&rows) != Some(conversation) {
-            let target = button(&rows, conversation).ok_or_else(|| failure("このスレッドの Gemini 会話を履歴で特定できません。Gemini でその会話を開くか /gemini --new を使ってください"))?;
-            let _ = desktop.press_node(target).await;
-            desktop
-                .wait_for(|rows| selected_conversation(rows) == Some(conversation))
-                .await?;
-        }
+        select_conversation(desktop, conversation).await?;
         desktop.sidebar(false).await?;
     } else {
         let current = desktop.sidebar(false).await?;

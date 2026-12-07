@@ -321,23 +321,6 @@ fn task_poll_interval() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(3))
 }
 
-async fn select_conversation(desktop: &Desktop<'_>, conversation: &str) -> CoreResult<()> {
-    let sidebar = desktop.sidebar(true).await?;
-    let rows = nodes(&sidebar);
-    if selected_conversation(&rows) != Some(conversation) {
-        let target = button(&rows, conversation).ok_or_else(|| {
-            failure(
-                "このスレッドの Gemini 会話を履歴で特定できません。Gemini でその会話を開くか /gemini --new を使ってください",
-            )
-        })?;
-        let _ = desktop.press_node(target).await;
-        desktop
-            .wait_for(|rows| selected_conversation(rows) == Some(conversation))
-            .await?;
-    }
-    Ok(())
-}
-
 async fn ensure_new_chat(desktop: &Desktop<'_>) -> CoreResult<()> {
     let current = desktop.sidebar(false).await?;
     let controls = nodes(&current);
