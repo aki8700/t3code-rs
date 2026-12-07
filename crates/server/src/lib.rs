@@ -9,6 +9,7 @@ mod compression;
 pub mod coordinator;
 mod export;
 pub mod gemini_app;
+pub mod gemini_web;
 mod limits;
 mod perf_cache;
 pub mod privacy;

@@ -254,6 +254,14 @@ impl RunCoordinator {
                 store.clone(),
             )));
         }
+        if cfg.enabled_providers.contains(&ProviderId::GeminiWeb)
+            || (cfg.computer_use_enabled && cfg.resolved_ego_browser_bin().is_some())
+        {
+            providers.register(Arc::new(crate::gemini_web::Driver::new(
+                &cfg,
+                store.clone(),
+            )));
+        }
         Self(Arc::new(Coordinator {
             git: GitManager::new(cfg.worktrees_dir()),
             providers,

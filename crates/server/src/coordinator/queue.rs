@@ -388,6 +388,9 @@ impl RunCoordinator {
         if model.provider == ProviderId::GeminiApp {
             crate::gemini_app::validate_selection(model)?;
         }
+        if model.provider == ProviderId::GeminiWeb {
+            crate::gemini_web::validate_selection(model)?;
+        }
         if model.model.trim().is_empty() {
             return Err(CoreError::InvalidArgument("model is required".into()));
         }
