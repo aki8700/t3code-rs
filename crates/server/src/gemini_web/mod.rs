@@ -58,17 +58,13 @@ const GEMINI_APP_HOME: &str = "https://gemini.google.com/app";
 const MAX_TOOL_ROUNDS: usize = 3;
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
-fn poll_interval() -> Duration {
-    if let Ok(raw) = std::env::var("T3_GEMINI_WEB_POLL_MS")
-        && let Ok(ms) = raw.trim().parse::<u64>()
-    {
-        return Duration::from_millis(ms.clamp(10, 5000));
-    }
-    if cfg!(test) {
-        Duration::from_millis(20)
-    } else {
-        Duration::from_millis(1200)
-    }
+fn poll_interval(config: &ServerConfig) -> Duration {
+    Duration::from_millis(
+        config
+            .providers
+            .gemini_web_poll_ms
+            .map_or(1200, |ms| ms.clamp(10, 5000)),
+    )
 }
 
 #[derive(Clone)]
@@ -353,6 +349,7 @@ impl ProviderDriver for Driver {
                 &page_label,
                 &current_url,
                 baseline_model_turns,
+                poll_interval(&self.config),
                 &cancelled,
                 &tx,
             )
@@ -705,12 +702,14 @@ async fn submit_or_reconcile(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn poll_until_stable(
     bin: &Path,
     task_space_id: i64,
     page_label: &str,
     expected_url: &str,
     baseline_model_turns: usize,
+    interval: Duration,
     cancelled: &AtomicBool,
     tx: &UnboundedSender<StreamEvent>,
 ) -> Result<PageProbe, BlockedReason> {
@@ -766,7 +765,7 @@ async fn poll_until_stable(
             stable_ticks = 0;
         }
 
-        sleep(poll_interval()).await;
+        sleep(interval).await;
     }
 }
 

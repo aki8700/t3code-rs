@@ -72,6 +72,7 @@ fn gemini_web_config(data_dir: PathBuf, ego_bin: PathBuf) -> ServerConfig {
         ..Default::default()
     };
     cfg.providers.ego_browser_bin = Some(ego_bin);
+    cfg.providers.gemini_web_poll_ms = Some(20);
     cfg
 }
 
@@ -369,11 +370,15 @@ async fn gemini_web_interrupt_stops_only_matching_conversation() {
     )
     .await;
 
-    // Wait until SessionStarted updates conversation URL
+    // The server records the conversation URL after the submit RPC returns and
+    // before it starts polling, so the first poll call marks the URL as known.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let state_json = read_fixture_state(&state_file);
-            if state_json["responding"] == true {
+            let polled = state_json["calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(|c| c["op"] == "poll"));
+            if polled {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -506,15 +511,7 @@ async fn gemini_web_tool_loop_reads_workspace_prevents_replay_and_guards_stale_c
         })),
     )
     .await;
-    // Two browser round trips (prompt, then tool result) at the production poll
-    // cadence: `cfg!(test)` does not apply to integration tests, so this takes ~5.6s.
-    wait_for_thread_timeout(
-        &mut events,
-        parent,
-        ThreadStatus::Completed,
-        Duration::from_secs(20),
-    )
-    .await;
+    wait_for_thread(&mut events, parent, ThreadStatus::Completed).await;
 
     let items = store.list_turn_items(parent, 50, 0).await.unwrap();
     assert!(

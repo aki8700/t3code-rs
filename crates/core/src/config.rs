@@ -62,6 +62,9 @@ pub struct ProviderBinaryConfig {
     /// Optional path to the Ego Lite (`ego-browser`) CLI binary for Gemini Web.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ego_browser_bin: Option<PathBuf>,
+    /// Gemini Web response poll interval in milliseconds (default 1200, clamped to 10..=5000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_web_poll_ms: Option<u64>,
 }
 
 fn default_antigravity_bin() -> PathBuf {
@@ -77,6 +80,7 @@ impl Default for ProviderBinaryConfig {
             antigravity_bin: default_antigravity_bin(),
             cua_bin: None,
             ego_browser_bin: None,
+            gemini_web_poll_ms: None,
         }
     }
 }
