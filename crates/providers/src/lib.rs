@@ -7,6 +7,7 @@ mod catalog;
 mod cli_drivers;
 mod failure_classifier;
 mod freehand;
+pub mod latency;
 mod mock;
 mod parsers;
 mod process;
@@ -20,8 +21,9 @@ pub use cli_drivers::{
     OpenCodeAdapter, OpenCodeDriver,
 };
 pub use failure_classifier::{
-    FailureClass, FailureClassifier, classify_harness_failure, classify_provider_failure,
-    classify_rate_limit, format_delegated_error, format_run_error, format_worker_error,
+    ClassHoldRule, FailureClass, FailureClassifier, HoldPolicy, classify_harness_failure,
+    classify_provider_failure, classify_rate_limit, format_delegated_error, format_run_error,
+    format_worker_error,
 };
 pub use freehand::{is_frontier_model, resolve_harness};
 pub use mock::MockDriver;

@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use t3_core::types::ProviderId;
 
 pub(crate) const TOOL_FAILURE_LOOP_ERROR_CODE: &str = "tool_failure_loop";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureClass {
     UsageLimit,
     Capacity,
@@ -10,6 +12,8 @@ pub enum FailureClass {
     ProviderError,
     HarnessError,
     ToolFailureLoop,
+    Transient,
+    Unknown,
 }
 
 impl FailureClass {
@@ -21,6 +25,43 @@ impl FailureClass {
             Self::ProviderError => "provider_error",
             Self::HarnessError => "harness_error",
             Self::ToolFailureLoop => "tool_failure_loop",
+            Self::Transient => "transient",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassHoldRule {
+    pub allowed_fails: u32,
+    pub window_secs: u64,
+    pub hold_secs: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HoldPolicy {
+    pub overrides: HashMap<FailureClass, ClassHoldRule>,
+}
+
+impl HoldPolicy {
+    pub fn resolve(&self, class: FailureClass) -> ClassHoldRule {
+        if let Some(rule) = self.overrides.get(&class) {
+            return *rule;
+        }
+        let (allowed_fails, window_secs, hold_secs) = match class {
+            FailureClass::Auth => (1, 0, 600),
+            FailureClass::UsageLimit => (1, 0, 1800),
+            FailureClass::Capacity => (3, 300, 120),
+            FailureClass::ProviderError
+            | FailureClass::HarnessError
+            | FailureClass::ToolFailureLoop
+            | FailureClass::Transient
+            | FailureClass::Unknown => (5, 300, 60),
+        };
+        ClassHoldRule {
+            allowed_fails,
+            window_secs,
+            hold_secs,
         }
     }
 }
@@ -264,6 +305,40 @@ fn is_capacity_failure(message: &str, provider: ProviderId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_policy_uses_class_defaults_and_prefers_explicit_overrides() {
+        let mut policy = HoldPolicy::default();
+        for (class, allowed_fails, window_secs, hold_secs) in [
+            (FailureClass::Auth, 1, 0, 600),
+            (FailureClass::UsageLimit, 1, 0, 1800),
+            (FailureClass::Capacity, 3, 300, 120),
+            (FailureClass::Transient, 5, 300, 60),
+            (FailureClass::Unknown, 5, 300, 60),
+            (FailureClass::ProviderError, 5, 300, 60),
+            (FailureClass::HarnessError, 5, 300, 60),
+            (FailureClass::ToolFailureLoop, 5, 300, 60),
+        ] {
+            assert_eq!(
+                policy.resolve(class),
+                ClassHoldRule {
+                    allowed_fails,
+                    window_secs,
+                    hold_secs,
+                }
+            );
+        }
+        let override_rule = ClassHoldRule {
+            allowed_fails: 2,
+            window_secs: 40,
+            hold_secs: 10,
+        };
+        policy
+            .overrides
+            .insert(FailureClass::Capacity, override_rule);
+        assert_eq!(policy.resolve(FailureClass::Capacity), override_rule);
+        assert_eq!(policy.resolve(FailureClass::Auth).hold_secs, 600);
+    }
 
     #[test]
     fn failure_classifier_covers_all_classes_and_formatting() {
