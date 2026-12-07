@@ -132,11 +132,22 @@ impl SqliteStore {
             let transaction = connection
                 .transaction_with_behavior(behavior)
                 .map_err(storage_error)?;
+            // The maintenance opener supports databases that predate canvas.
+            let has_canvas: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'canvas_frames')",
+                [],
+                |row| row.get(0),
+            ).map_err(storage_error)?;
+            let orphan_blobs = if has_canvas {
+                format!("{BLOBS_WITHOUT_TURN_ITEMS} AND {BLOBS_WITHOUT_CANVAS_FRAMES}")
+            } else {
+                BLOBS_WITHOUT_TURN_ITEMS.to_owned()
+            };
             let (orphan_blobs_count, orphan_blobs_bytes) = transaction
                 .query_row(
                     &format!(
                         "SELECT count(*), coalesce(sum(compressed_bytes), 0)
-                         FROM blob_store WHERE {ORPHAN_BLOBS}"
+                         FROM blob_store WHERE {orphan_blobs}"
                     ),
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -147,7 +158,7 @@ impl SqliteStore {
             let orphan_attachments_bytes = attachments.iter().map(|(_, bytes)| bytes).sum();
             let db_bytes_after = if apply {
                 transaction
-                    .execute(&format!("DELETE FROM blob_store WHERE {ORPHAN_BLOBS}"), [])
+                    .execute(&format!("DELETE FROM blob_store WHERE {orphan_blobs}"), [])
                     .map_err(storage_error)?;
                 transaction.commit().map_err(storage_error)?;
                 for (path, _) in attachments {

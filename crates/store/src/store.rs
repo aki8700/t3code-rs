@@ -89,7 +89,7 @@ impl Store for SqliteStore {
                     id,
                 )?;
                 transaction
-                    .execute(&format!("DELETE FROM blob_store WHERE {ORPHAN_BLOBS}"), [])
+                    .execute(&format!("DELETE FROM blob_store WHERE {BLOBS_WITHOUT_TURN_ITEMS} AND {BLOBS_WITHOUT_CANVAS_FRAMES}"), [])
                     .map_err(storage_error)?;
                 Ok(())
             })

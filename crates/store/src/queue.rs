@@ -1,5 +1,6 @@
 use super::*;
 use serde::Deserialize;
+use t3_core::QueuedRunAction;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyDeadEnd {
@@ -28,6 +29,26 @@ pub struct QueuedRunInput {
     pub verify_dead_ends: Vec<VerifyDeadEnd>,
     #[serde(default)]
     pub fallback_attempts: u8,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub priority: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedRunSummary {
+    #[serde(flatten)]
+    pub run: Run,
+    pub held: bool,
+    pub priority: i64,
+}
+
+impl std::ops::Deref for QueuedRunSummary {
+    type Target = Run;
+
+    fn deref(&self) -> &Run {
+        &self.run
+    }
 }
 
 pub struct QueuedRun {
@@ -125,7 +146,10 @@ impl SqliteStore {
                     "SELECT runs.id, runs.prompt, inputs.input_json,
                 CASE WHEN runs.restart_resumes > 0 THEN runs.provider_session_id END
              FROM runs JOIN queued_run_inputs AS inputs ON inputs.run_id = runs.id
-             WHERE runs.thread_id = ?1 AND runs.status = ?2 ORDER BY runs.ordinal LIMIT 1",
+             WHERE runs.thread_id = ?1 AND runs.status = ?2
+               AND coalesce(json_extract(inputs.input_json, '$.held'), 0) = 0
+             ORDER BY coalesce(json_extract(inputs.input_json, '$.priority'), 0) DESC, runs.ordinal
+             LIMIT 1",
                     params![thread_id.to_string(), encode(&RunStatus::Queued)?],
                     |row| {
                         Ok(QueuedRun {
@@ -194,7 +218,10 @@ impl SqliteStore {
                 .map_err(storage_error)?;
             if changed != 0 {
                 tx.execute(
-                    "UPDATE queued_run_inputs SET input_json = ?2 WHERE run_id = ?1",
+                    "UPDATE queued_run_inputs SET input_json = json_set(?2,
+                         '$.held', json(coalesce(input_json -> '$.held', 'false')),
+                         '$.priority', coalesce(json_extract(input_json, '$.priority'), 0))
+                     WHERE run_id = ?1",
                     params![run_id.to_string(), encode(&input)?],
                 )
                 .map_err(storage_error)?;
@@ -272,8 +299,8 @@ impl SqliteStore {
                     }
                     if let Some(old_blob_hash) = old_blob_hash {
                         tx.execute(
-                            "DELETE FROM blob_store WHERE hash = ?1
-                             AND NOT EXISTS (SELECT 1 FROM turn_items WHERE blob_hash = ?1)",
+                            &format!("DELETE FROM blob_store WHERE hash = ?1
+                             AND {BLOBS_WITHOUT_TURN_ITEMS} AND {BLOBS_WITHOUT_CANVAS_FRAMES}"),
                             [&old_blob_hash],
                         )
                         .map_err(storage_error)?;
@@ -286,53 +313,71 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn list_queued_runs(&self, thread_id: Uuid) -> CoreResult<Vec<Run>> {
+    pub async fn list_queued_runs(&self, thread_id: Uuid) -> CoreResult<Vec<QueuedRunSummary>> {
         self.with_reader(move |connection| {
             query_all(
                 connection,
                 "SELECT id, thread_id, ordinal, provider, model, effort, status, prompt,
                     provider_session_id, input_tokens, output_tokens, cache_read_tokens,
                     cache_creation_tokens, reasoning_tokens, duration_ms, error_message,
-                    started_at, completed_at FROM runs
-                 WHERE thread_id = ?1 AND status = ?2 ORDER BY ordinal",
+                    started_at, completed_at,
+                    coalesce(json_extract(inputs.input_json, '$.held'), 0),
+                    coalesce(json_extract(inputs.input_json, '$.priority'), 0) AS priority
+                 FROM runs LEFT JOIN queued_run_inputs AS inputs ON inputs.run_id = runs.id
+                 WHERE thread_id = ?1 AND status = ?2 ORDER BY priority DESC, ordinal",
                 params![thread_id.to_string(), encode(&RunStatus::Queued)?],
-                run_row,
+                |row| {
+                    Ok(QueuedRunSummary {
+                        run: run_row(row)?,
+                        held: row.get(18)?,
+                        priority: row.get(19)?,
+                    })
+                },
             )
         })
         .await
     }
 
-    pub async fn cancel_queued_run(&self, thread_id: Uuid, run_id: Uuid) -> CoreResult<bool> {
+    pub async fn mutate_queued_run(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+        action: QueuedRunAction,
+    ) -> CoreResult<()> {
         self.with_writer(move |connection| {
             immediate_tx(connection, |tx| {
-                let changed = tx
-                    .execute(
-                        "UPDATE runs SET status = ?3, completed_at = ?4, error_message = 'Interrupted'
-                     WHERE id = ?1 AND thread_id = ?2 AND status = ?5",
-                        params![
-                            run_id.to_string(),
-                            thread_id.to_string(),
-                            encode(&RunStatus::Cancelled)?,
-                            timestamp(Utc::now()),
-                            encode(&RunStatus::Queued)?
-                        ],
-                    )
-                    .map_err(storage_error)?
-                    != 0;
-                if changed {
-                    tx.execute(
-                        "DELETE FROM queued_run_inputs WHERE run_id = ?1",
-                        [run_id.to_string()],
-                    )
-                    .map_err(storage_error)?;
-                    tx.execute(
-                        "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id = ?2",
-                        params![thread_id.to_string(), run_id.to_string()],
-                    )
-                    .map_err(storage_error)?;
+                let conflict = || CoreError::Conflict(format!("run {run_id} is no longer queued"));
+                if action == QueuedRunAction::Withdraw {
+                    return cancel_queued(tx, thread_id, run_id)?.then_some(()).ok_or_else(conflict);
                 }
-                Ok(changed)
+                let status = encode(&RunStatus::Queued)?;
+                let priority = if action == QueuedRunAction::Promote {
+                    let max: i64 = tx.query_row(
+                        "SELECT coalesce(max(coalesce(json_extract(inputs.input_json, '$.priority'), 0)), 0)
+                         FROM runs JOIN queued_run_inputs AS inputs ON inputs.run_id = runs.id
+                         WHERE runs.thread_id = ?1 AND runs.status = ?2",
+                        params![thread_id.to_string(), status],
+                        |row| row.get(0),
+                    ).map_err(storage_error)?;
+                    Some(max.checked_add(1).ok_or_else(|| CoreError::Conflict("queue priority exhausted".into()))?)
+                } else {
+                    None
+                };
+                let held = if action == QueuedRunAction::Hold { "true" } else { "false" };
+                let changed = tx.execute(
+                    "UPDATE queued_run_inputs SET input_json = json_set(input_json,
+                         '$.held', json(?4), '$.priority', coalesce(?5, json_extract(input_json, '$.priority'), 0))
+                     WHERE run_id = (SELECT id FROM runs WHERE id = ?1 AND thread_id = ?2 AND status = ?3)",
+                    params![run_id.to_string(), thread_id.to_string(), status, held, priority],
+                ).map_err(storage_error)?;
+                (changed != 0).then_some(()).ok_or_else(conflict)
             })
+        }).await
+    }
+
+    pub async fn cancel_queued_run(&self, thread_id: Uuid, run_id: Uuid) -> CoreResult<bool> {
+        self.with_writer(move |connection| {
+            immediate_tx(connection, |tx| cancel_queued(tx, thread_id, run_id))
         })
         .await
     }
@@ -428,7 +473,10 @@ impl SqliteStore {
                     .query_row(
                         "UPDATE runs SET status = ?2, provider_session_id = ?3,
                         started_at = CASE WHEN restart_resumes > 0 THEN started_at ELSE ?4 END
-                     WHERE id = ?1 AND status = ?5
+                     WHERE id = ?1 AND status = ?5 AND NOT EXISTS (
+                         SELECT 1 FROM queued_run_inputs
+                         WHERE run_id = ?1 AND json_extract(input_json, '$.held') = 1
+                     )
                      RETURNING id, thread_id, ordinal, provider, model, effort, status, prompt,
                         provider_session_id, input_tokens, output_tokens, cache_read_tokens,
                         cache_creation_tokens, reasoning_tokens, duration_ms, error_message,
@@ -577,7 +625,11 @@ impl SqliteStore {
             };
             let has_queued_runs: bool = tx
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id = ?1 AND status = ?2)",
+                    "SELECT EXISTS(
+                        SELECT 1 FROM runs JOIN queued_run_inputs AS inputs ON inputs.run_id = runs.id
+                        WHERE runs.thread_id = ?1 AND runs.status = ?2
+                            AND coalesce(json_extract(inputs.input_json, '$.held'), 0) = 0
+                    )",
                     params![finish.thread_id.to_string(), encode(&RunStatus::Queued)?],
                     |row| row.get(0),
                 )
@@ -590,6 +642,36 @@ impl SqliteStore {
         })
         .await
     }
+}
+
+fn cancel_queued(tx: &Connection, thread_id: Uuid, run_id: Uuid) -> CoreResult<bool> {
+    let changed = tx
+        .execute(
+            "UPDATE runs SET status = ?3, completed_at = ?4, error_message = 'Interrupted'
+                     WHERE id = ?1 AND thread_id = ?2 AND status = ?5",
+            params![
+                run_id.to_string(),
+                thread_id.to_string(),
+                encode(&RunStatus::Cancelled)?,
+                timestamp(Utc::now()),
+                encode(&RunStatus::Queued)?
+            ],
+        )
+        .map_err(storage_error)?
+        != 0;
+    if changed {
+        tx.execute(
+            "DELETE FROM queued_run_inputs WHERE run_id = ?1",
+            [run_id.to_string()],
+        )
+        .map_err(storage_error)?;
+        tx.execute(
+            "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1 AND run_id = ?2",
+            params![thread_id.to_string(), run_id.to_string()],
+        )
+        .map_err(storage_error)?;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -629,6 +711,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_mutations_control_selection_and_withdrawal() {
+        let (store, thread_id) = fixture().await;
+        let first = queued_run(thread_id);
+        let second = queued_run(thread_id);
+        for run in [first.clone(), second.clone()] {
+            let input: QueuedRunInput = serde_json::from_value(serde_json::json!({
+                "model_selection": mock_selection(),
+                "attachment_ids": [],
+                "notify_parent": false,
+                "wake_depth": 0
+            }))
+            .unwrap();
+            assert!(!input.held);
+            assert_eq!(input.priority, 0);
+            let run_id = run.id;
+            store
+                .enqueue_run(
+                    run,
+                    NewTurnItem {
+                        thread_id,
+                        run_id,
+                        kind: t3_core::TurnItemKind::UserMessage,
+                        summary: None,
+                        payload: serde_json::json!({"text": "queued"}),
+                        searchable_text: None,
+                    },
+                    input,
+                )
+                .await
+                .unwrap();
+            store.with_writer(move |tx| tx.execute(
+                "UPDATE queued_run_inputs SET input_json = json_remove(input_json, '$.held', '$.priority') WHERE run_id = ?1",
+                [run_id.to_string()],
+            ).map_err(storage_error)).await.unwrap();
+        }
+        assert_eq!(
+            store.next_queued_run(thread_id).await.unwrap().unwrap().id,
+            first.id
+        );
+        store
+            .mutate_queued_run(thread_id, second.id, QueuedRunAction::Hold)
+            .await
+            .unwrap();
+        store
+            .mutate_queued_run(thread_id, second.id, QueuedRunAction::Promote)
+            .await
+            .unwrap();
+        let list = store.list_queued_runs(thread_id).await.unwrap();
+        assert_eq!(list[0].id, second.id);
+        assert_eq!(list[0].priority, 1);
+        assert!(!list[0].held);
+        assert_eq!(
+            store.next_queued_run(thread_id).await.unwrap().unwrap().id,
+            second.id
+        );
+
+        store
+            .mutate_queued_run(thread_id, second.id, QueuedRunAction::Hold)
+            .await
+            .unwrap();
+        assert!(store.list_queued_runs(thread_id).await.unwrap()[0].held);
+        assert_eq!(
+            store.next_queued_run(thread_id).await.unwrap().unwrap().id,
+            first.id
+        );
+        assert!(
+            store
+                .start_queued_run(second.id, mock_selection(), None)
+                .await
+                .is_err()
+        );
+        store
+            .mutate_queued_run(thread_id, second.id, QueuedRunAction::Unhold)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.next_queued_run(thread_id).await.unwrap().unwrap().id,
+            second.id
+        );
+        store
+            .start_queued_run(second.id, mock_selection(), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .mutate_queued_run(thread_id, second.id, QueuedRunAction::Withdraw)
+                .await,
+            Err(CoreError::Conflict(_))
+        ));
+        store
+            .mutate_queued_run(thread_id, first.id, QueuedRunAction::Hold)
+            .await
+            .unwrap();
+        let finished = store
+            .finish_run_and_thread(
+                FinishRunParams {
+                    run_id: second.id,
+                    thread_id,
+                    status: RunStatus::Completed,
+                    thread_status: ThreadStatus::Completed,
+                    provider_session_id: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                    reasoning_tokens: None,
+                    duration_ms: 1,
+                    error_message: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!finished.has_queued_runs);
+        assert!(store.next_queued_run(thread_id).await.unwrap().is_none());
+        store
+            .mutate_queued_run(thread_id, first.id, QueuedRunAction::Withdraw)
+            .await
+            .unwrap();
+        assert!(store.list_queued_runs(thread_id).await.unwrap().is_empty());
+        assert_eq!(
+            store.list_runs(thread_id).await.unwrap()[0].status,
+            RunStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
     async fn updating_queued_run_updates_user_history_and_search_index() {
         let (store, thread_id) = fixture().await;
         let run = queued_run(thread_id);
@@ -650,6 +859,8 @@ mod tests {
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         };
         let (run, item) = store.enqueue_run(run, item, input.clone()).await.unwrap();
 
@@ -711,6 +922,8 @@ mod tests {
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         })
         .unwrap();
         raw_input["model_selection"]["provider"] = serde_json::json!("antigravity");
@@ -770,6 +983,8 @@ mod tests {
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         };
         let (run, item) = store.enqueue_run(run, item, input.clone()).await.unwrap();
         let old_hash: String = store
@@ -878,6 +1093,8 @@ mod tests {
                     last_verify_signature: None,
                     verify_dead_ends: Vec::new(),
                     fallback_attempts: 0,
+                    held: false,
+                    priority: 0,
                 },
             )
             .await
@@ -1182,6 +1399,8 @@ mod tests {
             last_verify_signature: Some("sig-1".into()),
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         };
 
         let outcome = store
@@ -1251,6 +1470,8 @@ mod tests {
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         };
 
         let result = store
@@ -1337,6 +1558,8 @@ mod tests {
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         };
         let (run, item) = store.enqueue_run(run, item, input.clone()).await.unwrap();
 
@@ -1382,6 +1605,8 @@ mod tests {
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         };
         let (run, item) = store.enqueue_run(run, item, input.clone()).await.unwrap();
         assert!(
@@ -1429,6 +1654,8 @@ mod tests {
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         };
         let run_a = queued_run(thread_id);
         let item_a = NewTurnItem {
@@ -1485,6 +1712,8 @@ mod tests {
             last_verify_signature: None,
             verify_dead_ends: Vec::new(),
             fallback_attempts: 0,
+            held: false,
+            priority: 0,
         };
         let run_a = queued_run(thread_id);
         let item_a = NewTurnItem {

@@ -73,14 +73,21 @@ const MIGRATIONS: &[&str] = &[
 const PREVIEW_BYTES: usize = 64 * 1024;
 const READER_COUNT: usize = 4;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
-const ORPHAN_BLOBS: &str = "NOT EXISTS (
+const BLOBS_WITHOUT_TURN_ITEMS: &str = "NOT EXISTS (
     SELECT 1 FROM turn_items WHERE blob_hash = blob_store.hash
 )";
+const BLOBS_WITHOUT_CANVAS_FRAMES: &str = "NOT EXISTS (
+    SELECT 1 FROM canvas_frames WHERE blob_hash = blob_store.hash
+)";
 
+mod canvas;
 mod detail;
 mod gc;
 mod history;
+mod holds;
 mod items;
+mod memory;
+mod notifications;
 mod prune;
 mod queries;
 mod queue;
@@ -91,6 +98,7 @@ mod swarm;
 #[cfg(test)]
 mod tests;
 
+pub use canvas::{MAX_CANVAS_FRAME_BYTES, MAX_CANVAS_FRAMES_PER_THREAD};
 pub use gc::{DaemonLock, GcReport, acquire_daemon_lock};
 pub use history::ImportHistoryReport;
 pub use queries::{
@@ -104,7 +112,7 @@ pub use queries::{
 };
 pub use queue::{
     FinishRunParams, FinishedRunOutcome, FollowupRunParams, QueuedRun, QueuedRunInput,
-    VerifyDeadEnd,
+    QueuedRunSummary, VerifyDeadEnd,
 };
 pub use recovery::{INTERRUPTED_BY_RESTART, OrphanProcess, RecoveredRuns};
 pub use swarm::SwarmWakeDeliveryRow;

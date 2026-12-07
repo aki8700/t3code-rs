@@ -224,3 +224,58 @@ CREATE TABLE IF NOT EXISTS thread_mcp_settings (
     computer_use_enabled INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memory_entries (
+    rowid INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    mem_key TEXT NOT NULL,
+    content TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    access_count INTEGER NOT NULL,
+    last_accessed_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    superseded_by TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS memory_entries_active_key
+    ON memory_entries(scope, mem_key) WHERE superseded_by IS NULL;
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_memory USING fts5(
+    mem_key, content, tokenize = 'trigram'
+);
+
+CREATE TABLE IF NOT EXISTS canvas_frames (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    frame_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    blob_hash TEXT NOT NULL REFERENCES blob_store(hash),
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    w REAL NOT NULL,
+    h REAL NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, frame_id)
+);
+CREATE INDEX IF NOT EXISTS canvas_frames_blob ON canvas_frames(blob_hash);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    thread_id TEXT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS provider_holds (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    until_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    failure_class TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider, model)
+);
