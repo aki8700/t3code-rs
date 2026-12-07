@@ -3145,6 +3145,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3183,6 +3184,7 @@ dependencies = [
 name = "t3-maki"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "globset",
  "ignore",
  "regex",
