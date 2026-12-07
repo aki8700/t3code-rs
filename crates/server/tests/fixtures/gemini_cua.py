@@ -31,6 +31,27 @@ if method == "getAppState":
     controls = [button(1, "tab_stop_model_selector", s["model"]), button(2, "sidebar_toggle"),
                 dict(index=3, role="AXTextArea", value=s["draft"]),
                 button(4, "send_button")]
+    if s.get("scenario") == "task_parallel":
+        controls.append(button(30, "chat-input-mode-ask", "Chat", not s.get("task_mode", False)))
+        controls.append(button(31, "chat-input-mode-assign", "Task", s.get("task_mode", False)))
+        if s.get("task_mode", False):
+            if s.get("selected_folder"):
+                controls.append(button(32, None, "削除"))
+                controls.append(button(33, None, Path(s["selected_folder"]).name))
+            else:
+                controls.append(button(33, None, "フォルダ"))
+        if s.get("folder_menu"):
+            items = []
+            for fi, folder in enumerate(s.get("recent_folders", [])):
+                items.append(dict(index=200 + fi, role="AXMenuItem", title=Path(folder).name, value=folder, states=["enabled"]))
+            items.append(dict(index=299, role="AXMenuItem", identifier="performAction", title="新しいフォルダを追加…", states=["enabled"]))
+            controls.append(dict(role="AXMenu", children=items))
+        if s.get("pending_sheet"):
+            controls.append(dict(role="AXSheet", children=[button(40, "action-button-1", "許可")]))
+        if s.get("mention_popover"):
+            controls.append(dict(role="AXPopover", identifier="borderlessPopoverWindow", children=[
+                button(50, None, "GitHub MCP Server, GitHub MCP Server に接続して操作する, コネクタ")
+            ]))
     if s.get("scenario") not in ("sidebar_new_chat", "truncated_long_chat"):
         controls.append(button(6, "newChat_button" if s["sent"] else "tempChat_button"))
     if s["menu"]:
@@ -42,11 +63,20 @@ if method == "getAppState":
         if s.get("scenario") in ("sidebar_new_chat", "truncated_long_chat"):
             controls.append(button(6, None, "新しいチャット"))
         for chat in range(len(s["conversations"])):
-            controls.append(button(100 + chat, f"sidebar.conversation.{chat}", selected=chat == s["chat"]))
+            label = f"task-{chat}"
+            if s.get("scenario") == "task_parallel":
+                rem = s.get("conv_running_polls", {}).get(str(chat), 0)
+                if rem > 0:
+                    s["conv_running_polls"][str(chat)] = rem - 1
+                    label = f"{label}、処理中"
+            controls.append(button(100 + chat, f"sidebar.conversation.{chat}", label, selected=chat == s["chat"]))
     history = s["conversations"][s["chat"]]
     for turn, prompt in enumerate(history):
         controls.append(dict(role="AXHeading", description=prompt))
-        if turn < len(history) - 1 or s["retried"]:
+        if s.get("scenario") == "task_parallel" and not s.get("conv_approved", {}).get(str(s["chat"]), False):
+            controls.append(button(41, None, "実行を許可"))
+            children = []
+        elif turn < len(history) - 1 or s["retried"]:
             children = [dict(role="AXStaticText", value="回答" * 4000 + " @all")]
         else:
             children = [dict(role="AXStaticText", value="エラーが発生しました（1213）"), button(9, None, "再試行")]
@@ -82,6 +112,11 @@ if method == "getAppState":
 elif method == "setValue":
     assert args["elementIndex"] == 3
     s["draft"] = args["value"]
+    if s.get("scenario") == "task_parallel" and args["value"] == "@GitHub":
+        s["mention_popover"] = True
+    print('{"accepted":true}')
+elif method == "typeText":
+    s["draft"] = s.get("draft", "") + args["text"]
     print('{"accepted":true}')
 elif method == "pressKey":
     key = args.get("key")
@@ -100,16 +135,36 @@ elif method == "click":
     if i == 1: s["menu"] = True
     elif i == 2: s["sidebar"] = not s["sidebar"]
     elif i == 4:
+        if any(v > 0 for v in s.get("conv_running_polls", {}).values()):
+            s["dispatch_while_running"] = True
         s["sent"], s["draft"] = s["draft"], ""
         s["submitted"].append(s["sent"])
         s["conversations"][s["chat"]].append(s["sent"])
-        s["retried"] = False
+        s["retried"] = s.get("scenario") == "task_parallel"
+        if s.get("scenario") == "task_parallel":
+            s.setdefault("conv_running_polls", {})[str(s["chat"])] = 10
+            if s.get("selected_folder"):
+                s.setdefault("conv_folders", {})[str(s["chat"])] = s["selected_folder"]
     elif i == 5 or i == 11: s["menu"] = False
     elif i == 6:
         s["chat"] = len(s["conversations"])
         s["conversations"].append([])
         s["sent"], s["retried"] = "", False
+        s["selected_folder"] = None
     elif i == 9: s["retried"] = True
+    elif i == 30: s["task_mode"] = False
+    elif i == 31: s["task_mode"] = True
+    elif i == 32: s["selected_folder"] = None
+    elif i == 33: s["folder_menu"] = True
+    elif i == 40: s["pending_sheet"] = False
+    elif i == 41: s.setdefault("conv_approved", {})[str(s["chat"])] = True
+    elif i == 50:
+        s["draft"] = "@GitHub MCP Server"
+        s["mention_popover"] = False
+    elif 200 <= i < 299:
+        s["selected_folder"] = s["recent_folders"][i - 200]
+        s["folder_menu"] = False
+        s["pending_sheet"] = True
     elif i >= 100:
         s["chat"] = i - 100
         history = s["conversations"][s["chat"]]

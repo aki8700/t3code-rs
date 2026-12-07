@@ -140,7 +140,7 @@ impl RunCoordinator {
             &spec.brief,
         )?;
         let desktop = model_selection.provider == ProviderId::GeminiApp;
-        let isolation = if desktop {
+        let isolation = if desktop && !crate::gemini_app::is_task_prompt(&spec.brief) {
             IsolationMode::Shared
         } else {
             spec.isolation
