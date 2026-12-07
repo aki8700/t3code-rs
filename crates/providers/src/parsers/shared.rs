@@ -102,6 +102,7 @@ pub(super) fn usage_fields(value: &Value) -> Option<UsageFields> {
 pub(super) fn cache_counts(value: &Value) -> (Option<u64>, Option<u64>) {
     let read = [
         "cache_read_input_tokens",
+        "cache_read_tokens",
         "cached_input_tokens",
         "cacheReadInputTokens",
         "cachedContentTokenCount",
@@ -112,6 +113,7 @@ pub(super) fn cache_counts(value: &Value) -> (Option<u64>, Option<u64>) {
     .or_else(|| value.pointer("/cache/read").and_then(Value::as_u64));
     let write = [
         "cache_creation_input_tokens",
+        "cache_creation_tokens",
         "cache_write_input_tokens",
         "cacheCreationInputTokens",
         "cache_write",
@@ -169,7 +171,7 @@ pub(super) fn push_usage_fields(
         return;
     }
     let input_tokens = fields.input_tokens.map(|input| {
-        if provider == ProviderId::Claude {
+        if matches!(provider, ProviderId::Claude | ProviderId::Antigravity) {
             input
                 .saturating_add(fields.cache_read_tokens.unwrap_or(0))
                 .saturating_add(fields.cache_creation_tokens.unwrap_or(0))

@@ -14,10 +14,9 @@ impl Parser {
                         true,
                     );
                     if let Some(usage) = step.get("usage") {
-                        if has_cache_tokens(usage) {
-                            push_context_usage(usage, out);
-                        }
+                        push_context_usage(usage, out);
                         push_usage(out, ProviderId::Antigravity, usage);
+                        self.antigravity_step_usage = true;
                     }
                     if string(step, "state") == Some("DONE")
                         && let Some(step_type) = string(step, "step_type")
@@ -34,11 +33,13 @@ impl Parser {
                 }
                 "result" => {
                     let result = event.get("result").unwrap_or(event);
-                    let usage = result.get("usage").unwrap_or(&Value::Null);
-                    if has_cache_tokens(usage) {
-                        push_context_usage(usage, out);
+                    if !self.antigravity_step_usage {
+                        let usage = result.get("usage").unwrap_or(&Value::Null);
+                        if has_cache_tokens(usage) {
+                            push_context_usage(usage, out);
+                        }
+                        push_usage(out, ProviderId::Antigravity, usage);
                     }
-                    push_usage(out, ProviderId::Antigravity, usage);
                     let status = string(result, "status").unwrap_or("");
                     if status.eq_ignore_ascii_case("error")
                         || status.eq_ignore_ascii_case("failed")

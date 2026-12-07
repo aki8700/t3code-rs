@@ -79,7 +79,7 @@ pub(super) async fn build_thread_context(
         && stored.is_none()
         && matches!(
             thread.model_selection.provider,
-            ProviderId::Claude | ProviderId::Codex
+            ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity
         )
         && let Some(session_id) = thread.provider_session_id.clone()
     {

@@ -854,7 +854,8 @@ impl RunCoordinator {
                         res = work => res,
                     }
                 }
-                crate::compact::CompactionRoute::ClaudeSlashCompact => {
+                crate::compact::CompactionRoute::ClaudeSlashCompact
+                | crate::compact::CompactionRoute::AntigravitySlashCompact => {
                     let compact_run_id = Uuid::new_v4();
                     let compact_req = TurnRequest {
                         thread_id,
@@ -928,9 +929,16 @@ impl RunCoordinator {
                             Ok(())
                         }
                         Ok(()) => {
-                            Err(CoreError::Provider(failed_msg.unwrap_or_else(|| {
-                                "Claude /compact が完了しませんでした".into()
-                            })))
+                            let label = if plan.route
+                                == crate::compact::CompactionRoute::AntigravitySlashCompact
+                            {
+                                "Antigravity /compact が完了しませんでした"
+                            } else {
+                                "Claude /compact が完了しませんでした"
+                            };
+                            Err(CoreError::Provider(
+                                failed_msg.unwrap_or_else(|| label.into()),
+                            ))
                         }
                         Err(error) => Err(error),
                     }

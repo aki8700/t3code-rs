@@ -356,7 +356,10 @@ impl RunCoordinator {
             (crate::compact::UsageSource::Live, snap.context_tokens)
         } else if let Some(snap) = stored {
             (crate::compact::UsageSource::Stored, snap.context_tokens)
-        } else if matches!(selection.provider, ProviderId::Claude | ProviderId::Codex) {
+        } else if matches!(
+            selection.provider,
+            ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity
+        ) {
             let home = self
                 .0
                 .session_home

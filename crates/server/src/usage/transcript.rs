@@ -115,6 +115,18 @@ struct TokenEvent {
     total_token_usage: Option<RawTokens>,
 }
 
+#[derive(Deserialize)]
+struct AntigravityLine {
+    created_at: Option<String>,
+    model: Option<String>,
+    #[serde(default, deserialize_with = "token_count_or_zero")]
+    input_tokens: u64,
+    #[serde(default, deserialize_with = "token_count_or_zero")]
+    output_tokens: u64,
+    #[serde(default, deserialize_with = "token_count_or_zero")]
+    cache_read_tokens: u64,
+}
+
 #[derive(Default)]
 struct Transcript {
     samples: Vec<Sample>,
@@ -188,6 +200,30 @@ impl Transcript {
         }
         Some(())
     }
+
+    fn antigravity(&mut self, line: &[u8]) -> Option<()> {
+        let line: AntigravityLine = serde_json::from_slice(line).ok()?;
+        if line.input_tokens == 0 && line.cache_read_tokens == 0 && line.output_tokens == 0 {
+            return None;
+        }
+        let at = line
+            .created_at
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+        self.samples.push(Sample {
+            at,
+            model: line.model.unwrap_or_else(|| "unknown".into()),
+            tokens: Tokens {
+                input_tokens: line.input_tokens,
+                output_tokens: line.output_tokens,
+                cache_read_tokens: line.cache_read_tokens,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+            },
+        });
+        Some(())
+    }
 }
 
 pub(super) fn parse_transcript(
@@ -212,7 +248,8 @@ pub(super) fn parse_transcript(
         match provider {
             ProviderId::Claude => transcript.claude(&line),
             ProviderId::Codex => transcript.codex(&line),
-            _ => unreachable!("only native Claude and Codex transcripts are scanned"),
+            ProviderId::Antigravity => transcript.antigravity(&line),
+            _ => unreachable!("only native Claude, Codex, and Antigravity transcripts are scanned"),
         };
         line.clear();
     }

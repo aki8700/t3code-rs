@@ -18,6 +18,7 @@ use crate::limits::{MAX_LINE_BYTES, prepare_probe_cmd, read_capped_line};
 
 pub(crate) const COMPACTION_MIN_TOKENS: u64 = 8_000;
 pub(crate) const AUTO_COMPACT_UTILIZATION_PCT: f64 = 80.0;
+pub(crate) const AUTO_COMPACT_ANTIGRAVITY_UTILIZATION_PCT: f64 = 35.0;
 pub(crate) const COMPACTION_INSTRUCTION_TOKENS: u64 = 600;
 pub(crate) const COMPACTION_DEFAULT_REMAINING_TURNS: f64 = 6.0;
 const FALLBACK_RATES_PER_MILLION: [f64; 4] = [3.0, 15.0, 0.30, 3.75];
@@ -53,6 +54,7 @@ impl UsageSource {
 pub(crate) enum CompactionRoute {
     CodexInPlace,
     ClaudeSlashCompact,
+    AntigravitySlashCompact,
     OpenCodeFork,
     Unsupported,
 }
@@ -61,11 +63,11 @@ pub(crate) fn compaction_route(provider: &ProviderId) -> CompactionRoute {
     match provider {
         ProviderId::Codex => CompactionRoute::CodexInPlace,
         ProviderId::Claude => CompactionRoute::ClaudeSlashCompact,
+        ProviderId::Antigravity => CompactionRoute::AntigravitySlashCompact,
         ProviderId::OpenCode => CompactionRoute::OpenCodeFork,
-        ProviderId::Antigravity
-        | ProviderId::GeminiApp
-        | ProviderId::Mock
-        | ProviderId::Unknown(_) => CompactionRoute::Unsupported,
+        ProviderId::GeminiApp | ProviderId::Mock | ProviderId::Unknown(_) => {
+            CompactionRoute::Unsupported
+        }
     }
 }
 
@@ -90,13 +92,18 @@ impl CompactionEvalInput {
     ) -> Self {
         let model_rates_per_million =
             crate::usage::model_rates_per_million(provider.clone(), model);
+        let remaining_turns = if provider == ProviderId::Antigravity {
+            12.0
+        } else {
+            COMPACTION_DEFAULT_REMAINING_TURNS
+        };
         Self {
             provider,
             model_rates_per_million,
             context_window,
             used_tokens,
             usage_source,
-            remaining_turns: COMPACTION_DEFAULT_REMAINING_TURNS,
+            remaining_turns,
             instruction_tokens: COMPACTION_INSTRUCTION_TOKENS,
         }
     }
@@ -155,8 +162,12 @@ pub(crate) fn evaluate_compaction(input: &CompactionEvalInput) -> CompactionEval
         remaining_turns: Some(input.remaining_turns),
     });
     let worth_compacting = econ.worth_compacting;
-    let recommended =
-        utilization_pct >= AUTO_COMPACT_UTILIZATION_PCT && worth_compacting == Some(true);
+    let threshold = if input.provider == ProviderId::Antigravity {
+        AUTO_COMPACT_ANTIGRAVITY_UTILIZATION_PCT
+    } else {
+        AUTO_COMPACT_UTILIZATION_PCT
+    };
+    let recommended = utilization_pct >= threshold && worth_compacting == Some(true);
     let should_auto_compact = recommended
         && route != CompactionRoute::Unsupported
         && input.usage_source.is_fresh_for_auto_compact()
@@ -558,6 +569,24 @@ echo '{"method":"turn/completed","params":{"threadId":"other","turn":{"status":"
             .route,
             CompactionRoute::OpenCodeFork
         );
+        let agy_eval = evaluate_compaction(&CompactionEvalInput::for_model(
+            ProviderId::Antigravity,
+            "gemini-4-neon-high",
+            512_000,
+            185_000,
+            UsageSource::Session,
+        ));
+        assert_eq!(agy_eval.route, CompactionRoute::AntigravitySlashCompact);
+        assert!(agy_eval.should_auto_compact);
+        let agy_low = evaluate_compaction(&CompactionEvalInput::for_model(
+            ProviderId::Antigravity,
+            "gemini-4-neon-high",
+            512_000,
+            120_000,
+            UsageSource::Session,
+        ));
+        assert_eq!(agy_low.route, CompactionRoute::AntigravitySlashCompact);
+        assert!(!agy_low.should_auto_compact);
         for unsupported in [ProviderId::GeminiApp, ProviderId::Mock] {
             let eval = evaluate_compaction(&CompactionEvalInput {
                 provider: unsupported.clone(),

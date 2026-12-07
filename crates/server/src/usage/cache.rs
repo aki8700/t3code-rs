@@ -18,7 +18,7 @@ use super::{
     aggregate::aggregate,
     codex::find_codex_session_file,
     local_runs::{LocalRun, read_local_runs},
-    session::{find_claude_session_file, read_session_transcript},
+    session::{find_antigravity_session_file, find_claude_session_file, read_session_transcript},
     transcript::parse_transcript,
 };
 
@@ -165,6 +165,7 @@ impl UsageScanCache {
         let path = match provider {
             ProviderId::Claude => find_claude_session_file(home, session_id),
             ProviderId::Codex => find_codex_session_file(home, session_id),
+            ProviderId::Antigravity => find_antigravity_session_file(home, session_id),
             _ => None,
         };
         if self.session_ctx.len() >= SESSION_CTX_CACHE_MAX && !self.session_ctx.contains_key(&key) {

@@ -28,6 +28,7 @@ pub(crate) struct Parser {
     codex_calls: HashSet<String>,
     claude_model_usage: HashMap<String, UsageFields>,
     opencode_step_finished: bool,
+    antigravity_step_usage: bool,
 }
 
 impl Parser {
@@ -42,6 +43,7 @@ impl Parser {
             codex_calls: std::collections::HashSet::new(),
             claude_model_usage: std::collections::HashMap::new(),
             opencode_step_finished: false,
+            antigravity_step_usage: false,
         }
     }
 

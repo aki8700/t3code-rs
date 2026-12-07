@@ -46,6 +46,45 @@ fn antigravity_parses_live_agy_event_envelopes() {
 }
 
 #[test]
+fn antigravity_parses_cache_read_tokens_and_skips_cumulative_result_usage() {
+    let events = fixture(
+        ProviderId::Antigravity,
+        concat!(
+            r#"{"event":"init","conversation_id":"fake-agy"}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"checkpoint","usage":{"input_tokens":3736,"output_tokens":625,"thinking_tokens":43,"cache_read_tokens":11998,"total_tokens":4361}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"conversation_id":"fake-agy","status":"SUCCESS","response":"OK\n","usage":{"input_tokens":17783,"output_tokens":642,"thinking_tokens":58,"cache_read_tokens":11998,"total_tokens":18425}}}"#,
+        ),
+    );
+    assert_eq!(
+        event_types(&events),
+        ["session_started", "context_usage", "usage", "completed"]
+    );
+    assert_eq!(
+        events[1],
+        json!({
+            "type": "context_usage",
+            "context_tokens": 16359,
+            "input_tokens": 3736,
+            "output_tokens": 625,
+            "cache_read_tokens": 11998,
+            "cache_write_tokens": 0
+        })
+    );
+    assert_eq!(
+        events[2],
+        json!({
+            "type": "usage",
+            "input_tokens": 15734,
+            "cache_read_tokens": 11998,
+            "output_tokens": 625,
+            "reasoning_tokens": 43
+        })
+    );
+}
+
+#[test]
 fn claude_ndjson_uses_partial_deltas_and_preserves_tool_payloads() {
     let events = fixture(
         ProviderId::Claude,

@@ -76,6 +76,16 @@ pub(super) fn find_claude_session_file(home: &Path, session_id: &str) -> Option<
     None
 }
 
+pub(super) fn find_antigravity_session_file(home: &Path, session_id: &str) -> Option<PathBuf> {
+    let candidate = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(session_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::symlink_metadata(&candidate)
+        .is_ok_and(|m| m.is_file())
+        .then_some(candidate)
+}
+
 /// Whether the provider can resume `session_id` from `workspace`, judged from the session file
 /// the provider keeps on disk. Providers without a stable on-disk session layout (OpenCode,
 /// Mock) are assumed resumable.
