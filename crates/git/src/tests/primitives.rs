@@ -618,3 +618,136 @@ async fn remove_worktree_recovers_from_deleted_and_corrupted_worktree() {
     .into_owned();
     assert!(!listed_after.contains(&wt_corrupt.display().to_string()));
 }
+
+#[tokio::test]
+async fn restore_preview_reports_changes_without_touching_worktree_or_index() {
+    let repo = Repo::new().await;
+    let path = &repo.0;
+    fs::write(path.join("missing.txt"), "in checkpoint").unwrap();
+    let tree = GitManager::snapshot_tree(path).await.unwrap().unwrap();
+    fs::remove_file(path.join("missing.txt")).unwrap();
+    fs::write(path.join("tracked.txt"), "staged").unwrap();
+    git_output(path, &["add", "tracked.txt"]).await.unwrap();
+    fs::write(path.join("tracked.txt"), "unstaged").unwrap();
+    fs::write(path.join("new.txt"), "new").unwrap();
+    let index_before = fs::read(path.join(".git/index")).unwrap();
+    let preview = GitManager::preview_restore_tree(path, &tree, None)
+        .await
+        .unwrap();
+    let changes: Vec<_> = preview
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.status.as_str()))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ("missing.txt", "added"),
+            ("new.txt", "deleted"),
+            ("tracked.txt", "modified")
+        ]
+    );
+    let selected = GitManager::preview_restore_tree(path, &tree, Some(&["tracked.txt".into()]))
+        .await
+        .unwrap();
+    assert_eq!(selected, preview[2..]);
+    assert_eq!(fs::read(path.join(".git/index")).unwrap(), index_before);
+    assert_eq!(
+        fs::read_to_string(path.join("tracked.txt")).unwrap(),
+        "unstaged"
+    );
+    assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "new");
+    assert!(!path.join("missing.txt").exists());
+}
+
+#[tokio::test]
+async fn path_restore_preserves_unselected_files_and_staged_changes() {
+    let repo = Repo::new().await;
+    let path = &repo.0;
+    fs::write(path.join("other.txt"), "baseline").unwrap();
+    fs::write(path.join("missing.txt"), "restore me").unwrap();
+    let tree = GitManager::snapshot_tree(path).await.unwrap().unwrap();
+    fs::write(path.join("tracked.txt"), "staged").unwrap();
+    git_output(path, &["add", "tracked.txt"]).await.unwrap();
+    fs::write(path.join("tracked.txt"), "unstaged").unwrap();
+    fs::write(path.join("other.txt"), "unrelated edit").unwrap();
+    fs::write(path.join(".gitignore"), "*.ignored\n").unwrap();
+    fs::write(path.join("new.ignored"), "remove").unwrap();
+    fs::remove_file(path.join("missing.txt")).unwrap();
+    let index_before = fs::read(path.join(".git/index")).unwrap();
+    let selected = [
+        "tracked.txt".into(),
+        "new.ignored".into(),
+        "missing.txt".into(),
+    ];
+    let preview = GitManager::preview_restore_tree(path, &tree, Some(&selected))
+        .await
+        .unwrap();
+    let restored = GitManager::restore_tree_paths(path, &tree, &selected)
+        .await
+        .unwrap();
+    assert_eq!(restored.len(), 3);
+    assert_eq!(restored, preview);
+    assert_eq!(
+        fs::read_to_string(path.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("missing.txt")).unwrap(),
+        "restore me"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("other.txt")).unwrap(),
+        "unrelated edit"
+    );
+    assert!(!path.join("new.ignored").exists());
+    assert_eq!(fs::read(path.join(".git/index")).unwrap(), index_before);
+    assert!(
+        GitManager::restore_tree_paths(path, &tree, &selected)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn path_restore_rejects_invalid_paths_before_touching_valid_targets() {
+    let repo = Repo::new().await;
+    let path = &repo.0;
+    let tree = GitManager::snapshot_tree(path).await.unwrap().unwrap();
+    fs::write(path.join("tracked.txt"), "keep").unwrap();
+    for invalid in ["../outside", "/outside", ".git/index"] {
+        let paths = ["tracked.txt".into(), invalid.into()];
+        assert!(
+            GitManager::restore_tree_paths(path, &tree, &paths)
+                .await
+                .is_err()
+        );
+        assert!(
+            GitManager::preview_restore_tree(path, &tree, Some(&paths))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "keep"
+        );
+    }
+}
+
+#[tokio::test]
+async fn path_restore_does_not_expand_a_file_path_to_checkpoint_descendants() {
+    let repo = Repo::new().await;
+    let directory = repo.0.join("nested");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("checkpoint.txt"), "checkpoint").unwrap();
+    let tree = GitManager::snapshot_tree(&repo.0).await.unwrap().unwrap();
+    fs::remove_file(directory.join("checkpoint.txt")).unwrap();
+    fs::remove_dir(&directory).unwrap();
+    fs::write(&directory, "current file").unwrap();
+    assert!(
+        GitManager::restore_tree_paths(&repo.0, &tree, &["nested".into()])
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(directory).unwrap(), "current file");
+}

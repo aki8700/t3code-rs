@@ -2,11 +2,19 @@
 
 mod diff;
 mod econ;
+pub mod edit;
 mod file;
+pub mod guard;
 mod syntax;
 
 pub use diff::{code_diff, code_diff_in_worktree, code_diff_scoped};
 pub use econ::{CompactionEconInput, CompactionEconResult, Prices, compaction_econ};
+
+pub use edit::{
+    ClosestMatch, EditApplied, EditError, EditMatchStage, EditRequest, apply_edit,
+    apply_edit_to_file,
+};
+pub use guard::WorkspaceGuard;
 
 use globset::GlobBuilder;
 use ignore::{Walk, WalkBuilder};

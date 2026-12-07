@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3.workspace = true
 globset = "0.4"
 ignore.workspace = true
 regex.workspace = true
@@ -18,8 +19,6 @@ tree-sitter-json = "0.24"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
-
-[dev-dependencies]
 tempfile = "3"
 
 [lints]
