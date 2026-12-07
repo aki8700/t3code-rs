@@ -1946,7 +1946,10 @@ async fn gemini_web_session_persists_and_updates_across_reload() {
         last_model_turns: 1,
         executed_tool_ids: vec!["tool_a".into()],
     };
-    store.upsert_gemini_web_session(initial.clone()).await.unwrap();
+    store
+        .upsert_gemini_web_session(initial.clone())
+        .await
+        .unwrap();
     assert_eq!(
         store.gemini_web_session(thread.id).await.unwrap(),
         Some(initial)
@@ -1954,7 +1957,11 @@ async fn gemini_web_session_persists_and_updates_across_reload() {
 
     drop(store);
     let reopened = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
-    let reloaded = reopened.gemini_web_session(thread.id).await.unwrap().unwrap();
+    let reloaded = reopened
+        .gemini_web_session(thread.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         reloaded.conversation_url,
         "https://gemini.google.com/app/conv_111"
@@ -1966,7 +1973,10 @@ async fn gemini_web_session_persists_and_updates_across_reload() {
         executed_tool_ids: vec!["tool_a".into(), "tool_b".into()],
         ..reloaded
     };
-    reopened.upsert_gemini_web_session(updated.clone()).await.unwrap();
+    reopened
+        .upsert_gemini_web_session(updated.clone())
+        .await
+        .unwrap();
     assert_eq!(
         reopened.gemini_web_session(thread.id).await.unwrap(),
         Some(updated)
