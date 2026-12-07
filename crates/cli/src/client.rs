@@ -1,4 +1,4 @@
-use crate::CliResult;
+use crate::error::{CliError, CliResult};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use std::{
@@ -26,16 +26,9 @@ const TIMEOUT_ENV: &str = "T3_MCP_TIMEOUT_SECS";
 const BEARER_TOKEN_ENV: &str = "T3_BEARER_TOKEN";
 
 pub async fn health(server_url: &str) -> CliResult<Value> {
-    let client = http_client()?;
     let url = endpoint(server_url, "healthz")?;
-    Ok(client
-        .get(url)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+    let req = http_client()?.get(url).timeout(Duration::from_secs(5));
+    send_json(req).await
 }
 
 /// Lists threads from `GET /api/threads`.
@@ -96,7 +89,8 @@ pub async fn get_thread_diff(
     let url = thread_diff_url(server_url, thread_id, ignore_whitespace)?;
     let req = with_bearer_auth(http_client()?.get(url).timeout(API_TIMEOUT), token);
     let response = ensure_success(req.send().await?).await?;
-    Ok(response.json().await?)
+    let bytes = read_limited_body(response).await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Merges a child worktree thread into its parent via `POST /api/threads/{parent_id}/children/{child_id}/merge`.
@@ -177,12 +171,14 @@ fn merge_child_worktree_body(commit_message: Option<&str>, cleanup: bool) -> Val
 
 async fn send_json(req: reqwest::RequestBuilder) -> CliResult<Value> {
     let response = ensure_success(req.send().await?).await?;
-    Ok(response.json().await?)
+    let bytes = read_limited_body(response).await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 async fn send_text(req: reqwest::RequestBuilder) -> CliResult<String> {
     let response = ensure_success(req.send().await?).await?;
-    Ok(response.text().await?)
+    let bytes = read_limited_body(response).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn send_empty(req: reqwest::RequestBuilder) -> CliResult<()> {
@@ -190,21 +186,60 @@ async fn send_empty(req: reqwest::RequestBuilder) -> CliResult<()> {
     Ok(())
 }
 
+async fn read_limited_body(mut response: reqwest::Response) -> CliResult<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BODY as u64)
+    {
+        return Err(CliError::ResponseTooLarge {
+            limit: MAX_RESPONSE_BODY,
+        });
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_RESPONSE_BODY - body.len() {
+            return Err(CliError::ResponseTooLarge {
+                limit: MAX_RESPONSE_BODY,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn ensure_success(response: reqwest::Response) -> CliResult<reqwest::Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.text().await.unwrap_or_default();
-    let detail = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|value| value.get("error").and_then(Value::as_str).map(String::from))
-        .unwrap_or_else(|| body.trim().to_owned());
+    let body = match read_limited_body(response).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    };
+    let detail = extract_error_detail(&body);
     if detail.is_empty() {
-        Err(format!("HTTP {status}").into())
+        Err(CliError::HttpEmpty { status })
     } else {
-        Err(format!("HTTP {status}: {detail}").into())
+        Err(CliError::HttpStatus { status, detail })
     }
+}
+
+fn extract_error_detail(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|err| {
+                    err.as_str()
+                        .or_else(|| err.get("message").and_then(Value::as_str))
+                })
+                .or_else(|| value.get("message").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.trim().to_owned())
 }
 
 fn threads_url(server_url: &str, include_archived: bool, limit: usize) -> CliResult<Url> {
@@ -452,8 +487,10 @@ async fn forward(req: reqwest::RequestBuilder, request: String) -> Option<Vec<u8
             .into_iter()
             .filter_map(|message| message.get("id").map(|id| transport_error(id, &error)))
             .collect();
-        return (!responses.is_empty())
-            .then(|| serde_json::to_vec(&responses).expect("JSON serializes"));
+        if responses.is_empty() {
+            return None;
+        }
+        return serde_json::to_vec(&responses).ok();
     }
     let id = match message.get("id") {
         Some(id) => id,
@@ -484,9 +521,9 @@ fn endpoint(base: &str, path: &str) -> CliResult<Url> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(
+        return Err(CliError::Config(
             "server URL must be an HTTP(S) URL without credentials, query, or fragment".into(),
-        );
+        ));
     }
     let prefix = url.path().trim_end_matches('/');
     let path = path.trim_start_matches('/');
@@ -760,6 +797,114 @@ mod tests {
                 "commit_message": "Keep worktree",
                 "cleanup": false
             })
+        );
+    }
+
+    async fn spawn_mock_http_response(response: impl Into<String> + Send + 'static) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let response = response.into();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn get_thread_detail_rejects_malformed_json_response() {
+        let url = spawn_mock_http_response(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{invalid",
+        )
+        .await;
+        let err = get_thread_detail(&url, None, Uuid::nil(), 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::Json(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_success_handles_non_2xx_json_text_and_empty_bodies() {
+        let nested_url = spawn_mock_http_response(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"bad\"}}",
+        )
+        .await;
+        let err = list_threads(&nested_url, None, false, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "HTTP 400 Bad Request: bad");
+
+        let msg_url = spawn_mock_http_response(
+            "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"message\":\"invalid\"}",
+        )
+        .await;
+        let err = list_threads(&msg_url, None, false, 10).await.unwrap_err();
+        assert_eq!(err.to_string(), "HTTP 422 Unprocessable Entity: invalid");
+
+        let text_url = spawn_mock_http_response(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 11\r\nConnection: close\r\n\r\nplain error",
+        )
+        .await;
+        let err = list_threads(&text_url, None, false, 10).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "HTTP 500 Internal Server Error: plain error"
+        );
+
+        let empty_url = spawn_mock_http_response(
+            "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let err = interrupt_thread(&empty_url, None, Uuid::nil())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "HTTP 409 Conflict");
+    }
+
+    #[tokio::test]
+    async fn send_json_times_out_when_server_stalls() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let req = http_client()
+            .unwrap()
+            .get(format!("http://{addr}/healthz"))
+            .timeout(Duration::from_millis(50));
+        let err = send_json(req).await.unwrap_err();
+        assert!(
+            matches!(err, CliError::Transport(ref inner) if inner.is_timeout()),
+            "unexpected error: {err:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_limited_body_rejects_oversized_content_length() {
+        let oversized = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_RESPONSE_BODY + 1
+        );
+        let url = spawn_mock_http_response(oversized).await;
+        let err = health(&url).await.unwrap_err();
+        assert!(
+            matches!(err, CliError::ResponseTooLarge { limit } if limit == MAX_RESPONSE_BODY),
+            "unexpected error: {err:?}"
         );
     }
 }

@@ -18,7 +18,7 @@ export const CTX_KIND_META = [
   ['tool_call', 'ツール呼出', '#38bdf8'],
   ['command_execution', 'コマンド実行', 'var(--warning)'],
   ['file_change', 'ファイル変更', 'var(--success)'],
-  ['subagent', 'サブエージェント', 'var(--p-antigravity)'],
+  ['subagent', 'サブエージェント', 'var(--accent)'],
   ['handoff', '引き継ぎ', 'var(--p-claude)'],
   ['system_notice', 'システム通知', 'var(--text-muted)'],
 ];
@@ -27,8 +27,7 @@ export function fallbackContextWindow(provider, model) {
   const m = String(model || '').toLowerCase();
   if (provider === 'claude') return m.includes('haiku') ? 200000 : 1000000;
   if (provider === 'codex') return /gpt-[56]|astra|sol|terra|luna/.test(m) ? 400000 : 200000;
-  if (provider === 'antigravity') return 1000000;
-  if (provider === 'open-code' || provider === 'opencode') return /[4789]b/.test(m) ? 32768 : 128000;
+  if (provider === 'open-code') return /[4789]b/.test(m) ? 32768 : 128000;
   return 200000;
 }
 

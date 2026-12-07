@@ -1,11 +1,13 @@
 use std::{
+    collections::VecDeque,
     env,
     ffi::{CStr, CString, c_char, c_void},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread,
+    sync::{Arc, Condvar, Mutex, PoisonError},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -15,34 +17,181 @@ const IPV6_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST)
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_HEALTH_RESPONSE: usize = 8 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(16);
+const DEFAULT_MAX_RESTARTS: usize = 5;
+const DEFAULT_CRASH_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RestartPolicy {
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    max_restarts: usize,
+    crash_window: Duration,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: DEFAULT_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_MAX_BACKOFF,
+            max_restarts: DEFAULT_MAX_RESTARTS,
+            crash_window: DEFAULT_CRASH_WINDOW,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RestartTracker {
+    policy: RestartPolicy,
+    recent_crashes: VecDeque<Instant>,
+}
+
+impl RestartTracker {
+    fn new(policy: RestartPolicy) -> Self {
+        Self {
+            policy,
+            recent_crashes: VecDeque::new(),
+        }
+    }
+
+    fn record_crash(&mut self, now: Instant) -> io::Result<Duration> {
+        while self
+            .recent_crashes
+            .front()
+            .is_some_and(|&at| now.saturating_duration_since(at) >= self.policy.crash_window)
+        {
+            self.recent_crashes.pop_front();
+        }
+        if self.recent_crashes.len() >= self.policy.max_restarts {
+            return Err(io::Error::other(format!(
+                "t3d crashed {} times within {:?}; stopping auto-restart",
+                self.recent_crashes.len(),
+                self.policy.crash_window
+            )));
+        }
+        let attempt = u32::try_from(self.recent_crashes.len())
+            .unwrap_or(u32::MAX)
+            .min(31);
+        let multiplier = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
+        let delay = self
+            .policy
+            .initial_backoff
+            .saturating_mul(multiplier)
+            .min(self.policy.max_backoff);
+        self.recent_crashes.push_back(now);
+        Ok(delay)
+    }
+}
+
+struct ShutdownSignal {
+    requested: Mutex<bool>,
+    notify: Condvar,
+}
+
+impl ShutdownSignal {
+    fn new() -> Self {
+        Self {
+            requested: Mutex::new(false),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn request(&self) {
+        let mut guard = self
+            .requested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = true;
+        self.notify.notify_all();
+    }
+
+    fn is_requested(&self) -> bool {
+        *self
+            .requested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_timeout(&self, duration: Duration) -> bool {
+        let guard = self
+            .requested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *guard {
+            return true;
+        }
+        if duration.is_zero() {
+            return false;
+        }
+        let (guard, _) = self
+            .notify
+            .wait_timeout_while(guard, duration, |requested| !*requested)
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard
+    }
+}
 
 pub(super) fn ensure_running(check_ipv6: bool) -> io::Result<Option<SpawnedDaemon>> {
     if probe_localhost(check_ipv6, Instant::now() + PROBE_TIMEOUT)? {
         return Ok(None);
     }
 
-    let mut daemon = SpawnedDaemon(spawn()?);
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    while Instant::now() < deadline {
-        if probe_localhost(check_ipv6, deadline.min(Instant::now() + PROBE_TIMEOUT))? {
-            // Another instance may have won the bind and our child may have exited.
-            if daemon.0.try_wait()?.is_some() {
-                return Ok(None);
-            }
-            return Ok(Some(daemon));
+    let mut child = spawn()?;
+    let mut check = |deadline| probe_localhost(check_ipv6, deadline);
+    match wait_until_healthy(&mut child, &mut check, STARTUP_TIMEOUT, POLL_INTERVAL, None) {
+        Ok(true) => Ok(Some(SpawnedDaemon::supervise(child, check_ipv6))),
+        Ok(false) => {
+            reap_child(&mut child);
+            Ok(None)
         }
-        if let Some(status) = daemon.0.try_wait()? {
+        Err(err) => {
+            reap_child(&mut child);
+            Err(err)
+        }
+    }
+}
+
+fn wait_until_healthy<F>(
+    child: &mut Child,
+    health_check: &mut F,
+    startup_timeout: Duration,
+    poll_interval: Duration,
+    shutdown: Option<&ShutdownSignal>,
+) -> io::Result<bool>
+where
+    F: FnMut(Instant) -> io::Result<bool>,
+{
+    let deadline = Instant::now() + startup_timeout;
+    while Instant::now() < deadline {
+        if shutdown.is_some_and(ShutdownSignal::is_requested) {
+            return Ok(false);
+        }
+        if health_check(deadline.min(Instant::now() + PROBE_TIMEOUT))? {
+            // Another instance may have won the bind and our child may have exited.
+            if child.try_wait()?.is_some() {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if let Some(status) = child.try_wait()? {
             return Err(io::Error::other(format!(
                 "t3d exited during startup ({status})"
             )));
         }
-        thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(POLL_INTERVAL),
-        );
+        let sleep_for = deadline
+            .saturating_duration_since(Instant::now())
+            .min(poll_interval);
+        if let Some(signal) = shutdown {
+            if signal.wait_timeout(sleep_for) {
+                return Ok(false);
+            }
+        } else {
+            thread::sleep(sleep_for);
+        }
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
@@ -78,6 +227,8 @@ fn spawn_at(executable: &Path, config: Option<&Path>) -> io::Result<Child> {
     }
     #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
         let mut entries: Vec<PathBuf> = env::var_os("PATH")
             .map(|p| env::split_paths(&p).collect())
             .unwrap_or_default();
@@ -103,24 +254,185 @@ fn spawn_at(executable: &Path, config: Option<&Path>) -> io::Result<Child> {
         .spawn()
 }
 
-pub(super) struct SpawnedDaemon(Child);
+pub(super) struct SpawnedDaemon {
+    shutdown: Arc<ShutdownSignal>,
+    monitor: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl SpawnedDaemon {
+    fn supervise(child: Child, check_ipv6: bool) -> Self {
+        Self::supervise_with(
+            child,
+            spawn,
+            move |deadline| probe_localhost(check_ipv6, deadline),
+            RestartPolicy::default(),
+            STARTUP_TIMEOUT,
+            MONITOR_POLL_INTERVAL,
+        )
+    }
+
+    fn supervise_with<S, H>(
+        child: Child,
+        mut spawn_fn: S,
+        mut health_check: H,
+        policy: RestartPolicy,
+        startup_timeout: Duration,
+        poll_interval: Duration,
+    ) -> Self
+    where
+        S: FnMut() -> io::Result<Child> + Send + 'static,
+        H: FnMut(Instant) -> io::Result<bool> + Send + 'static,
+    {
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let signal = Arc::clone(&shutdown);
+        let monitor = thread::spawn(move || {
+            supervise_loop(
+                child,
+                &mut spawn_fn,
+                &mut health_check,
+                policy,
+                startup_timeout,
+                poll_interval,
+                &signal,
+            )
+        });
+        Self {
+            shutdown,
+            monitor: Some(monitor),
+        }
+    }
+
+    #[cfg(test)]
+    fn join_for_test(mut self) -> io::Result<()> {
+        match self.monitor.take() {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("daemon monitor thread panicked"))),
+            None => Ok(()),
+        }
+    }
+}
+
+fn supervise_loop<S, H>(
+    initial: Child,
+    spawn_fn: &mut S,
+    health_check: &mut H,
+    policy: RestartPolicy,
+    startup_timeout: Duration,
+    poll_interval: Duration,
+    shutdown: &ShutdownSignal,
+) -> io::Result<()>
+where
+    S: FnMut() -> io::Result<Child>,
+    H: FnMut(Instant) -> io::Result<bool>,
+{
+    let mut current = Some(initial);
+    let mut tracker = RestartTracker::new(policy);
+
+    let result = loop {
+        if shutdown.is_requested() {
+            break Ok(());
+        }
+        if let Some(child) = current.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {
+                    if shutdown.wait_timeout(poll_interval) {
+                        break Ok(());
+                    }
+                    continue;
+                }
+                Ok(Some(status)) => {
+                    current = None;
+                    if shutdown.is_requested() {
+                        break Ok(());
+                    }
+                    eprintln!("T3 Code RS: t3d exited unexpectedly ({status})");
+                }
+                Err(err) => break Err(err),
+            }
+        }
+
+        let backoff = match tracker.record_crash(Instant::now()) {
+            Ok(delay) => delay,
+            Err(err) => {
+                eprintln!("T3 Code RS: {err}");
+                break Err(err);
+            }
+        };
+        if shutdown.wait_timeout(backoff) {
+            break Ok(());
+        }
+        match spawn_fn() {
+            Ok(mut new_child) => {
+                match wait_until_healthy(
+                    &mut new_child,
+                    health_check,
+                    startup_timeout,
+                    poll_interval,
+                    Some(shutdown),
+                ) {
+                    Ok(true) => current = Some(new_child),
+                    Ok(false) => {
+                        reap_child(&mut new_child);
+                        break Ok(());
+                    }
+                    Err(err) => {
+                        reap_child(&mut new_child);
+                        eprintln!("T3 Code RS: restarted t3d failed health check: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("T3 Code RS: failed to restart t3d: {err}");
+            }
+        }
+    };
+
+    if let Some(mut child) = current {
+        reap_child(&mut child);
+    }
+    result
+}
+
+fn reap_child(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    // A child PID is not reused while the child is running or has yet to be reaped.
+    // Signal the entire process group first so grandchildren are cleaned up too.
+    let pid = child.id() as libc::pid_t;
+    #[expect(
+        unsafe_code,
+        reason = "signal spawned daemon process group with SIGTERM for clean shutdown"
+    )]
+    unsafe {
+        libc::kill(-pid, libc::SIGTERM);
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    while let Some(remaining) = remaining_time(deadline) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        thread::sleep(remaining.min(POLL_INTERVAL));
+    }
+    #[expect(
+        unsafe_code,
+        reason = "force-terminate spawned daemon process group after shutdown timeout"
+    )]
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 impl Drop for SpawnedDaemon {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(None)) {
-            return;
+        self.shutdown.request();
+        if let Some(handle) = self.monitor.take() {
+            let _ = handle.join();
         }
-        // A child PID is not reused while the child is running or has yet to be reaped.
-        unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        while let Some(remaining) = remaining_time(deadline) {
-            if !matches!(self.0.try_wait(), Ok(None)) {
-                return;
-            }
-            thread::sleep(remaining.min(POLL_INTERVAL));
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 
@@ -225,6 +537,10 @@ fn verify_health_json(body: &[u8]) -> bool {
     type Value = *const c_void;
     type JsString = *mut c_void;
 
+    #[expect(
+        unsafe_code,
+        reason = "link macOS JavaScriptCore C API to validate health JSON"
+    )]
     #[link(name = "JavaScriptCore", kind = "framework")]
     unsafe extern "C" {
         fn JSGlobalContextCreate(class: *mut c_void) -> Context;
@@ -251,6 +567,10 @@ fn verify_health_json(body: &[u8]) -> bool {
     };
     // The context and strings are owned by this call. Keep the parsed object
     // protected from GC while inspecting its data properties.
+    #[expect(
+        unsafe_code,
+        reason = "call JavaScriptCore C API with owned context and protected object"
+    )]
     unsafe {
         let context = JSGlobalContextCreate(std::ptr::null_mut());
         let string = JSStringCreateWithUTF8CString(body.as_ptr());
@@ -291,9 +611,31 @@ mod tests {
     use std::{
         io::{BufRead, BufReader},
         net::TcpListener,
+        os::unix::process::CommandExt,
+        sync::atomic::{AtomicI32, AtomicUsize, Ordering},
     };
 
     use super::*;
+
+    fn spawn_sleep_group() -> io::Result<Child> {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+    }
+
+    fn spawn_crashing_child() -> io::Result<Child> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 1"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+    }
 
     #[test]
     fn health_probe_requires_t3d_health_json() {
@@ -377,5 +719,149 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn restart_tracker_applies_exponential_backoff_and_enforces_limit() -> io::Result<()> {
+        let policy = RestartPolicy {
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(350),
+            max_restarts: 3,
+            crash_window: Duration::from_secs(10),
+        };
+        let mut tracker = RestartTracker::new(policy);
+        let t0 = Instant::now();
+
+        assert_eq!(tracker.record_crash(t0)?, Duration::from_millis(100));
+        assert_eq!(
+            tracker.record_crash(t0 + Duration::from_secs(1))?,
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            tracker.record_crash(t0 + Duration::from_secs(2))?,
+            Duration::from_millis(350)
+        );
+        // Fourth crash within the 10s window exceeds max_restarts.
+        assert!(tracker.record_crash(t0 + Duration::from_secs(3)).is_err());
+
+        // Once the window has elapsed, old crashes expire and backoff resets.
+        assert_eq!(
+            tracker.record_crash(t0 + Duration::from_secs(20))?,
+            Duration::from_millis(100)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_auto_recovers_after_unexpected_exit() -> io::Result<()> {
+        let initial = spawn_crashing_child()?;
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let restarted_pid = Arc::new(AtomicI32::new(0));
+        let restarts_clone = Arc::clone(&restarts);
+        let pid_clone = Arc::clone(&restarted_pid);
+
+        let policy = RestartPolicy {
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(80),
+            max_restarts: 3,
+            crash_window: Duration::from_secs(10),
+        };
+        let daemon = SpawnedDaemon::supervise_with(
+            initial,
+            move || {
+                restarts_clone.fetch_add(1, Ordering::SeqCst);
+                let child = spawn_sleep_group()?;
+                pid_clone.store(child.id() as libc::pid_t, Ordering::SeqCst);
+                Ok(child)
+            },
+            |_| Ok(true),
+            policy,
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while restarted_pid.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        let pid = restarted_pid.load(Ordering::SeqCst);
+        assert!(pid > 0, "expected daemon to restart after crash");
+        assert_eq!(restarts.load(Ordering::SeqCst), 1);
+
+        drop(daemon);
+        #[expect(
+            unsafe_code,
+            reason = "check whether restarted daemon process was reaped after drop"
+        )]
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_eq!(alive, -1);
+        assert_eq!(restarts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_stops_with_error_when_crash_limit_reached() -> io::Result<()> {
+        let initial = spawn_crashing_child()?;
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let restarts_clone = Arc::clone(&restarts);
+
+        let policy = RestartPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(40),
+            max_restarts: 2,
+            crash_window: Duration::from_secs(10),
+        };
+        let daemon = SpawnedDaemon::supervise_with(
+            initial,
+            move || {
+                restarts_clone.fetch_add(1, Ordering::SeqCst);
+                spawn_crashing_child()
+            },
+            |_| Ok(true),
+            policy,
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+        );
+
+        let result = daemon.join_for_test();
+        assert!(result.is_err(), "expected error once max_restarts reached");
+        assert_eq!(restarts.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn spawned_daemon_drop_reaps_child_process_without_restarting() -> io::Result<()> {
+        let child = spawn_sleep_group()?;
+        let pid = child.id() as libc::pid_t;
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let restarts_clone = Arc::clone(&restarts);
+
+        let daemon = SpawnedDaemon::supervise_with(
+            child,
+            move || {
+                restarts_clone.fetch_add(1, Ordering::SeqCst);
+                spawn_sleep_group()
+            },
+            |_| Ok(true),
+            RestartPolicy::default(),
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+        );
+
+        let started = Instant::now();
+        drop(daemon);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        #[expect(
+            unsafe_code,
+            reason = "verify child process no longer exists after daemon drop"
+        )]
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_eq!(alive, -1);
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "normal drop must not trigger auto-restart"
+        );
+        Ok(())
     }
 }

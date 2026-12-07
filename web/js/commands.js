@@ -34,21 +34,13 @@ export const LOCAL_COMMANDS = [
   { name: 'search', aliases: ['find'], args: '[語句]', desc: '全スレッドを全文検索', icon: 'search', group: 'ui' },
   { name: 'usage', aliases: ['cost'], args: '', desc: '使用量・コストを表示', icon: 'chart', group: 'ui' },
   { name: 'monitor', aliases: ['mon'], args: '', desc: 'マルチスレッド稼働モニターを開く', icon: 'gauge', group: 'ui' },
+  { name: 'routine', aliases: ['routines', 'pstack'], args: '', desc: '整備ルーティン（/reflect・/correct・/maintain-*）の状態確認と実行', icon: 'refresh', group: 'ui' },
   { name: 'limits', aliases: ['usage-limits'], args: '', desc: 'プロバイダの使用上限を表示', icon: 'gauge', group: 'ui' },
   { name: 'theme', aliases: [], args: '[テーマ名]', desc: '配色テーマを切り替え', icon: 'palette', group: 'ui' },
   { name: 'help', aliases: ['?', 'commands'], args: '', desc: 'コマンド一覧とショートカットを表示', icon: 'info', group: 'ui' },
 ];
 
 export const PROVIDER_COMMANDS = {
-  antigravity: [
-    { name: 'goal', args: '<目標>', desc: '目標達成まで自律的に継続実行', icon: 'trendUp', needsArg: true },
-    { name: 'grill-me', args: '[テーマ]', desc: '対話形式で設計・要件を詰める', icon: 'brain' },
-    { name: 'teamwork', args: '<タスク>', desc: 'エージェントチームで並列実行', icon: 'swarm', needsArg: true },
-    { name: 'boost', args: '<タスク>', desc: '深い思考と検証モードで実行', icon: 'gauge', needsArg: true },
-    { name: 'learn', args: '[内容]', desc: '学びや設定を永続化', icon: 'filePen' },
-    { name: 'schedule', args: '<指示>', desc: '定期実行・タイマーを設定', icon: 'refresh', needsArg: true },
-    { name: 'browser', args: '<指示>', desc: 'ブラウザ操作・Web 調査を実行', icon: 'globe', needsArg: true },
-  ],
   claude: [
     { name: 'review', args: '[対象]', desc: 'コードレビューを実行', icon: 'diff' },
     { name: 'init', args: '', desc: 'CLAUDE.md を初期化・更新', icon: 'filePen' },

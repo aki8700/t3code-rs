@@ -1,14 +1,15 @@
 use crate::coordinator::{Message, RunCoordinator};
 use async_trait::async_trait;
 use t3_core::{
-    CoreError, CoreResult, DelegationSpec, DiffSummary, FollowUpBehavior, McpToolProfile,
-    OrchModelStat, RunStatus, Store, SwarmWorkerSpec, Thread, ThreadStatus, UndoTier,
+    CanvasFrame, CoreError, CoreResult, DelegationSpec, DiffSummary, FollowUpBehavior,
+    InteractionMode, McpToolProfile, MemoryEntry, MemoryHit, OrchModelStat, RunStatus, Store,
+    SwarmMemberState, SwarmRole, SwarmWorkerSpec, Thread, ThreadStatus, UndoTier,
     classify_diff_risk,
 };
 use t3_mcp::{
-    Capabilities, DelegateMode, DelegatedTask, ForkOptions, OrchestratorBackend, SwarmMemberResult,
-    SwarmMemberSummary, SwarmPostResult, SwarmReadMessage, SwarmStatusResult, SwarmWorkerResult,
-    TaskMergeResult, ThreadRead,
+    CanvasPutInput, Capabilities, DelegateMode, DelegatedTask, ForkOptions, MemoryRecallInput,
+    MemorySaveInput, OrchestratorBackend, SwarmMemberResult, SwarmMemberSummary, SwarmPostResult,
+    SwarmReadMessage, SwarmStatusResult, SwarmWorkerResult, TaskMergeResult, ThreadRead,
 };
 use t3_providers::{ProviderRegistry, format_delegated_error};
 use uuid::Uuid;
@@ -26,28 +27,45 @@ impl RunCoordinator {
 #[async_trait]
 impl OrchestratorBackend for RunCoordinator {
     async fn tool_profile(&self, thread_id: Uuid) -> McpToolProfile {
-        if let Ok(Some(board)) = self.get_board(thread_id).await
-            && board
-                .members
-                .iter()
-                .any(|member| member.thread_id == thread_id && member.role == "worker")
-        {
+        if let Ok(Some(board)) = self.get_board(thread_id).await {
+            if board.members.iter().any(|member| {
+                member.thread_id == thread_id
+                    && matches!(member.role, SwarmRole::Worker | SwarmRole::Reviewer)
+            }) {
+                return McpToolProfile::Worker;
+            }
+            if board.coordinator_thread_id == thread_id
+                || board.members.iter().any(|member| {
+                    member.thread_id == thread_id && member.role == SwarmRole::Coordinator
+                })
+            {
+                return McpToolProfile::Orchestrator;
+            }
+        }
+        let Ok(thread) = self.0.store.get_thread(thread_id).await else {
+            return McpToolProfile::Base;
+        };
+        if thread.relationship.as_deref() == Some("swarm-worker") {
             return McpToolProfile::Worker;
+        }
+        let (stored_profile, _) = self.thread_mcp_settings(thread_id).await;
+        if stored_profile == McpToolProfile::Orchestrator {
+            return McpToolProfile::Orchestrator;
         }
         if self
             .0
             .store
-            .get_thread(thread_id)
+            .list_child_threads(thread_id)
             .await
-            .ok()
-            .and_then(|thread| thread.relationship)
-            .as_deref()
-            == Some("swarm-worker")
+            .is_ok_and(|children| {
+                children
+                    .iter()
+                    .any(|child| child.relationship.as_deref() == Some("delegated"))
+            })
         {
-            McpToolProfile::Worker
-        } else {
-            McpToolProfile::Full
+            return McpToolProfile::Orchestrator;
         }
+        stored_profile
     }
 
     async fn pause_all(&self, paused: bool) -> CoreResult<bool> {
@@ -65,7 +83,7 @@ impl OrchestratorBackend for RunCoordinator {
         let (killed, live): (Vec<_>, Vec<_>) = board
             .members
             .into_iter()
-            .partition(|member| member.state == "killed");
+            .partition(|member| member.state == SwarmMemberState::Killed);
         Ok(Some(SwarmStatusResult {
             board_id: board.board_id,
             members: live.into_iter().map(SwarmMemberSummary::from).collect(),
@@ -130,6 +148,53 @@ impl OrchestratorBackend for RunCoordinator {
         self.workspace(thread).await
     }
 
+    async fn can_edit_workspace(&self, caller: &Thread) -> CoreResult<bool> {
+        Ok(caller.interaction_mode != InteractionMode::Plan
+            && self.effective_thread(caller.id).await?.interaction_mode != InteractionMode::Plan
+            && !self.get_board(caller.id).await?.is_some_and(|board| {
+                board.members.iter().any(|member| {
+                    member.thread_id == caller.id && member.role == SwarmRole::Reviewer
+                })
+            }))
+    }
+
+    async fn memory_save(
+        &self,
+        caller_id: Uuid,
+        input: MemorySaveInput,
+    ) -> CoreResult<MemoryEntry> {
+        let caller = self.0.store.get_thread(caller_id).await?;
+        self.save_memory_entry(caller.project_id.to_string(), input)
+            .await
+    }
+
+    async fn memory_recall(
+        &self,
+        caller_id: Uuid,
+        input: MemoryRecallInput,
+    ) -> CoreResult<Vec<MemoryHit>> {
+        let caller = self.0.store.get_thread(caller_id).await?;
+        self.recall_memory_entries(caller.project_id.to_string(), input)
+            .await
+    }
+
+    async fn memory_forget(&self, _caller_id: Uuid, id: Uuid) -> CoreResult<bool> {
+        self.0.store.forget_memory(id).await
+    }
+
+    async fn canvas_put(&self, thread_id: Uuid, input: CanvasPutInput) -> CoreResult<CanvasFrame> {
+        self.save_canvas_frame(thread_id, input).await
+    }
+
+    async fn canvas_list(&self, thread_id: Uuid) -> CoreResult<Vec<CanvasFrame>> {
+        self.0.store.get_thread(thread_id).await?;
+        self.0.store.list_canvas_frames(thread_id).await
+    }
+
+    async fn canvas_delete(&self, thread_id: Uuid, frame_id: String) -> CoreResult<bool> {
+        self.remove_canvas_frame(thread_id, frame_id).await
+    }
+
     async fn capabilities(&self) -> CoreResult<Capabilities> {
         let providers = self.0.providers.health_all().await;
         let model_tiers = self
@@ -137,7 +202,7 @@ impl OrchestratorBackend for RunCoordinator {
             .cfg
             .enabled_providers
             .iter()
-            .copied()
+            .cloned()
             .flat_map(ProviderRegistry::default_models)
             .collect();
         Ok(Capabilities {
@@ -284,10 +349,131 @@ impl OrchestratorBackend for RunCoordinator {
             .await
     }
 
-    async fn thread_read(&self, thread_id: Uuid, limit: usize) -> CoreResult<ThreadRead> {
+    async fn thread_read(
+        &self,
+        thread_id: Uuid,
+        options: t3_mcp::ThreadReadOptions,
+    ) -> CoreResult<ThreadRead> {
         let thread = self.0.store.get_thread(thread_id).await?;
-        let items = self.recent_items(thread_id, limit.min(1000)).await?;
-        Ok(ThreadRead { thread, items })
+        let max_bytes = options
+            .max_bytes
+            .map(|limit| limit.clamp(256, THREAD_READ_MAX_BYTES))
+            .unwrap_or(THREAD_READ_MAX_BYTES);
+        let mut warnings = Vec::new();
+        if let Some(expected_commit) = options
+            .expected_commit
+            .as_deref()
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty())
+        {
+            let current_head = match self.workspace(&thread).await {
+                Ok(workspace) => super::handoff::workspace_head_sha(&workspace).await,
+                Err(_) => None,
+            };
+            if current_head.as_deref().is_some_and(|head| {
+                !head.starts_with(expected_commit) && !expected_commit.starts_with(head)
+            }) {
+                warnings.push("[stale-commit]".to_owned());
+            }
+        }
+
+        if let Some(item_id) = options.item_id {
+            let (offset, total_items) = self
+                .0
+                .store
+                .find_turn_item_offset(thread_id, item_id)
+                .await?;
+            let Some(offset) = offset else {
+                if options.expected_hash.is_some() {
+                    warnings.push("[missing-item]".to_owned());
+                    return pack_thread_read(
+                        thread,
+                        Vec::new(),
+                        false,
+                        total_items,
+                        max_bytes,
+                        warnings,
+                    );
+                }
+                return Err(CoreError::NotFound("turn item".into()));
+            };
+            let items = self.0.store.list_turn_items(thread_id, 1, offset).await?;
+            if let (Some(expected_hash), Some(item)) =
+                (options.expected_hash.as_deref(), items.first())
+            {
+                let actual = super::handoff::item_payload_hash(&item.payload);
+                if !actual.starts_with(expected_hash) && !expected_hash.starts_with(&actual) {
+                    warnings.push("[mutated-item]".to_owned());
+                }
+            }
+            let mut result = ThreadRead {
+                thread,
+                items,
+                total_items,
+                truncated: false,
+                original_bytes: 0,
+                next_before_ordinal: None,
+                warnings,
+            };
+            result.original_bytes = serialized_json_len(&result)?;
+            return Ok(result);
+        }
+
+        if let Some(target_ordinal) = options.around_ordinal {
+            let (offset, total_items) = self
+                .0
+                .store
+                .find_turn_item_ordinal_offset(thread_id, target_ordinal)
+                .await?;
+            let Some(offset) = offset else {
+                warnings.push("[missing-item]".to_owned());
+                return pack_thread_read(
+                    thread,
+                    Vec::new(),
+                    false,
+                    total_items,
+                    max_bytes,
+                    warnings,
+                );
+            };
+            let window = if options.limit == 0 {
+                1
+            } else {
+                options.limit.min(THREAD_READ_MAX_LIMIT)
+            };
+            let start = offset.saturating_sub(window / 2);
+            let items = self
+                .0
+                .store
+                .list_turn_items(thread_id, window, start)
+                .await?;
+            if let Some(expected_hash) = options.expected_hash.as_deref() {
+                match items.iter().find(|item| item.ordinal == target_ordinal) {
+                    Some(item) => {
+                        let actual = super::handoff::item_payload_hash(&item.payload);
+                        if !actual.starts_with(expected_hash) && !expected_hash.starts_with(&actual)
+                        {
+                            warnings.push("[mutated-item]".to_owned());
+                        }
+                    }
+                    None => warnings.push("[missing-item]".to_owned()),
+                }
+            }
+            let has_more = start > 0;
+            return pack_thread_read(thread, items, has_more, total_items, max_bytes, warnings);
+        }
+
+        let limit = if options.limit == 0 {
+            THREAD_READ_DEFAULT_LIMIT
+        } else {
+            options.limit.min(THREAD_READ_MAX_LIMIT)
+        };
+        let (items, has_more, total_items) = self
+            .0
+            .store
+            .list_turn_items_page(thread_id, limit, options.before_ordinal)
+            .await?;
+        pack_thread_read(thread, items, has_more, total_items, max_bytes, warnings)
     }
 
     async fn thread_send(
@@ -315,4 +501,176 @@ impl OrchestratorBackend for RunCoordinator {
     async fn orch_stats(&self) -> CoreResult<Vec<OrchModelStat>> {
         crate::orchestration_stats(&self.0.cfg).await
     }
+}
+
+pub(crate) const THREAD_READ_MAX_BYTES: usize = 8_192;
+const THREAD_READ_DEFAULT_LIMIT: usize = 20;
+const THREAD_READ_MAX_LIMIT: usize = 100;
+const THREAD_READ_FIELD_MAX_CHARS: usize = 400;
+
+fn serialized_json_len(value: &ThreadRead) -> CoreResult<usize> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|error| CoreError::Internal(error.to_string()))
+}
+
+fn pack_thread_read(
+    thread: Thread,
+    items: Vec<t3_core::TurnItem>,
+    has_more: bool,
+    total_items: usize,
+    max_bytes: usize,
+    warnings: Vec<String>,
+) -> CoreResult<ThreadRead> {
+    let next_before = if has_more {
+        items.first().map(|item| item.ordinal)
+    } else {
+        None
+    };
+    let mut response = ThreadRead {
+        thread,
+        items,
+        total_items,
+        truncated: false,
+        original_bytes: 0,
+        next_before_ordinal: next_before,
+        warnings,
+    };
+    let original_bytes = serialized_json_len(&response)?;
+    response.original_bytes = original_bytes;
+    if serialized_json_len(&response)? <= max_bytes {
+        return Ok(response);
+    }
+
+    response.truncated = true;
+    for item in &mut response.items {
+        compress_turn_item(item, THREAD_READ_FIELD_MAX_CHARS);
+    }
+    if serialized_json_len(&response)? <= max_bytes {
+        return Ok(response);
+    }
+
+    while response.items.len() > 1 && serialized_json_len(&response)? > max_bytes {
+        response.items.remove(0);
+        response.next_before_ordinal = response.items.first().map(|item| item.ordinal);
+    }
+    if serialized_json_len(&response)? <= max_bytes {
+        return Ok(response);
+    }
+
+    if let Some(last) = response.items.first_mut() {
+        last.summary = last.summary.as_deref().map(|s| truncate_head_tail(s, 80));
+        last.payload = serde_json::json!({
+            "truncated": true,
+            "item_id": last.id,
+            "hint": "refetch full payload with thread_read(item_id=...)"
+        });
+    }
+    if serialized_json_len(&response)? > max_bytes {
+        response.items.clear();
+    }
+    Ok(response)
+}
+
+fn compress_turn_item(item: &mut t3_core::TurnItem, max_field_chars: usize) {
+    if let Some(summary) = item.summary.as_deref()
+        && summary.chars().count() > 160
+    {
+        item.summary = Some(truncate_head_tail(summary, 160));
+    }
+    let item_id = item.id;
+    let payload = &mut item.payload;
+    match item.kind {
+        t3_core::TurnItemKind::CommandExecution => {
+            if let Some(obj) = payload.as_object_mut() {
+                let mut changed = false;
+                for key in ["output", "stdout", "stderr"] {
+                    if let Some(text) = obj.get(key).and_then(|v| v.as_str())
+                        && text.chars().count() > max_field_chars
+                    {
+                        let excerpt =
+                            crate::verify::extract_diagnostic_excerpt(text, max_field_chars);
+                        obj.insert(key.to_owned(), serde_json::Value::String(excerpt));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    obj.insert("truncated".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert(
+                        "refetch_item_id".to_owned(),
+                        serde_json::Value::String(item_id.to_string()),
+                    );
+                }
+            }
+        }
+        t3_core::TurnItemKind::ToolResult => {
+            if let Some(obj) = payload.as_object_mut() {
+                let mut changed = false;
+                for key in ["output", "content", "text", "result", "error"] {
+                    if let Some(text) = obj.get(key).and_then(|v| v.as_str())
+                        && text.chars().count() > max_field_chars
+                    {
+                        let compact = truncate_head_tail(text, max_field_chars);
+                        obj.insert(key.to_owned(), serde_json::Value::String(compact));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    obj.insert("truncated".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert(
+                        "refetch_item_id".to_owned(),
+                        serde_json::Value::String(item_id.to_string()),
+                    );
+                }
+            }
+        }
+        _ => {
+            if let Some(obj) = payload.as_object_mut() {
+                let mut changed = false;
+                let keys: Vec<String> = obj.keys().cloned().collect();
+                for key in keys {
+                    if let Some(text) = obj.get(&key).and_then(|v| v.as_str())
+                        && text.chars().count() > max_field_chars
+                    {
+                        let compact = truncate_head_tail(text, max_field_chars);
+                        obj.insert(key, serde_json::Value::String(compact));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    obj.insert("truncated".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert(
+                        "refetch_item_id".to_owned(),
+                        serde_json::Value::String(item_id.to_string()),
+                    );
+                }
+            } else if let Some(text) = payload.as_str()
+                && text.chars().count() > max_field_chars
+            {
+                *payload = serde_json::json!({
+                    "text": truncate_head_tail(text, max_field_chars),
+                    "truncated": true,
+                    "refetch_item_id": item_id
+                });
+            }
+        }
+    }
+}
+
+fn truncate_head_tail(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    const SEP: &str = "…[truncated]…";
+    let sep_chars = SEP.chars().count();
+    if max_chars <= sep_chars + 2 {
+        return text.chars().take(max_chars).collect();
+    }
+    let budget = max_chars - sep_chars;
+    let head_len = budget / 2;
+    let tail_len = budget - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count - tail_len).collect();
+    format!("{head}{SEP}{tail}")
 }

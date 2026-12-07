@@ -78,7 +78,8 @@ exit 7
         internal_token: "fixture-token".into(),
         thread_id: req.thread_id,
         cua_binary_path: None,
-        tool_profile: t3_core::McpToolProfile::Full,
+        computer_use_enabled: false,
+        tool_profile: t3_core::McpToolProfile::Orchestrator,
     });
     let (tx, mut rx) = mpsc::unbounded_channel();
     driver.run_turn(req, tx).await.unwrap();
@@ -219,25 +220,6 @@ exit 37
     ));
 }
 #[tokio::test]
-async fn idle_timeout_waits_for_in_flight_agy_tool() {
-    let events = run_agy_fixture(
-            r#"
-printf '%s\n' '{"event":"init","conversation_id":"c"}' \
-  '{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"run_command"}}'
-/bin/sleep 2.5
-printf '%s\n' '{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"DONE","tool_name":"run_command"}}' \
-  '{"event":"result","result":{"status":"SUCCESS","response":"done"}}'
-"#,
-            Duration::from_secs(1),
-        )
-        .await;
-    assert!(
-        matches!(events.last(), Some(StreamEvent::Completed { final_text: Some(text) }) if text == "done"),
-        "{events:?}"
-    );
-}
-
-#[tokio::test]
 async fn provider_exit_failure_after_result_still_fails() {
     let events = run_claude_fixture(
         r#"
@@ -303,10 +285,13 @@ printf '%s\n' '{"type":"control_cancel_request","request_id":"cli-req-1"}'
         run_turn_with_idle_timeout(
             &active,
             run_id,
-            ProviderId::Claude,
-            command(&fixture.binary()),
-            Input::StreamJson(json!("write a")),
-            None,
+            TurnProcessConfig::new(
+                ProviderId::Claude,
+                command(&fixture.binary()),
+                Input::StreamJson(json!("write a")),
+                None,
+                t3_core::McpToolProfile::Orchestrator,
+            ),
             tx,
             Duration::from_millis(800),
         ),

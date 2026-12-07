@@ -7,7 +7,6 @@ import { clip } from './util.js';
 export const U_PROVIDERS = {
   claude: { label: 'Claude Code', color: 'var(--p-claude)' },
   codex: { label: 'Codex', color: 'var(--text)' }, // high-contrast foreground; follows the surface it sits on
-  antigravity: { label: 'Antigravity', color: 'var(--p-antigravity)' },
   opencode: { label: 'OpenCode', color: 'var(--p-opencode)' },
 };
 
@@ -28,7 +27,7 @@ export const uNum = (v) => { const n = Number(v); return Number.isFinite(n) && n
 
 export function uId(p) {
   const s = String(p || 'unknown').toLowerCase();
-  return s === 'open-code' ? 'opencode' : s === 'claude-code' || s === 'claudeagent' ? 'claude' : s;
+  return s === 'open-code' ? 'opencode' : s;
 }
 
 export function uStats(x) {
@@ -159,7 +158,8 @@ export function fmtResetAt(ts, now) {
 }
 
 export const LIMIT_SOURCES = {
-  'claude-cli': 'CLI', 'codex-app-server': 'CLI', 'codex-session-log': 'ローカルログ', 'antigravity-api': 'Antigravity API', runtime: '実行時検知',
+  'claude-cli': 'CLI', 'codex-app-server': 'CLI', 'codex-session-log': 'ローカルログ',
+  'antigravity-cli': 'Antigravity CLI', 'gemini-apps': 'Gemini Web のアカウント', runtime: '実行時検知',
 };
 
 export const limitSource = (s) => (Object.hasOwn(LIMIT_SOURCES, s) ? LIMIT_SOURCES[s] : '');

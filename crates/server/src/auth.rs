@@ -3,15 +3,15 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use http::{HeaderMap, Method, StatusCode, Uri, header, uri::Authority};
+use http::{HeaderMap, Method, Uri, header, uri::Authority};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use reqwest::Url;
 use serde::Deserialize;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use t3_core::{
-    AuthConfig, AuthIdentity, CoreError, CoreResult, InteractionMode, RuntimeMode, ServerConfig,
-    parse_jwks_override,
+    AuthConfig, AuthIdentity, AuthMethod, CoreError, CoreResult, InteractionMode, RuntimeMode,
+    ServerConfig, parse_jwks_override,
 };
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::Instant;
@@ -40,7 +40,7 @@ impl McpTokens {
         );
         self.0
             .write()
-            .expect("MCP token lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(token.clone(), run);
         Ok(RunMcpToken {
             registry: self.clone(),
@@ -51,7 +51,7 @@ impl McpTokens {
     pub(crate) fn revoke_run(&self, id: Uuid) {
         self.0
             .write()
-            .expect("MCP token lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|_, run| run.run_id != id);
     }
 }
@@ -66,7 +66,7 @@ impl Drop for RunMcpToken {
         self.registry
             .0
             .write()
-            .expect("MCP token lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.token);
     }
 }
@@ -153,28 +153,30 @@ impl AuthLayer {
                 return None;
             }
             let run = self.active_run(headers)?;
-            return Some(identity(&run.thread_id.to_string(), "internal-mcp", None));
+            return Some(identity(
+                &run.thread_id.to_string(),
+                AuthMethod::InternalMcp,
+                None,
+            ));
         }
 
         match &self.mode {
             AuthConfig::LocalOnly
                 if (loopback || peer.is_none()) && authority.as_ref().is_none_or(local_host) =>
             {
-                Some(identity("local", "local-only", None))
+                Some(identity("local", AuthMethod::LocalOnly, None))
             }
             AuthConfig::Bearer { token } => {
                 if matches_token(bearer(headers), token)
                     || (uri.path() == "/ws"
                         && uri.query().is_some_and(|query| {
                             // Use the same percent-decoding rules as the browser.
-                            let mut parsed = Url::parse("http://localhost").expect("literal URL");
-                            parsed.set_query(Some(query));
-                            parsed.query_pairs().any(|(name, value)| {
+                            url::form_urlencoded::parse(query.as_bytes()).any(|(name, value)| {
                                 name == "token" && matches_token(Some(&value), token)
                             })
                         }))
                 {
-                    Some(identity("bearer", "bearer", None))
+                    Some(identity("bearer", AuthMethod::Bearer, None))
                 } else {
                     None
                 }
@@ -187,7 +189,11 @@ impl AuthLayer {
                 {
                     return None;
                 }
-                Some(identity(login, "tailscale", Some(login.to_owned())))
+                Some(identity(
+                    login,
+                    AuthMethod::Tailscale,
+                    Some(login.to_owned()),
+                ))
             }
             AuthConfig::CloudflareAccess { .. } => {
                 let token = header_text(headers, "cf-access-jwt-assertion")
@@ -212,16 +218,16 @@ pub(crate) async fn authenticate(
         .identity(req.headers(), req.method(), req.uri(), peer)
         .await
     else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return crate::routes::ApiError::unauthorized("authentication required").into_response();
     };
     req.extensions_mut().insert(identity);
     next.run(req).await
 }
 
-fn identity(subject: &str, method: &str, email: Option<String>) -> AuthIdentity {
+fn identity(subject: &str, method: AuthMethod, email: Option<String>) -> AuthIdentity {
     AuthIdentity {
         subject: subject.to_owned(),
-        method: method.to_owned(),
+        method,
         email,
     }
 }
@@ -403,7 +409,11 @@ impl Cloudflare {
         } else {
             &claims.sub
         };
-        Some(identity(subject, "cloudflare-access", claims.email.clone()))
+        Some(identity(
+            subject,
+            AuthMethod::CloudflareAccess,
+            claims.email.clone(),
+        ))
     }
 
     async fn key(&self, kid: &str) -> Option<DecodingKey> {
@@ -474,6 +484,7 @@ fn cached_key(cache: &JwksCache, kid: &str) -> Option<DecodingKey> {
 mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
+    use http::StatusCode;
     use serde_json::{Value, json};
     use t3_core::{
         DelegationSpec, InteractionMode, IsolationMode, ModelSelection, ProviderId, RuntimeMode,
@@ -492,6 +503,28 @@ mod tests {
                 interaction_mode: InteractionMode::Plan,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn mcp_tokens_recover_from_poisoned_lock_without_panicking() {
+        let tokens = McpTokens::default();
+        let poisoned = tokens.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = poisoned.0.write().unwrap();
+            panic!("poison mcp token lock");
+        }));
+
+        let run_id = Uuid::new_v4();
+        let token = tokens
+            .register(ActiveMcpToken {
+                thread_id: Uuid::new_v4(),
+                run_id,
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Plan,
+            })
+            .unwrap();
+        tokens.revoke_run(run_id);
+        drop(token);
     }
 
     #[tokio::test]
@@ -521,7 +554,7 @@ mod tests {
                 .await
                 .unwrap()
                 .method,
-            "internal-mcp"
+            AuthMethod::InternalMcp
         );
         for (method, path, peer) in [
             (Method::POST, mcp.clone(), external),
@@ -625,6 +658,11 @@ mod tests {
         )
         .await
         .unwrap();
+        state
+            .coordinator
+            .set_thread_mcp_settings(caller.id, Some(t3_core::McpToolProfile::Orchestrator), None)
+            .await
+            .unwrap();
         let same_project = create(
             project_a.id,
             RuntimeMode::FullAccess,

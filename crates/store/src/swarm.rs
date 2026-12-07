@@ -1,5 +1,7 @@
 use super::*;
-use t3_core::{InteractionMode, RuntimeMode, SwarmBoardSnapshot, SwarmMember, SwarmMessage};
+use t3_core::{
+    InteractionMode, RuntimeMode, SwarmBoardSnapshot, SwarmMember, SwarmMemberState, SwarmMessage,
+};
 
 const SNAPSHOT_MESSAGES: usize = 50;
 
@@ -17,7 +19,9 @@ pub struct SwarmWakeDeliveryRow {
 impl SqliteStore {
     pub async fn ensure_swarm_board(&self, coordinator: Thread) -> CoreResult<SwarmBoardSnapshot> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let thread = coordinator.id.to_string();
             let now = timestamp(Utc::now());
             tx.execute(
@@ -70,8 +74,8 @@ impl SqliteStore {
                         encode(&member.provider)?,
                         member.model,
                         member.effort,
-                        member.state,
-                        member.role,
+                        member.state.as_str(),
+                        member.role.as_str(),
                         member.last_read_seq,
                         timestamp(member.created_at)
                     ],
@@ -93,9 +97,9 @@ impl SqliteStore {
     pub async fn update_swarm_member_state(
         &self,
         thread_id: Uuid,
-        state: &str,
+        state: SwarmMemberState,
     ) -> CoreResult<bool> {
-        let state = state.to_owned();
+        let state = state.as_str().to_owned();
         self.with_writer(move |connection| {
             connection
                 .execute(
@@ -130,6 +134,47 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn get_swarm_member_roster_state(
+        &self,
+        thread_id: Uuid,
+    ) -> CoreResult<Option<(String, String)>> {
+        self.with_reader(move |connection| {
+            let row: Option<(Option<String>, Option<String>)> = connection
+                .query_row(
+                    "SELECT last_sent_roster_session_id, last_sent_roster_hash
+                     FROM swarm_members WHERE thread_id = ?1",
+                    [thread_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(storage_error)?;
+            Ok(row.and_then(|(session, hash)| session.zip(hash)))
+        })
+        .await
+    }
+
+    pub async fn set_swarm_member_roster_state(
+        &self,
+        thread_id: Uuid,
+        session_id: &str,
+        roster_hash: &str,
+    ) -> CoreResult<()> {
+        let session_id = session_id.to_owned();
+        let roster_hash = roster_hash.to_owned();
+        self.with_writer(move |connection| {
+            connection
+                .execute(
+                    "UPDATE swarm_members
+                     SET last_sent_roster_session_id = ?2, last_sent_roster_hash = ?3
+                     WHERE thread_id = ?1",
+                    params![thread_id.to_string(), session_id, roster_hash],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn append_swarm_message(
         &self,
         board_id: Uuid,
@@ -150,7 +195,9 @@ impl SqliteStore {
         sender_run_id: Option<Uuid>,
     ) -> CoreResult<SwarmMessage> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             let created_at = Utc::now();
             tx.execute(
                 "INSERT INTO swarm_messages (board_id, sender, sender_run_id, text, mentions_json, created_at)
@@ -189,7 +236,6 @@ impl SqliteStore {
         board_id: Uuid,
         sender: &str,
         run_id: Uuid,
-        since: DateTime<Utc>,
     ) -> CoreResult<bool> {
         let sender = sender.to_owned();
         self.with_reader(move |connection| {
@@ -197,14 +243,9 @@ impl SqliteStore {
                 .query_row(
                     "SELECT 1 FROM swarm_messages
                      WHERE board_id = ?1 AND sender = ?2
-                       AND (sender_run_id = ?3 OR created_at >= ?4)
+                       AND sender_run_id = ?3
                      LIMIT 1",
-                    params![
-                        board_id.to_string(),
-                        sender,
-                        run_id.to_string(),
-                        timestamp(since)
-                    ],
+                    params![board_id.to_string(), sender, run_id.to_string()],
                     |row| row.get(0),
                 )
                 .optional()
@@ -297,7 +338,9 @@ impl SqliteStore {
         rows: Vec<SwarmWakeDeliveryRow>,
     ) -> CoreResult<()> {
         self.with_writer(move |connection| {
-            let tx = connection.transaction().map_err(storage_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
             tx.execute(
                 "DELETE FROM swarm_wake_deliveries WHERE thread_id = ?1",
                 [thread_id.to_string()],
@@ -328,6 +371,31 @@ impl SqliteStore {
                 )
                 .map_err(storage_error)?;
             }
+            tx.commit().map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_swarm_wake_deliveries(
+        &self,
+        thread_id: Uuid,
+        run_ids: &[Uuid],
+    ) -> CoreResult<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        let run_ids: Vec<String> = run_ids.iter().map(Uuid::to_string).collect();
+        self.with_writer(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage_error)?;
+            tx.execute(
+                "DELETE FROM swarm_wake_deliveries
+                 WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
+                params![thread_id.to_string(), encode(&run_ids)?],
+            )
+            .map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
             Ok(())
         })
@@ -385,11 +453,28 @@ fn board_by_thread(
         "SELECT board_id, name, thread_id, provider, model, effort, state, role, last_read_seq, created_at
          FROM swarm_members WHERE board_id = ?1 ORDER BY role, created_at, name",
         [board_id.to_string()],
-        |row| Ok(SwarmMember {
-            board_id: parse(row, 0)?, name: row.get(1)?, thread_id: parse(row, 2)?,
-            provider: decode(row, 3)?, model: row.get(4)?, effort: row.get(5)?,
-            state: row.get(6)?, role: row.get(7)?, last_read_seq: row.get(8)?, created_at: parse(row, 9)?,
-        }),
+        |row| {
+            let state_raw: String = row.get(6)?;
+            let state = state_raw
+                .parse()
+                .map_err(|error| conversion_error(6, Type::Text, error))?;
+            let role_raw: String = row.get(7)?;
+            let role = role_raw
+                .parse()
+                .map_err(|error| conversion_error(7, Type::Text, error))?;
+            Ok(SwarmMember {
+                board_id: parse(row, 0)?,
+                name: row.get(1)?,
+                thread_id: parse(row, 2)?,
+                provider: decode(row, 3)?,
+                model: row.get(4)?,
+                effort: row.get(5)?,
+                state,
+                role,
+                last_read_seq: row.get(8)?,
+                created_at: parse(row, 9)?,
+            })
+        },
     )?;
     let mut messages = query_all(
         connection,
@@ -514,11 +599,10 @@ mod tests {
 
         let run_a = Uuid::new_v4();
         let run_b = Uuid::new_v4();
-        let future_since = Utc::now() + Duration::hours(1);
-
+        let run_c = Uuid::new_v4();
         assert!(
             !store
-                .worker_posted_for_run(board.board_id, "worker-1", run_a, future_since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
                 .await
                 .unwrap()
         );
@@ -534,15 +618,177 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .worker_posted_for_run(board.board_id, "worker-1", run_a, future_since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .worker_posted_for_run(board.board_id, "worker-1", run_b, future_since)
+                .worker_posted_for_run(board.board_id, "worker-1", run_b)
                 .await
                 .unwrap()
+        );
+        store
+            .append_swarm_message_with_run(
+                board.board_id,
+                "worker-1".into(),
+                "@coordinator [done] result: next request".into(),
+                vec!["coordinator".into()],
+                Some(run_b),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_c)
+                .await
+                .unwrap(),
+            "a later run's report cannot satisfy an earlier run"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_notice_late_report_and_next_run_stay_associated_with_their_runs() {
+        let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+        let project = store
+            .create_project("p".into(), PathBuf::from("/tmp/p"))
+            .await
+            .unwrap();
+        let coord = test_thread(project.id, "coordinator");
+        store.create_thread(coord.clone()).await.unwrap();
+        let board = store.ensure_swarm_board(coord).await.unwrap();
+        let run_a = Uuid::new_v4();
+        let run_b = Uuid::new_v4();
+        // No report at end: the coordinator records one run-specific notice.
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
+                .await
+                .unwrap()
+        );
+        store
+            .append_swarm_message_with_run(
+                board.board_id,
+                "system".into(),
+                format!("worker run {run_a} ended without posting"),
+                vec![],
+                Some(run_a),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.count_swarm_messages(board.board_id).await.unwrap(), 1);
+
+        // A new request from the same named worker cannot fill the earlier request.
+        store
+            .append_swarm_message_with_run(
+                board.board_id,
+                "worker-1".into(),
+                "@coordinator [done] result: next request".into(),
+                vec!["coordinator".into()],
+                Some(run_b),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.count_swarm_messages(board.board_id).await.unwrap(), 2);
+
+        // A delayed result for the ended run remains that run's result and does not erase its notice.
+        store
+            .append_swarm_message_with_run(
+                board.board_id,
+                "worker-1".into(),
+                "@coordinator [done] result: original request".into(),
+                vec!["coordinator".into()],
+                Some(run_a),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.count_swarm_messages(board.board_id).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn legacy_null_run_report_after_next_run_starts_does_not_suppress_its_notice() {
+        let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+        let project = store
+            .create_project("p".into(), PathBuf::from("/tmp/p"))
+            .await
+            .unwrap();
+        let coord = test_thread(project.id, "coordinator");
+        store.create_thread(coord.clone()).await.unwrap();
+        let board = store.ensure_swarm_board(coord).await.unwrap();
+        let run_a = Uuid::new_v4();
+        let run_b = Uuid::new_v4();
+        // Simulate a delayed legacy post after B has started. Old versions stored NULL here.
+        let run_b_started = Utc::now() - Duration::seconds(1);
+        let delayed = store
+            .append_swarm_message(
+                board.board_id,
+                "worker-1".into(),
+                "@coordinator [done] result: delayed A".into(),
+                vec!["coordinator".into()],
+            )
+            .await
+            .unwrap();
+        assert!(delayed.created_at >= run_b_started);
+
+        // B produced no report. A NULL run ID is ambiguous and must not count as B's report.
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_b)
+                .await
+                .unwrap(),
+            "a NULL sender_run_id cannot be attributed to the next run by timestamp"
+        );
+        // The same fixture is also not misattributed to A after the fact.
+        assert!(
+            !store
+                .worker_posted_for_run(board.board_id, "worker-1", run_a)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn swarm_member_roster_state_roundtrips_and_updates() {
+        let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+        let project = store
+            .create_project("p".into(), PathBuf::from("/tmp/p"))
+            .await
+            .unwrap();
+        let coord = test_thread(project.id, "coordinator");
+        store.create_thread(coord.clone()).await.unwrap();
+        let _board = store.ensure_swarm_board(coord.clone()).await.unwrap();
+
+        assert_eq!(
+            store.get_swarm_member_roster_state(coord.id).await.unwrap(),
+            None
+        );
+        store
+            .set_swarm_member_roster_state(coord.id, "session-1", "hash-a")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_swarm_member_roster_state(coord.id).await.unwrap(),
+            Some(("session-1".to_owned(), "hash-a".to_owned()))
+        );
+        store
+            .set_swarm_member_roster_state(coord.id, "session-2", "hash-b")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_swarm_member_roster_state(coord.id).await.unwrap(),
+            Some(("session-2".to_owned(), "hash-b".to_owned()))
         );
     }
 }

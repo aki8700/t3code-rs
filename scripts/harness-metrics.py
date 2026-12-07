@@ -1,5 +1,21 @@
 #!/usr/bin/env python3
-"""Summarize t3d run efficiency from its SQLite store (stdlib only)."""
+"""Summarize t3d run efficiency from its SQLite store (stdlib only).
+
+`total_tokens` means normalized input + normalized output, with NULL treated
+as zero. Keep this JSON field name; its previous input + output + reasoning
+calculation double-counted reasoning, which providers report as an output
+detail. The parser normalizes Claude input by adding its cache read/write
+counts (crates/providers/src/parsers/shared.rs:195-203); Codex retains the
+provider input/output values while exposing cached input and reasoning as
+details (parsers/tests.rs:283-301). Antigravity's live fixture reports only
+input_tokens=11126 and output_tokens=49 (parsers/tests.rs:305-345). When
+promptTokenCount is present it already includes cached input, which is
+subtracted only for fresh context input (shared.rs:151-166). OpenCode emits summed input and output usage without
+separate cache or reasoning fields in its fixture (parsers/tests.rs:152-197).
+Cache and reasoning fields remain diagnostic
+subcounts and are never added to `total_tokens`. Missing usage and measured
+zero are distinguished by each token field's `_recorded_runs` count.
+"""
 import argparse
 import datetime as dt
 import json
@@ -31,12 +47,17 @@ def percentile(values, p):
     return round(xs[lo] + (xs[hi] - xs[lo]) * (pos - lo), 2)
 
 
+def token_volume(row):
+    """Count normalized input and output once; reasoning/cache are details."""
+    return (row["input_tokens"] or 0) + (row["output_tokens"] or 0)
+
+
 def summarize(rows):
     count = len(rows)
     completed = [r for r in rows if decoded(r["status"]) == "completed"]
     durations = [r["duration_ms"] for r in rows if r["duration_ms"] is not None]
-    token_total = sum((r["input_tokens"] or 0) + (r["output_tokens"] or 0) + (r["reasoning_tokens"] or 0) for r in rows)
-    wasted = sum((r["input_tokens"] or 0) + (r["output_tokens"] or 0) + (r["reasoning_tokens"] or 0) for r in rows if decoded(r["status"]) != "completed")
+    token_total = sum(token_volume(r) for r in rows)
+    wasted = sum(token_volume(r) for r in rows if decoded(r["status"]) != "completed")
     return {
         "runs": count,
         "completed_runs": len(completed),
@@ -44,6 +65,7 @@ def summarize(rows):
         "wasted_tokens": wasted,
         "total_tokens": token_total,
         "wasted_token_share": wasted / token_total if token_total else 0,
+        **usage_counts(rows),
         "duration_ms_p50": percentile(durations, .5),
         "duration_ms_p90": percentile(durations, .9),
         "by_provider": group(rows, lambda r: str(decoded(r["provider"]))),
@@ -62,12 +84,32 @@ def group(rows, key_fn):
 def summarize_counts(rows):
     n = len(rows)
     done = sum(decoded(r["status"]) == "completed" for r in rows)
-    tokens = lambda r: (r["input_tokens"] or 0) + (r["output_tokens"] or 0) + (r["reasoning_tokens"] or 0)
-    total = sum(tokens(r) for r in rows)
-    wasted = sum(tokens(r) for r in rows if decoded(r["status"]) != "completed")
+    total = sum(token_volume(r) for r in rows)
+    wasted = sum(token_volume(r) for r in rows if decoded(r["status"]) != "completed")
     return {"runs": n, "completed_runs": done, "completion_rate": done / n if n else 0,
             "wasted_tokens": wasted, "total_tokens": total,
-            "wasted_token_share": wasted / total if total else 0}
+            "wasted_token_share": wasted / total if total else 0,
+            **usage_counts(rows)}
+
+
+def usage_counts(rows):
+    fields = {
+        "input_tokens": "input_tokens",
+        "output_tokens": "output_tokens",
+        "reasoning_tokens": "reasoning_tokens",
+        "cache_read_tokens": "cache_read_tokens",
+        "cache_write_tokens": "cache_creation_tokens",
+    }
+    result = {}
+    for output, source in fields.items():
+        recorded = [r[source] for r in rows if r.get(source) is not None]
+        result[output] = sum(recorded)
+        result[f"{output}_recorded_runs"] = len(recorded)
+    result["usage_recorded_runs"] = sum(
+        any(r.get(source) is not None for source in fields.values()) for r in rows
+    )
+    result["usage_missing_runs"] = len(rows) - result["usage_recorded_runs"]
+    return result
 
 
 def top_errors(rows):

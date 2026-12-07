@@ -62,21 +62,15 @@ pub(crate) async fn get(
         .tz_offset_mins
         .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)
         .clamp(-720, 840);
-    let response = tokio::task::spawn_blocking(move || {
-        let mut cache = state
-            .usage_cache
-            .lock()
-            .map_err(|_| CoreError::Internal("usage cache lock poisoned".into()))?;
-        cache.report(
-            state.usage_home.as_deref(),
-            &state.config.db_path(),
-            days,
-            offset,
-            query.refresh.unwrap_or_default(),
-        )
-    })
-    .await
-    .map_err(|error| CoreError::Internal(error.to_string()))??;
+    let response = UsageScanCache::report_singleflight(
+        &state.usage_cache,
+        state.usage_home.as_deref(),
+        &state.config.db_path(),
+        days,
+        offset,
+        query.refresh.unwrap_or_default(),
+    )
+    .await?;
     Ok(Json(response))
 }
 

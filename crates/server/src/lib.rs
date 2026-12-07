@@ -1,18 +1,22 @@
 //! HTTP, WebSocket, and MCP services for t3code-rs.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod assets;
-mod attachments;
 pub mod auth;
 mod compact;
+mod compression;
 pub mod coordinator;
-mod database;
 mod export;
-mod gemini_app;
+pub mod gemini_app;
+pub mod gemini_web;
 mod limits;
+mod perf_cache;
 pub mod privacy;
 mod provider_hold;
 mod resume;
 pub mod routes;
+mod routines;
 mod settings;
 mod shell;
 mod sleep_guard;
@@ -39,9 +43,9 @@ use uuid::Uuid;
 
 pub use auth::AuthLayer;
 pub use coordinator::RunCoordinator;
-pub use database::orchestration_stats;
 pub use privacy::audit_privacy;
 pub use routes::router;
+pub use t3_store::orchestration_stats;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -51,13 +55,18 @@ pub struct ServerState {
     pub store: SqliteStore,
     pub config: Arc<ServerConfig>,
     settings: settings::SettingsStore,
+    routines: routines::RoutineStore,
     auth: AuthLayer,
     usage_home: Option<PathBuf>,
     usage_cache: Arc<Mutex<usage::UsageScanCache>>,
     limits_cache: Arc<limits::UsageLimitsCache>,
+    provider_health: Arc<perf_cache::SwrCell<Vec<t3_core::ProviderHealth>>>,
+    routines_cache: Arc<perf_cache::SwrCell<Result<routines::RoutinesReport, String>>>,
+    workspace_meta_cache: Arc<perf_cache::KeyedSwr<PathBuf, workspace_meta::WorkspaceMeta>>,
     shells: shell::ActiveShells,
     mcp: Arc<McpServer<RunCoordinator>>,
     daemon_lock: Arc<DaemonLock>,
+    task_board_cache: routes::TaskBoardSnapshotCache,
 }
 
 impl ServerState {
@@ -74,6 +83,7 @@ impl ServerState {
         let store = SqliteStore::open(config.db_path(), config.storage.clone())?;
         let recovered = store.recover_interrupted_runs()?;
         let settings = settings::SettingsStore::load_or_init(&config);
+        let routines = routines::RoutineStore::load_or_init(&config);
         let injection = McpInjectionSpec {
             binary_path: std::env::current_exe().map_err(internal_io)?,
             server_url,
@@ -83,7 +93,8 @@ impl ServerState {
                 .computer_use_enabled
                 .then(|| config.resolved_cua_bin())
                 .flatten(),
-            tool_profile: t3_core::McpToolProfile::Full,
+            computer_use_enabled: false,
+            tool_profile: t3_core::McpToolProfile::Base,
         };
         let limits_cache = Arc::new(limits::UsageLimitsCache::default());
         let coordinator = RunCoordinator::with_tokens_and_limits(
@@ -102,10 +113,15 @@ impl ServerState {
             auth,
             config: Arc::new(config),
             settings,
+            routines,
             usage_home: std::env::home_dir(),
             usage_cache: Arc::new(Mutex::new(usage::UsageScanCache::default())),
             limits_cache,
+            provider_health: Arc::default(),
+            routines_cache: Arc::default(),
+            workspace_meta_cache: Arc::new(perf_cache::KeyedSwr::new(64)),
             shells: shell::ActiveShells::default(),
+            task_board_cache: routes::TaskBoardSnapshotCache::default(),
         };
         Ok((state, recovered))
     }
@@ -149,15 +165,18 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
         .map_err(internal_io)?
         .unwrap_or(public_address);
     let (state, recovered) = ServerState::recover(config, format!("http://{mcp_address}"))?;
-    // Keep cleanup targets persisted until process-group termination is confirmed.
-    let stopped = resume::stop_orphaned_processes(recovered.orphan_processes).await;
-    for process in stopped {
-        state.store.clear_orphan_cleanup(process).await?;
-    }
-    prune_known_project_snapshots(&state.store).await;
+    let state = StartupRecovery::new(state, recovered)
+        .stop_orphans()
+        .await?
+        .resume_queued_runs()
+        .await?;
+    let pruning_store = state.store.clone();
+    let _snapshot_pruning = SnapshotPruningTask(tokio::spawn(async move {
+        prune_known_project_snapshots(&pruning_store).await;
+    }));
+    let state_for_prewarm = state.clone();
     let coordinator = state.coordinator.clone();
     let _daemon_lock = state.daemon_lock.clone();
-    resume_queued_runs_after_orphan_cleanup(&coordinator, &state.store).await?;
     let _sleep_guard = sleep_guard::spawn(coordinator.clone());
     let (shutdown, stop) = watch::channel(false);
     let public = axum::serve(
@@ -181,6 +200,7 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
     let servers = async { tokio::try_join!(async { public.await }, internal).map(|_| ()) };
     tokio::pin!(servers);
     tracing::info!(address = %public_address, "t3d listening");
+    prewarm_caches(state_for_prewarm);
     tokio::select! {
         result = &mut servers => {
             coordinator.interrupt_all().await;
@@ -197,6 +217,34 @@ pub async fn serve(config: ServerConfig) -> CoreResult<()> {
         }
     }
     .map_err(internal_io)
+}
+
+/// Fills the slow caches in the background so the first UI request after a restart is fast.
+fn prewarm_caches(state: ServerState) {
+    tokio::spawn(async move {
+        let providers = state.coordinator.0.providers.clone();
+        let health = state
+            .provider_health
+            .get(routes::PROVIDER_HEALTH_TTL, false, move || {
+                let providers = providers.clone();
+                async move { providers.health_all().await }
+            });
+        let limits = state
+            .limits_cache
+            .fetch_swr(&state.config, state.usage_home.clone(), false);
+        let stats = state.store.db_stats();
+        let (store, routines, home) = (
+            state.store.clone(),
+            state.routines.clone(),
+            state.usage_home.clone(),
+        );
+        let routine_report = state
+            .routines_cache
+            .get(routes::ROUTINES_TTL, false, move || {
+                routes::routines_report(store.clone(), routines.clone(), home.clone())
+            });
+        let (_, _, _, _) = tokio::join!(health, limits, stats, routine_report);
+    });
 }
 
 async fn prune_known_project_snapshots(store: &SqliteStore) {
@@ -228,6 +276,55 @@ fn internal_io(error: io::Error) -> CoreError {
     CoreError::Internal(error.to_string())
 }
 
+pub struct PendingOrphanCleanup;
+pub struct OrphansStopped;
+
+/// Typestate wrapper enforcing that orphaned provider processes are stopped
+/// before queued runs are resumed.
+pub struct StartupRecovery<Stage> {
+    state: ServerState,
+    orphan_processes: Vec<t3_store::OrphanProcess>,
+    _stage: std::marker::PhantomData<Stage>,
+}
+
+impl StartupRecovery<PendingOrphanCleanup> {
+    pub fn new(state: ServerState, recovered: RecoveredRuns) -> Self {
+        Self {
+            state,
+            orphan_processes: recovered.orphan_processes,
+            _stage: std::marker::PhantomData,
+        }
+    }
+
+    pub async fn stop_orphans(self) -> CoreResult<StartupRecovery<OrphansStopped>> {
+        // Keep cleanup targets persisted until process-group termination is confirmed.
+        let stopped = resume::stop_orphaned_processes(self.orphan_processes).await;
+        for process in stopped {
+            self.state.store.clear_orphan_cleanup(process).await?;
+        }
+        Ok(StartupRecovery {
+            state: self.state,
+            orphan_processes: Vec::new(),
+            _stage: std::marker::PhantomData,
+        })
+    }
+}
+
+struct SnapshotPruningTask(tokio::task::JoinHandle<()>);
+
+impl Drop for SnapshotPruningTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl StartupRecovery<OrphansStopped> {
+    pub async fn resume_queued_runs(self) -> CoreResult<ServerState> {
+        resume_queued_runs_after_orphan_cleanup(&self.state.coordinator, &self.state.store).await?;
+        Ok(self.state)
+    }
+}
+
 async fn resume_queued_runs_after_orphan_cleanup(
     coordinator: &RunCoordinator,
     store: &SqliteStore,
@@ -240,6 +337,13 @@ async fn resume_queued_runs_after_orphan_cleanup(
     coordinator.restore_quota_resumes(&pending_threads).await?;
     coordinator
         .resume_queued_runs_excluding(&pending_threads)
+        .await
+}
+
+/// Probes health for all configured CLI providers without starting the HTTP server.
+pub async fn provider_health(config: &ServerConfig) -> Vec<t3_core::ProviderHealth> {
+    t3_providers::ProviderRegistry::from_config(config)
+        .health_all()
         .await
 }
 
@@ -268,6 +372,177 @@ mod startup_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn persisted_provider_hold_blocks_queue_before_startup_dispatch() {
+        let dir = TempDir::new();
+        let config = ServerConfig {
+            data_dir: dir.0.join("server"),
+            enabled_providers: vec![ProviderId::Mock],
+            ..ServerConfig::default()
+        };
+        let state = ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+        let project = state
+            .store
+            .create_project("Hold restart".into(), dir.0.clone())
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let selection = ModelSelection {
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            ..ModelSelection::default()
+        };
+        let thread = state
+            .store
+            .create_thread(Thread {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "Held thread".into(),
+                model_selection: selection.clone(),
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                interaction_mode: InteractionMode::Default,
+                status: ThreadStatus::Idle,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        state.coordinator.set_pause_all(true).await.unwrap();
+        let run_id = state
+            .coordinator
+            .send(
+                thread.id,
+                crate::coordinator::Message {
+                    prompt: "queued across restart".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let until = now + chrono::Duration::minutes(30);
+        state
+            .coordinator
+            .persist_provider_hold(
+                crate::provider_hold::ProviderHold {
+                    provider: ProviderId::Mock,
+                    model: Some(selection.model),
+                    until,
+                    reason: "capacity".into(),
+                },
+                t3_providers::FailureClass::Capacity,
+            )
+            .await;
+        drop(state);
+
+        let (state, recovered) = ServerState::recover(config, "http://127.0.0.1".into()).unwrap();
+        let state = StartupRecovery::new(state, recovered)
+            .stop_orphans()
+            .await
+            .unwrap()
+            .resume_queued_runs()
+            .await
+            .unwrap();
+        assert!(!state.coordinator.pause_all());
+        assert_eq!(
+            state.store.list_queued_runs(thread.id).await.unwrap()[0].id,
+            run_id
+        );
+        assert!(!state.coordinator.active().contains_key(&thread.id));
+        state
+            .coordinator
+            .release_provider_hold(ProviderId::Mock)
+            .await;
+        assert!(
+            state
+                .store
+                .list_active_provider_holds(Utc::now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .store
+                .list_queued_runs(thread.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn healthz_responds_while_startup_git_snapshot_prune_is_blocked() {
+        let dir = TempDir::new();
+        let workspace = dir.0.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&workspace)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fifo = dir.0.join("git-config");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(
+            workspace.join(".git/config"),
+            format!("[include]\n\tpath = {}\n", fifo.display()),
+        )
+        .unwrap();
+        let config = ServerConfig {
+            data_dir: dir.0.join("server"),
+            host: "127.0.0.1".into(),
+            port: std::net::TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port(),
+            ..ServerConfig::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let store = SqliteStore::open(config.db_path(), config.storage.clone()).unwrap();
+        store
+            .create_project("Blocked Git".into(), workspace)
+            .await
+            .unwrap();
+        drop(store);
+
+        let port = config.port;
+        let server = tokio::spawn(serve(config));
+        let response = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(response) = reqwest::get(format!("http://127.0.0.1:{port}/healthz")).await
+                {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        server.abort();
+        assert_eq!(
+            response
+                .expect("healthz should respond before Git returns")
+                .status(),
+            reqwest::StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -345,6 +620,8 @@ mod startup_tests {
                     searchable_text: None,
                 },
                 QueuedRunInput {
+                    held: false,
+                    priority: 0,
                     model_selection: selection.clone(),
                     attachment_ids: Vec::new(),
                     notify_parent: false,
@@ -392,13 +669,9 @@ mod startup_tests {
             first_startup.orphan_processes
         );
         let target = &next_startup.orphan_processes[0];
-        let snapshot = format!(
-            "{} {} {} {}",
-            child_pid,
-            child_pid,
-            unsafe { libc::getuid() },
-            target.start_time
-        );
+        #[expect(unsafe_code, reason = "getuid has no preconditions")]
+        let uid = unsafe { libc::getuid() };
+        let snapshot = format!("{child_pid} {child_pid} {uid} {}", target.start_time);
         let stopped = resume::stop_orphaned_processes_from_snapshot(
             next_startup.orphan_processes.clone(),
             &snapshot,
@@ -498,6 +771,8 @@ mod startup_tests {
                         searchable_text: None,
                     },
                     QueuedRunInput {
+                        held: false,
+                        priority: 0,
                         model_selection: selection.clone(),
                         attachment_ids: Vec::new(),
                         notify_parent: false,

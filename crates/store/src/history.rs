@@ -63,7 +63,7 @@ impl SqliteStore {
     }
 }
 
-fn open_legacy_source(path: &Path) -> CoreResult<Connection> {
+pub(super) fn open_legacy_source(path: &Path) -> CoreResult<Connection> {
     let path = fs::canonicalize(path).map_err(storage_error)?;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
@@ -698,7 +698,7 @@ fn synthetic_run(
             id,
             thread_id: thread.id,
             ordinal: last_ordinal.saturating_add(1),
-            provider: thread.model_selection.provider,
+            provider: thread.model_selection.provider.clone(),
             model: thread.model_selection.model.clone(),
             effort: thread.model_selection.effort.clone(),
             status: RunStatus::Completed,
@@ -864,10 +864,13 @@ fn model_selection(
 fn provider(name: &str) -> ProviderId {
     match name {
         "codex" => ProviderId::Codex,
-        "antigravity" => ProviderId::Antigravity,
         "opencode" | "open-code" => ProviderId::OpenCode,
         "mock" => ProviderId::Mock,
-        _ => ProviderId::Claude,
+        "claude" => ProviderId::Claude,
+        "gemini-app" => ProviderId::GeminiApp,
+        "gemini-web" | "gemini_web" => ProviderId::GeminiWeb,
+        "antigravity" => ProviderId::Antigravity,
+        _ => ProviderId::Unknown(name.to_owned()),
     }
 }
 

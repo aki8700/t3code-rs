@@ -9,66 +9,23 @@ mod tests;
 #[cfg(unix)]
 pub(crate) mod startup;
 
-#[allow(unused_imports)]
-pub(crate) use command::{prepare, version};
-use lifecycle::{GroupCleanup, RunGuard, already_reaped, configured_idle_timeout, wait_for_exit};
-#[cfg(test)]
-use lifecycle::{classify_group_signal_error, parse_idle_timeout, signal_group};
+pub(crate) use command::version;
 pub(crate) use lifecycle::{interrupt, send_control_response, send_steer};
-#[cfg(test)]
-use run::run_turn_with_idle_timeout;
-pub(crate) use run::run_turn_with_profile;
-#[cfg(test)]
-use stream::normalize_process_start_time;
-use stream::{
-    ReadOutcome, exit_message, process_error, process_start_time, read_events, read_tail,
-    read_tail_watching_limit, redact_stderr, write_input,
-};
-#[allow(unused_imports)]
-pub(crate) use stream::{command, detect_fatal_stderr_limit};
+pub(crate) use run::{TurnProcessConfig, run_turn_with_profile};
+pub(crate) use stream::command;
 
-use crate::{
-    parsers::{Parser, provider_error},
-    retry::TOOL_FAILURE_LOOP_ERROR_CODE,
-    watchdog::{
-        BudgetAction, InFlightTools, RepetitionWatchdog, ToolFailureAction, ToolFailureWatchdog,
-        ToolLoopWatchdog, TurnBudgetWatchdog,
-    },
-};
-#[allow(unused_imports)]
 use serde_json::{Value, json};
-#[allow(unused_imports)]
 use std::{
-    borrow::Cow,
     collections::HashMap,
-    io,
-    path::Path,
-    process::Stdio,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
-#[allow(unused_imports)]
-use t3_core::{
-    protocol::StreamEvent,
-    traits::{CoreError, CoreResult},
-    types::{PendingResponse, ProviderId, TurnItemKind},
-};
-#[allow(unused_imports)]
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, Command},
-    sync::{mpsc, oneshot},
-};
+use t3_core::{protocol::StreamEvent, types::TurnItemKind};
+use tokio::sync::mpsc;
+#[cfg(not(unix))]
+use tokio::sync::oneshot;
 #[cfg(unix)]
-#[allow(unused_imports)]
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    sync::watch,
-};
-#[allow(unused_imports)]
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const STDERR_LIMIT: usize = 16 * 1024;
@@ -78,13 +35,9 @@ const DEFAULT_IDLE_STDOUT_TIMEOUT: Duration = Duration::from_secs(900);
 const MIN_IDLE_TIMEOUT_SECS: u64 = 60;
 const MAX_IDLE_TIMEOUT_SECS: u64 = 3600;
 const IDLE_TIMEOUT_ENV: &str = "T3_IDLE_TIMEOUT_SECS";
-const LEGACY_IDLE_STDOUT_TIMEOUT_ENV: &str = "T3_IDLE_STDOUT_TIMEOUT_SECS";
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 60;
 const MIN_STARTUP_TIMEOUT_SECS: u64 = 15;
 const STARTUP_TIMEOUT_ENV: &str = "T3_STARTUP_TIMEOUT_SECS";
-/// While a tool step is running the idle limit is stretched by this factor
-/// (default 900 s -> 1 h), so a hung tool is still stopped eventually.
-const IN_FLIGHT_TOOL_IDLE_FACTOR: u32 = 4;
 const TOOL_FAILURE_LOOP_NOTICE: &str = "[automatic notice] This tool call has failed with the same result twice. Stop retrying it and change the command, inputs, or approach. One more identical failure will stop the run.";
 
 fn startup_timeout(idle_timeout: Duration) -> Duration {
@@ -150,7 +103,7 @@ pub(crate) struct ActiveProcess {
 pub(crate) type ActiveRunMap = Arc<Mutex<HashMap<Uuid, ActiveProcess>>>;
 type ControlRequests = Arc<Mutex<HashMap<Uuid, ControlRequest>>>;
 
-pub(crate) enum Input {
+pub enum Input {
     StreamJson(Value),
     Text(String),
     None,

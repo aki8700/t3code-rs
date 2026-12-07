@@ -1,7 +1,9 @@
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 use t3_core::normalize_failure_output;
-use t3_core::types::{McpToolProfile, ProviderId, TurnItemKind};
+use t3_core::types::{McpToolProfile, TurnItemKind};
+use tokio::time::Instant;
 
 const WINDOW_BYTES: usize = 8 * 1024;
 const MIN_PERIOD: usize = 48;
@@ -10,6 +12,8 @@ const LINE_REPEATS: usize = 8;
 const MAX_PERIOD: usize = 512;
 const BLOCK_REPEATS: usize = 6;
 const TOOL_LOOP_REPEATS: usize = 8;
+// Four complete alternating A->B pairs (8 calls total) without any FileChange.
+const TOOL_ALTERNATING_LOOP_REPEATS: usize = 8;
 // Allow one identical retry for recovery, then warn and stop before repeated failures
 // consume several minutes. The full call and normalized error must still match.
 const FAILED_TOOL_WARN_REPEATS: usize = 2;
@@ -18,27 +22,60 @@ const DEFAULT_SOFT_TOOL_BUDGET: usize = 200;
 const DEFAULT_HARD_TOOL_BUDGET: usize = 400;
 const DEFAULT_SOFT_TOKEN_BUDGET: u64 = 20_000_000;
 const DEFAULT_HARD_TOKEN_BUDGET: u64 = 40_000_000;
-const WORKER_SOFT_TOOL_BUDGET: usize = 125;
-const WORKER_HARD_TOOL_BUDGET: usize = 250;
-const WORKER_SOFT_TOKEN_BUDGET: u64 = 12_500_000;
-const WORKER_HARD_TOKEN_BUDGET: u64 = 25_000_000;
+const DEFAULT_SOFT_WALL_SECS: u64 = 1_800;
+const DEFAULT_HARD_WALL_SECS: u64 = 3_600;
+const WORKER_SOFT_TOOL_BUDGET: usize = 15;
+const WORKER_HARD_TOOL_BUDGET: usize = 30;
+const WORKER_SOFT_TOKEN_BUDGET: u64 = 500_000;
+const WORKER_HARD_TOKEN_BUDGET: u64 = 1_000_000;
+const WORKER_SOFT_WALL_SECS: u64 = 600;
+const WORKER_HARD_WALL_SECS: u64 = 1_200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BudgetAction {
     None,
     Warn(String),
+    FinalWarn(String),
     Stop(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarningStage {
+    Pending,
+    Early,
+    Final,
+}
+
+/// Returns the effective tool-call and active wall-clock hard limits for a Worker turn.
+pub fn worker_turn_limits(lookup: impl Fn(&str) -> Option<String>) -> (usize, Duration) {
+    let watchdog = TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, lookup);
+    (watchdog.hard_tool_calls, watchdog.hard_wall)
+}
+
+/// Per-turn tool, uncached-token, and active wall-clock budget guard.
+///
+/// Token limits are evaluated post-hoc after provider `usage` events arrive; they are not
+/// a spend cap. A single large response can overshoot before stopping, and providers that
+/// do not emit `usage` events rely on the tool-call and wall-clock limits plus loop/failure
+/// watchdogs. Wall-clock tracking excludes time spent waiting on user approvals.
+/// Soft limits warn once per resource. Tool and wall budgets can warn again near their
+/// hard limits. A hard stop preserves worktree changes for a later turn.
 #[derive(Debug, Clone)]
 pub(crate) struct TurnBudgetWatchdog {
     tool_calls: usize,
     total_tokens: u64,
-    warned: bool,
+    tool_warning: WarningStage,
+    wall_warning: WarningStage,
+    warned_tokens: bool,
     soft_tool_calls: usize,
     hard_tool_calls: usize,
     soft_tokens: u64,
     hard_tokens: u64,
+    soft_wall: Duration,
+    hard_wall: Duration,
+    started_at: Instant,
+    paused_total: Duration,
+    approval_wait_started: Option<Instant>,
 }
 
 impl Default for TurnBudgetWatchdog {
@@ -49,38 +86,91 @@ impl Default for TurnBudgetWatchdog {
 
 impl TurnBudgetWatchdog {
     pub(crate) fn from_env() -> Self {
-        Self::for_profile(McpToolProfile::Full)
+        Self::for_profile(McpToolProfile::Orchestrator)
     }
 
     pub(crate) fn for_profile(profile: McpToolProfile) -> Self {
-        let (soft_tool_calls, hard_tool_calls, soft_tokens, hard_tokens) = match profile {
-            McpToolProfile::Full => {
-                let soft_tools = env_usize("T3_SOFT_TOOL_BUDGET", DEFAULT_SOFT_TOOL_BUDGET);
-                let hard_tools =
-                    env_usize("T3_HARD_TOOL_BUDGET", DEFAULT_HARD_TOOL_BUDGET).max(soft_tools);
-                let soft_tok = env_u64("T3_SOFT_TOKEN_BUDGET", DEFAULT_SOFT_TOKEN_BUDGET);
-                let hard_tok =
-                    env_u64("T3_HARD_TOKEN_BUDGET", DEFAULT_HARD_TOKEN_BUDGET).max(soft_tok);
-                (soft_tools, hard_tools, soft_tok, hard_tok)
-            }
-            McpToolProfile::Worker => {
-                let soft_tools = env_usize("T3_WORKER_SOFT_TOOL_BUDGET", WORKER_SOFT_TOOL_BUDGET);
-                let hard_tools = env_usize("T3_WORKER_HARD_TOOL_BUDGET", WORKER_HARD_TOOL_BUDGET)
+        Self::for_profile_with_lookup(profile, |key| std::env::var(key).ok())
+    }
+
+    fn for_profile_with_lookup(
+        profile: McpToolProfile,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let (soft_tool_calls, hard_tool_calls, soft_tokens, hard_tokens, soft_wall, hard_wall) =
+            match profile {
+                McpToolProfile::Base | McpToolProfile::Orchestrator => {
+                    let soft_tools =
+                        parse_usize(lookup("T3_SOFT_TOOL_BUDGET"), DEFAULT_SOFT_TOOL_BUDGET);
+                    let hard_tools =
+                        parse_usize(lookup("T3_HARD_TOOL_BUDGET"), DEFAULT_HARD_TOOL_BUDGET)
+                            .max(soft_tools);
+                    let soft_tok =
+                        parse_u64(lookup("T3_SOFT_TOKEN_BUDGET"), DEFAULT_SOFT_TOKEN_BUDGET);
+                    let hard_tok =
+                        parse_u64(lookup("T3_HARD_TOKEN_BUDGET"), DEFAULT_HARD_TOKEN_BUDGET)
+                            .max(soft_tok);
+                    let soft_secs = parse_u64(lookup("T3_SOFT_WALL_SECS"), DEFAULT_SOFT_WALL_SECS);
+                    let hard_secs = parse_u64(lookup("T3_HARD_WALL_SECS"), DEFAULT_HARD_WALL_SECS)
+                        .max(soft_secs);
+                    (
+                        soft_tools,
+                        hard_tools,
+                        soft_tok,
+                        hard_tok,
+                        Duration::from_secs(soft_secs),
+                        Duration::from_secs(hard_secs),
+                    )
+                }
+                McpToolProfile::Worker => {
+                    let soft_tools = parse_usize(
+                        lookup("T3_WORKER_SOFT_TOOL_BUDGET"),
+                        WORKER_SOFT_TOOL_BUDGET,
+                    );
+                    let hard_tools = parse_usize(
+                        lookup("T3_WORKER_HARD_TOOL_BUDGET"),
+                        WORKER_HARD_TOOL_BUDGET,
+                    )
                     .max(soft_tools);
-                let soft_tok = env_u64("T3_WORKER_SOFT_TOKEN_BUDGET", WORKER_SOFT_TOKEN_BUDGET);
-                let hard_tok =
-                    env_u64("T3_WORKER_HARD_TOKEN_BUDGET", WORKER_HARD_TOKEN_BUDGET).max(soft_tok);
-                (soft_tools, hard_tools, soft_tok, hard_tok)
-            }
-        };
+                    let soft_tok = parse_u64(
+                        lookup("T3_WORKER_SOFT_TOKEN_BUDGET"),
+                        WORKER_SOFT_TOKEN_BUDGET,
+                    );
+                    let hard_tok = parse_u64(
+                        lookup("T3_WORKER_HARD_TOKEN_BUDGET"),
+                        WORKER_HARD_TOKEN_BUDGET,
+                    )
+                    .max(soft_tok);
+                    let soft_secs =
+                        parse_u64(lookup("T3_WORKER_SOFT_WALL_SECS"), WORKER_SOFT_WALL_SECS);
+                    let hard_secs =
+                        parse_u64(lookup("T3_WORKER_HARD_WALL_SECS"), WORKER_HARD_WALL_SECS)
+                            .max(soft_secs);
+                    (
+                        soft_tools,
+                        hard_tools,
+                        soft_tok,
+                        hard_tok,
+                        Duration::from_secs(soft_secs),
+                        Duration::from_secs(hard_secs),
+                    )
+                }
+            };
         Self {
             tool_calls: 0,
             total_tokens: 0,
-            warned: false,
+            tool_warning: WarningStage::Pending,
+            wall_warning: WarningStage::Pending,
+            warned_tokens: false,
             soft_tool_calls,
             hard_tool_calls,
             soft_tokens,
             hard_tokens,
+            soft_wall,
+            hard_wall,
+            started_at: Instant::now(),
+            paused_total: Duration::ZERO,
+            approval_wait_started: None,
         }
     }
 
@@ -94,24 +184,137 @@ impl TurnBudgetWatchdog {
         Self {
             tool_calls: 0,
             total_tokens: 0,
-            warned: false,
+            tool_warning: WarningStage::Pending,
+            wall_warning: WarningStage::Pending,
+            warned_tokens: false,
             soft_tool_calls,
             hard_tool_calls,
             soft_tokens,
             hard_tokens,
+            soft_wall: Duration::from_secs(DEFAULT_SOFT_WALL_SECS),
+            hard_wall: Duration::from_secs(DEFAULT_HARD_WALL_SECS),
+            started_at: Instant::now(),
+            paused_total: Duration::ZERO,
+            approval_wait_started: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wall_limits(
+        soft_wall: Duration,
+        hard_wall: Duration,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            tool_calls: 0,
+            total_tokens: 0,
+            tool_warning: WarningStage::Pending,
+            wall_warning: WarningStage::Pending,
+            warned_tokens: false,
+            soft_tool_calls: DEFAULT_SOFT_TOOL_BUDGET,
+            hard_tool_calls: DEFAULT_HARD_TOOL_BUDGET,
+            soft_tokens: DEFAULT_SOFT_TOKEN_BUDGET,
+            hard_tokens: DEFAULT_HARD_TOKEN_BUDGET,
+            soft_wall,
+            hard_wall: hard_wall.max(soft_wall),
+            started_at,
+            paused_total: Duration::ZERO,
+            approval_wait_started: None,
+        }
+    }
+
+    /// Marks whether the provider is currently paused awaiting a user approval response.
+    /// Time spent waiting for user approvals is excluded from the active wall-clock budget.
+    pub(crate) fn set_awaiting_approval(&mut self, awaiting: bool) {
+        self.set_awaiting_approval_at(awaiting, Instant::now());
+    }
+
+    pub(crate) fn set_awaiting_approval_at(&mut self, awaiting: bool, now: Instant) {
+        if awaiting {
+            if self.approval_wait_started.is_none() {
+                self.approval_wait_started = Some(now);
+            }
+        } else if let Some(start) = self.approval_wait_started.take() {
+            self.paused_total = self
+                .paused_total
+                .saturating_add(now.saturating_duration_since(start));
+        }
+    }
+
+    pub(crate) fn active_elapsed_at(&self, now: Instant) -> Duration {
+        let total = now.saturating_duration_since(self.started_at);
+        let in_flight_pause = self
+            .approval_wait_started
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        total.saturating_sub(self.paused_total.saturating_add(in_flight_pause))
+    }
+
+    pub(crate) fn check_wall_clock(&mut self) -> BudgetAction {
+        self.check_wall_clock_at(Instant::now())
+    }
+
+    pub(crate) fn check_wall_clock_at(&mut self, now: Instant) -> BudgetAction {
+        let elapsed = self.active_elapsed_at(now);
+        if elapsed >= self.hard_wall {
+            return BudgetAction::Stop(format!(
+                "turn budget exceeded: active wall-clock {}s reached hard limit of {}s (approval wait excluded; worktree changes preserved; resume with a narrower brief or raise T3_WORKER_HARD_WALL_SECS)",
+                elapsed.as_secs(),
+                self.hard_wall.as_secs()
+            ));
+        }
+        if self.wall_warning != WarningStage::Final && elapsed >= self.final_wall_threshold() {
+            self.wall_warning = WarningStage::Final;
+            return BudgetAction::FinalWarn(format!(
+                "[automatic notice] Turn budget final warning: {}s of {}s active wall-clock budget used. Report your current progress and end this turn now.",
+                elapsed.as_secs(),
+                self.hard_wall.as_secs()
+            ));
+        }
+        if self.wall_warning == WarningStage::Pending && elapsed >= self.soft_wall {
+            self.wall_warning = WarningStage::Early;
+            return BudgetAction::Warn(format!(
+                "[automatic notice] Turn budget warning: {}s of {}s soft wall-clock budget used (hard stop at {}s; approval wait excluded). Report intermediate progress and wrap up or switch strategy before the hard stop.",
+                elapsed.as_secs(),
+                self.soft_wall.as_secs(),
+                self.hard_wall.as_secs()
+            ));
+        }
+        BudgetAction::None
+    }
+
+    fn final_wall_threshold(&self) -> Duration {
+        let lead = (self.hard_wall / 10).min(Duration::from_secs(60));
+        (self.hard_wall - lead).max(self.soft_wall.saturating_add(Duration::from_secs(1)))
+    }
+
+    pub(crate) fn next_wall_check_in(&self) -> Duration {
+        let threshold = match self.wall_warning {
+            WarningStage::Pending => self.soft_wall,
+            WarningStage::Early => self.final_wall_threshold().min(self.hard_wall),
+            WarningStage::Final => self.hard_wall,
+        };
+        threshold.saturating_sub(self.active_elapsed_at(Instant::now()))
     }
 
     pub(crate) fn on_tool_call(&mut self) -> BudgetAction {
         self.tool_calls = self.tool_calls.saturating_add(1);
         if self.tool_calls >= self.hard_tool_calls {
             return BudgetAction::Stop(format!(
-                "turn budget exceeded: {} tool calls reached hard limit of {}",
+                "turn budget exceeded: {} tool calls reached hard limit of {} (worktree changes preserved; resume with a narrower brief or raise T3_WORKER_HARD_TOOL_BUDGET)",
                 self.tool_calls, self.hard_tool_calls
             ));
         }
-        if self.tool_calls >= self.soft_tool_calls && !self.warned {
-            self.warned = true;
+        // Leave one call for the report before the next call can hit the hard limit.
+        let final_threshold = self.hard_tool_calls.saturating_sub(2);
+        if self.tool_warning == WarningStage::Early && self.tool_calls == final_threshold {
+            self.tool_warning = WarningStage::Final;
+            return BudgetAction::FinalWarn(format!(
+                "[automatic notice] Turn budget final warning: {} tool calls used (hard stop at {}). Use your next call to report current progress, then end this turn.",
+                self.tool_calls, self.hard_tool_calls
+            ));
+        }
+        if self.tool_warning == WarningStage::Pending && self.tool_calls >= self.soft_tool_calls {
+            self.tool_warning = WarningStage::Early;
             return BudgetAction::Warn(format!(
                 "[automatic notice] Turn budget warning: {} of {} soft tool calls used (hard stop at {}). Post an intermediate status update, narrow scope, or change strategy instead of repeating tool calls.",
                 self.tool_calls, self.soft_tool_calls, self.hard_tool_calls
@@ -120,6 +323,9 @@ impl TurnBudgetWatchdog {
         BudgetAction::None
     }
 
+    /// Evaluates uncached work tokens post-hoc after a provider `usage` event arrives.
+    /// This is not a billing/spend cap: a single response can overshoot before stopping,
+    /// and providers that omit `usage` events never trip this check.
     pub(crate) fn on_usage(
         &mut self,
         input_tokens: u64,
@@ -138,14 +344,14 @@ impl TurnBudgetWatchdog {
         self.total_tokens = self.total_tokens.max(snapshot_total);
         if self.total_tokens >= self.hard_tokens {
             return BudgetAction::Stop(format!(
-                "turn budget exceeded: {} tokens reached hard limit of {}",
+                "turn budget exceeded: {} uncached tokens reached hard limit of {} (post-hoc limit, not a spend cap; worktree changes preserved; resume with a narrower brief or raise T3_WORKER_HARD_TOKEN_BUDGET)",
                 self.total_tokens, self.hard_tokens
             ));
         }
-        if self.total_tokens >= self.soft_tokens && !self.warned {
-            self.warned = true;
+        if self.total_tokens >= self.soft_tokens && !self.warned_tokens {
+            self.warned_tokens = true;
             return BudgetAction::Warn(format!(
-                "[automatic notice] Turn budget warning: {} of {} soft token budget used (hard stop at {}). Report intermediate progress and wrap up or switch strategy before the hard stop.",
+                "[automatic notice] Turn budget warning: {} of {} soft token budget used (hard stop at {}; post-hoc limit, not a spend cap). Report intermediate progress and wrap up or switch strategy before the hard stop.",
                 self.total_tokens, self.soft_tokens, self.hard_tokens
             ));
         }
@@ -153,63 +359,23 @@ impl TurnBudgetWatchdog {
     }
 }
 
-fn env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
+fn parse_usize(raw: Option<String>, default: usize) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|&value| value > 0)
         .unwrap_or(default)
 }
 
-fn env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
+fn parse_u64(raw: Option<String>, default: u64) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&value| value > 0)
         .unwrap_or(default)
 }
 
-/// Tool steps a provider has started but not yet finished.
-///
-/// agy withholds every later stdout event while a tool step is ACTIVE (for
-/// example a background `sleep` or `muse-wait`), so stdout silence then means
-/// "a tool is still running", not "the provider hung".
-#[derive(Default)]
-pub(crate) struct InFlightTools {
-    steps: BTreeMap<u64, String>,
-}
-
-impl InFlightTools {
-    pub(crate) fn observe(&mut self, provider: ProviderId, event: &Value) {
-        let step = &event["step_update"];
-        if provider != ProviderId::Antigravity
-            || event["event"] != "step_update"
-            || step["step_type"] != "tool"
-        {
-            return;
-        }
-        let Some(index) = step["step_index"].as_u64() else {
-            return;
-        };
-        if step["state"] == "ACTIVE" {
-            let name = step["tool_name"].as_str().unwrap_or("tool");
-            self.steps.insert(index, name.to_owned());
-        } else {
-            self.steps.remove(&index);
-        }
-    }
-
-    /// Name of the earliest tool step still running, if any.
-    pub(crate) fn oldest(&self) -> Option<&str> {
-        self.steps.values().next().map(String::as_str)
-    }
-}
-
-/// Detects consecutive identical tool or command executions in a turn stream.
 #[derive(Default)]
 pub(crate) struct ToolLoopWatchdog {
     last: Option<(TurnItemKind, String)>,
     repeats: usize,
+    recent: VecDeque<(TurnItemKind, String)>,
 }
 
 impl ToolLoopWatchdog {
@@ -233,23 +399,43 @@ impl ToolLoopWatchdog {
             return false;
         };
 
-        if self
-            .last
-            .as_ref()
-            .is_some_and(|(prev_kind, prev_sig)| *prev_kind == kind && prev_sig == &signature)
-        {
-            self.repeats += 1;
-            return self.repeats >= TOOL_LOOP_REPEATS;
+        let entry = (kind, signature);
+        self.recent.push_back(entry.clone());
+        if self.recent.len() > TOOL_ALTERNATING_LOOP_REPEATS {
+            self.recent.pop_front();
         }
 
-        self.last = Some((kind, signature));
-        self.repeats = 1;
-        false
+        if self.last.as_ref() == Some(&entry) {
+            self.repeats += 1;
+            if self.repeats >= TOOL_LOOP_REPEATS {
+                return true;
+            }
+        } else {
+            self.last = Some(entry);
+            self.repeats = 1;
+        }
+
+        self.is_alternating_loop()
+    }
+
+    fn is_alternating_loop(&self) -> bool {
+        if self.recent.len() < TOOL_ALTERNATING_LOOP_REPEATS {
+            return false;
+        }
+        let first = &self.recent[0];
+        let second = &self.recent[1];
+        first != second
+            && self
+                .recent
+                .iter()
+                .enumerate()
+                .all(|(idx, item)| item == if idx.is_multiple_of(2) { first } else { second })
     }
 
     fn reset(&mut self) {
         self.last = None;
         self.repeats = 0;
+        self.recent.clear();
     }
 }
 
@@ -893,11 +1079,15 @@ mod tests {
     }
 
     #[test]
-    fn tool_budget_warns_once_and_stops_at_hard_limit() {
-        let mut watchdog = TurnBudgetWatchdog::with_limits(3, 5, 10_000, 20_000);
+    fn tool_budget_warns_early_and_finally_then_stops_at_hard_limit() {
+        let mut watchdog = TurnBudgetWatchdog::with_limits(3, 6, 10_000, 20_000);
         assert_eq!(watchdog.on_tool_call(), BudgetAction::None);
         assert_eq!(watchdog.on_tool_call(), BudgetAction::None);
         assert!(matches!(watchdog.on_tool_call(), BudgetAction::Warn(_)));
+        assert!(matches!(
+            watchdog.on_tool_call(),
+            BudgetAction::FinalWarn(_)
+        ));
         assert_eq!(watchdog.on_tool_call(), BudgetAction::None);
         assert!(matches!(watchdog.on_tool_call(), BudgetAction::Stop(_)));
     }
@@ -934,23 +1124,50 @@ mod tests {
     }
 
     #[test]
-    fn soft_warning_only_fires_once_across_tools_and_tokens() {
-        let mut watchdog = TurnBudgetWatchdog::with_limits(2, 10, 500, 5_000);
-        assert_eq!(watchdog.on_tool_call(), BudgetAction::None);
-        assert!(matches!(watchdog.on_tool_call(), BudgetAction::Warn(_)));
-        assert_eq!(watchdog.on_usage(400, 200, 0), BudgetAction::None);
+    fn worker_budget_warnings_are_independent_and_final_tool_warning_fires_once() {
+        let mut watchdog =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        let wall = watchdog.started_at + Duration::from_secs(600);
         assert!(matches!(
-            watchdog.on_usage(4_000, 1_000, 0),
-            BudgetAction::Stop(_)
+            watchdog.check_wall_clock_at(wall),
+            BudgetAction::Warn(_)
         ));
+        assert_eq!(watchdog.check_wall_clock_at(wall), BudgetAction::None);
+        assert!(matches!(
+            watchdog.on_usage(500_000, 0, 0),
+            BudgetAction::Warn(_)
+        ));
+        assert_eq!(watchdog.on_usage(500_000, 0, 0), BudgetAction::None);
+        for call in 1..30 {
+            let action = watchdog.on_tool_call();
+            match call {
+                15 => assert!(
+                    matches!(action, BudgetAction::Warn(ref msg) if msg.contains("soft tool calls"))
+                ),
+                28 => assert!(
+                    matches!(action, BudgetAction::FinalWarn(ref msg) if msg.contains("final warning"))
+                ),
+                _ => assert_eq!(action, BudgetAction::None, "tool call {call}"),
+            }
+        }
+        assert!(matches!(watchdog.on_tool_call(), BudgetAction::Stop(_)));
     }
 
     #[test]
     fn worker_profile_enforces_tighter_tool_and_token_budgets_than_full() {
-        let mut worker = TurnBudgetWatchdog::for_profile(McpToolProfile::Worker);
-        let mut full = TurnBudgetWatchdog::for_profile(McpToolProfile::Full);
+        assert_eq!(WORKER_SOFT_TOOL_BUDGET, 15);
+        assert_eq!(WORKER_HARD_TOOL_BUDGET, 30);
+        assert_eq!(WORKER_SOFT_TOKEN_BUDGET, 500_000);
+        assert_eq!(WORKER_HARD_TOKEN_BUDGET, 1_000_000);
+
+        let mut worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        let mut full =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Orchestrator, |_| None);
         assert_eq!(worker.soft_tool_calls, WORKER_SOFT_TOOL_BUDGET);
         assert_eq!(worker.hard_tool_calls, WORKER_HARD_TOOL_BUDGET);
+        assert_eq!(worker.soft_tokens, WORKER_SOFT_TOKEN_BUDGET);
+        assert_eq!(worker.hard_tokens, WORKER_HARD_TOKEN_BUDGET);
         assert_eq!(full.soft_tool_calls, DEFAULT_SOFT_TOOL_BUDGET);
         assert_eq!(full.hard_tool_calls, DEFAULT_HARD_TOOL_BUDGET);
 
@@ -961,8 +1178,10 @@ mod tests {
         assert!(matches!(worker.on_tool_call(), BudgetAction::Warn(_)));
         assert_eq!(full.on_tool_call(), BudgetAction::None);
 
-        let mut worker_tok = TurnBudgetWatchdog::for_profile(McpToolProfile::Worker);
-        let mut full_tok = TurnBudgetWatchdog::for_profile(McpToolProfile::Full);
+        let mut worker_tok =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        let mut full_tok =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Orchestrator, |_| None);
         assert!(matches!(
             worker_tok.on_usage(WORKER_SOFT_TOKEN_BUDGET, 0, 0),
             BudgetAction::Warn(_)
@@ -975,5 +1194,202 @@ mod tests {
             worker_tok.on_usage(WORKER_HARD_TOKEN_BUDGET, 0, 0),
             BudgetAction::Stop(_)
         ));
+    }
+
+    #[test]
+    fn worker_budget_env_overrides_can_restore_limits_and_resume_after_stop() {
+        let mut default_worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        for _ in 1..15 {
+            assert_eq!(default_worker.on_tool_call(), BudgetAction::None);
+        }
+        assert!(matches!(
+            default_worker.on_tool_call(),
+            BudgetAction::Warn(_)
+        ));
+        for _ in 16..28 {
+            assert_eq!(default_worker.on_tool_call(), BudgetAction::None);
+        }
+        assert!(matches!(
+            default_worker.on_tool_call(),
+            BudgetAction::FinalWarn(_)
+        ));
+        assert_eq!(default_worker.on_tool_call(), BudgetAction::None);
+        let stop = default_worker.on_tool_call();
+        assert!(matches!(
+            stop,
+            BudgetAction::Stop(ref msg) if msg.contains("worktree changes preserved")
+        ));
+
+        // Raising limits via env overrides allows a resumed turn to run with restored budgets.
+        let mut resumed =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |key| match key {
+                "T3_WORKER_SOFT_TOOL_BUDGET" => Some("125".into()),
+                "T3_WORKER_HARD_TOOL_BUDGET" => Some("250".into()),
+                "T3_WORKER_SOFT_TOKEN_BUDGET" => Some("12500000".into()),
+                "T3_WORKER_HARD_TOKEN_BUDGET" => Some("25000000".into()),
+                _ => None,
+            });
+        assert_eq!(resumed.soft_tool_calls, 125);
+        assert_eq!(resumed.hard_tool_calls, 250);
+        assert_eq!(resumed.soft_tokens, 12_500_000);
+        assert_eq!(resumed.hard_tokens, 25_000_000);
+        for _ in 0..30 {
+            assert_eq!(resumed.on_tool_call(), BudgetAction::None);
+        }
+        assert_eq!(resumed.on_usage(1_500_000, 0, 0), BudgetAction::None);
+    }
+
+    #[test]
+    fn missing_usage_events_fall_back_to_worker_tool_limits() {
+        let mut worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        // No on_usage() calls at all: tool budget still warns at 15 and stops at 30.
+        for _ in 1..WORKER_SOFT_TOOL_BUDGET {
+            assert_eq!(worker.on_tool_call(), BudgetAction::None);
+        }
+        assert!(matches!(worker.on_tool_call(), BudgetAction::Warn(_)));
+        for _ in (WORKER_SOFT_TOOL_BUDGET + 1)..(WORKER_HARD_TOOL_BUDGET - 2) {
+            assert_eq!(worker.on_tool_call(), BudgetAction::None);
+        }
+        assert!(matches!(worker.on_tool_call(), BudgetAction::FinalWarn(_)));
+        assert_eq!(worker.on_tool_call(), BudgetAction::None);
+        assert!(matches!(worker.on_tool_call(), BudgetAction::Stop(_)));
+        assert_eq!(worker.total_tokens, 0);
+    }
+
+    #[test]
+    fn single_usage_overshoot_triggers_post_hoc_stop_immediately() {
+        let mut worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |_| None);
+        let action = worker.on_usage(1_500_000, 50_000, 0);
+        match action {
+            BudgetAction::Stop(msg) => {
+                assert!(msg.contains("1550000"), "{msg}");
+                assert!(msg.contains("not a spend cap"), "{msg}");
+                assert!(msg.contains("worktree changes preserved"), "{msg}");
+            }
+            other => panic!("expected post-hoc hard stop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wall_clock_budget_warns_at_soft_stops_at_hard_and_excludes_approval_wait() {
+        let start = Instant::now();
+        let mut watchdog = TurnBudgetWatchdog::with_wall_limits(
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+            start,
+        );
+
+        // 30s of active time: below soft budget.
+        assert_eq!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(30)),
+            BudgetAction::None
+        );
+
+        // Enter approval wait at t=30s and wait 500s: active time stays 30s.
+        watchdog.set_awaiting_approval_at(true, start + Duration::from_secs(30));
+        assert_eq!(
+            watchdog.active_elapsed_at(start + Duration::from_secs(530)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(530)),
+            BudgetAction::None
+        );
+
+        // Approval resolves at t=530s; 30s more active time reaches 60s soft warning.
+        watchdog.set_awaiting_approval_at(false, start + Duration::from_secs(530));
+        assert!(matches!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(560)),
+            BudgetAction::Warn(ref msg) if msg.contains("soft wall-clock")
+        ));
+        // Soft warning fires only once.
+        assert_eq!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(590)),
+            BudgetAction::None
+        );
+
+        assert!(matches!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(608)),
+            BudgetAction::FinalWarn(_)
+        ));
+        assert_eq!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(609)),
+            BudgetAction::None
+        );
+        // 60s more active time (120s active total) hits hard stop.
+        assert!(matches!(
+            watchdog.check_wall_clock_at(start + Duration::from_secs(620)),
+            BudgetAction::Stop(ref msg)
+                if msg.contains("active wall-clock") && msg.contains("approval wait excluded")
+        ));
+    }
+
+    #[test]
+    fn wall_clock_env_overrides_apply_per_profile() {
+        let worker =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Worker, |key| match key {
+                "T3_WORKER_SOFT_WALL_SECS" => Some("180".into()),
+                "T3_WORKER_HARD_WALL_SECS" => Some("100".into()),
+                _ => None,
+            });
+        assert_eq!(worker.soft_wall, Duration::from_secs(180));
+        assert_eq!(worker.hard_wall, Duration::from_secs(180));
+
+        let orchestrator =
+            TurnBudgetWatchdog::for_profile_with_lookup(McpToolProfile::Orchestrator, |key| {
+                match key {
+                    "T3_SOFT_WALL_SECS" => Some("900".into()),
+                    "T3_HARD_WALL_SECS" => Some("1800".into()),
+                    _ => None,
+                }
+            });
+        assert_eq!(orchestrator.soft_wall, Duration::from_secs(900));
+        assert_eq!(orchestrator.hard_wall, Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn tool_loop_detects_alternating_ab_pattern_and_resets_on_file_change() {
+        let mut watchdog = ToolLoopWatchdog::default();
+        let call_a = serde_json::json!({
+            "name": "Read",
+            "input": { "file_path": "src/lib.rs" }
+        });
+        let call_b = serde_json::json!({
+            "name": "Bash",
+            "input": { "command": "cargo test" }
+        });
+
+        // 3.5 cycles (7 calls) with interleaved ToolResults must not trigger yet.
+        for cycle in 0..3 {
+            assert!(!watchdog.push(TurnItemKind::ToolCall, Some("Read"), &call_a));
+            assert!(!watchdog.push(
+                TurnItemKind::ToolResult,
+                None,
+                &serde_json::json!({"tool_use_id": format!("a-{cycle}")})
+            ));
+            assert!(!watchdog.push(TurnItemKind::ToolCall, Some("Bash"), &call_b));
+            assert!(!watchdog.push(
+                TurnItemKind::ToolResult,
+                None,
+                &serde_json::json!({"tool_use_id": format!("b-{cycle}")})
+            ));
+        }
+        assert!(!watchdog.push(TurnItemKind::ToolCall, Some("Read"), &call_a));
+        // Eighth call completes the 4th A->B pair and triggers.
+        assert!(watchdog.push(TurnItemKind::ToolCall, Some("Bash"), &call_b));
+
+        // FileChange resets the alternating streak.
+        let mut with_edit = ToolLoopWatchdog::default();
+        for _ in 0..3 {
+            assert!(!with_edit.push(TurnItemKind::ToolCall, Some("Read"), &call_a));
+            assert!(!with_edit.push(TurnItemKind::ToolCall, Some("Bash"), &call_b));
+        }
+        assert!(!with_edit.push(TurnItemKind::ToolCall, Some("Read"), &call_a));
+        assert!(!with_edit.push(TurnItemKind::FileChange, Some("src/lib.rs"), &Value::Null));
+        assert!(!with_edit.push(TurnItemKind::ToolCall, Some("Bash"), &call_b));
+        assert!(!with_edit.push(TurnItemKind::ToolCall, Some("Read"), &call_a));
     }
 }

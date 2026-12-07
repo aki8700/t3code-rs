@@ -48,23 +48,7 @@ Verified directly against locally installed binaries on 2026-11-24.
   - `{"type":"turn.completed","usage":{"input_tokens":...,"output_tokens":...}}`
   - `{"type":"turn.failed","error":{"message":"..."}}`
 
-## 3. Antigravity / Gemini (`/opt/homebrew/bin/agy`, v1.5.13)
-- **Standalone — zero dependency on official T3 Code!**
-- Supports BOTH `agy -p --output-format stream-json --input-format stream-json` AND `agy acp --stdio --disable-telemetry`:
-  ```
-  agy -p \
-    --output-format stream-json \
-    --input-format stream-json \
-    --model <model> \
-    --effort <low|medium|high|xhigh|max> \
-    --mode <auto|accept-edits|plan> \
-    [--dangerously-skip-permissions] \
-    [--conversation <conversation_id>]
-  ```
-  Note: Always pass `AGY_DISABLE_TELEMETRY=1` (and `--disable-telemetry` when using `acp`) and isolate data dir under `~/.t3-rs/providers/antigravity` if configured.
-- **Stdout (`stream-json`)**: NDJSON lines carrying assistant deltas, reasoning/thinking chunks, tool events, `conversation_id` / `session_id`, and final result.
-
-## 4. OpenCode (`/opt/homebrew/bin/opencode`, v1.19.6)
+## 3. OpenCode (`/opt/homebrew/bin/opencode`, v1.19.6)
 - **Non-interactive streaming invocation**:
   ```
   opencode run \

@@ -13,7 +13,7 @@ async fn streaming_providers_keep_stdin_open_for_steering_then_close_it() {
     let fixture = Fixture::new(
         r#"
 check_privacy() {
-    [ "$DO_NOT_TRACK:$AGY_DISABLE_TELEMETRY:$DISABLE_TELEMETRY:$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = '1:1:1:1' ]
+    [ "$DO_NOT_TRACK:$DISABLE_TELEMETRY:$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = '1:1:1' ]
     [ "$T3CODE_TELEMETRY_ENABLED" = false ]
     [ "$T3CODE_OTEL_SDK_DISABLED" = true ]
 }
@@ -142,15 +142,18 @@ async fn stdout_accepts_a_line_at_the_limit_and_an_unterminated_final_line() {
     let (stop, _) = oneshot::channel();
     let outcome = read_events(
         input.as_slice(),
-        ProviderId::Claude,
-        None,
-        &tx,
-        None,
-        &ControlRequests::default(),
-        close,
-        stop,
-        DEFAULT_IDLE_STDOUT_TIMEOUT,
-        t3_core::McpToolProfile::Full,
+        StreamReadContext {
+            provider: ProviderId::Claude,
+            secret: None,
+            tx: &tx,
+            steer: None,
+            control_requests: &ControlRequests::default(),
+            close_stdin: close,
+            stop_process: stop,
+            idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
+            tool_profile: t3_core::McpToolProfile::Orchestrator,
+            harness_kind: t3_core::HarnessKind::Standard,
+        },
     )
     .await
     .unwrap();
@@ -264,10 +267,13 @@ printf '{"type":"result","subtype":"success","result":"done"}\n'
         run_turn_with_idle_timeout(
             &active,
             run_id,
-            ProviderId::Claude,
-            cmd,
-            Input::None,
-            None,
+            TurnProcessConfig::new(
+                ProviderId::Claude,
+                cmd,
+                Input::None,
+                None,
+                t3_core::McpToolProfile::Orchestrator,
+            ),
             tx,
             Duration::from_secs(1),
         ),
@@ -314,4 +320,149 @@ fn detect_fatal_stderr_limit_matches_opencode_case_insensitively() {
         detect_fatal_stderr_limit(ProviderId::Codex, "Free usage limit reached"),
         None
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_wall_budget_steers_and_stops_during_silent_stdout() {
+    use tokio::io::AsyncReadExt;
+
+    let (_writer, silent) = tokio::io::duplex(64);
+    let first_event = b"{\"type\":\"system\",\"session_id\":\"test-session\"}\n";
+    let stdout = first_event.as_slice().chain(silent);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+    let (close, _) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let outcome = read_events(
+        stdout,
+        StreamReadContext {
+            provider: ProviderId::Claude,
+            secret: None,
+            tx: &tx,
+            steer: Some(&steer_tx),
+            control_requests: &ControlRequests::default(),
+            close_stdin: close,
+            stop_process: stop,
+            idle_timeout: Duration::from_secs(1300),
+            tool_profile: t3_core::McpToolProfile::Worker,
+            harness_kind: t3_core::HarnessKind::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(steer_rx.try_recv(), Ok(StdinMsg::Steer(msg)) if msg.contains("soft wall-clock"))
+    );
+    assert!(
+        matches!(steer_rx.try_recv(), Ok(StdinMsg::Steer(msg)) if msg.contains("final warning"))
+    );
+    assert!(steer_rx.try_recv().is_err());
+    assert!(matches!(outcome, ReadOutcome::Stopped(msg) if msg.contains("active wall-clock")));
+    stopped.await.unwrap();
+}
+
+#[tokio::test]
+async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
+    let mut lines = String::new();
+    for idx in 0..4 {
+        let call = json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("fail-{idx}"),
+                    "name": "Bash",
+                    "input": {"command": "make check"}
+                }]
+            }
+        });
+        let result = json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": format!("fail-{idx}"),
+                    "is_error": true,
+                    "content": "compilation failed"
+                }]
+            }
+        });
+        lines.push_str(&format!("{call}\n{result}\n"));
+    }
+
+    for (harness_kind, expect_soft_warn) in [
+        (t3_core::HarnessKind::Standard, true),
+        (t3_core::HarnessKind::Freehand, false),
+    ] {
+        // Streaming providers deliver soft warnings via stdin steer when available.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+        let (close, _) = oneshot::channel();
+        let (stop, _) = oneshot::channel();
+        let outcome = read_events(
+            lines.as_bytes(),
+            StreamReadContext {
+                provider: ProviderId::Claude,
+                secret: None,
+                tx: &tx,
+                steer: Some(&steer_tx),
+                control_requests: &ControlRequests::default(),
+                close_stdin: close,
+                stop_process: stop,
+                idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
+                tool_profile: t3_core::McpToolProfile::Orchestrator,
+                harness_kind,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ReadOutcome::Stopped(ref msg) if msg.starts_with("tool_failure_loop:")),
+            "hard stop must remain active for {harness_kind:?}"
+        );
+        assert_eq!(
+            steer_rx.try_recv().is_ok(),
+            expect_soft_warn,
+            "{harness_kind:?}"
+        );
+
+        // Non-streaming providers fall back to SystemNotice on the event channel.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (close, _) = oneshot::channel();
+        let (stop, _) = oneshot::channel();
+        let outcome = read_events(
+            lines.as_bytes(),
+            StreamReadContext {
+                provider: ProviderId::Claude,
+                secret: None,
+                tx: &tx,
+                steer: None,
+                control_requests: &ControlRequests::default(),
+                close_stdin: close,
+                stop_process: stop,
+                idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
+                tool_profile: t3_core::McpToolProfile::Orchestrator,
+                harness_kind,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ReadOutcome::Stopped(ref msg) if msg.starts_with("tool_failure_loop:")),
+            "hard stop must remain active for {harness_kind:?}"
+        );
+        let mut saw_notice = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                StreamEvent::Item {
+                    kind: TurnItemKind::SystemNotice,
+                    ..
+                }
+            ) {
+                saw_notice = true;
+            }
+        }
+        assert_eq!(saw_notice, expect_soft_warn, "{harness_kind:?}");
+    }
 }

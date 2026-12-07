@@ -1,0 +1,963 @@
+use super::*;
+use std::path::Path;
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskRowStatus {
+    Running,
+    NeedsApproval,
+    Idle,
+}
+
+pub(crate) fn sidebar_row_status(description: &str) -> TaskRowStatus {
+    let lower = description.to_ascii_lowercase();
+    if description.contains("処理中")
+        || lower.contains("running")
+        || lower.contains("working")
+        || lower.contains("in progress")
+    {
+        TaskRowStatus::Running
+    } else if description.contains("確認待ち")
+        || description.contains("承認")
+        || lower.contains("waiting")
+        || lower.contains("approval")
+    {
+        TaskRowStatus::NeedsApproval
+    } else {
+        TaskRowStatus::Idle
+    }
+}
+
+pub(super) async fn ask_app_task(
+    bin: &Path,
+    options: Options<'_>,
+    conversation: Conversation<'_>,
+) -> CoreResult<GeminiCliResponse> {
+    let prompt = options.prompt.to_owned();
+    let folder = options.folder.clone();
+    let mcp_github = options.mcp_github;
+    let auto_approve = options.auto_approve;
+    let new = options.new;
+
+    // Phase A: hold SESSION only for task creation, folder selection, and submission.
+    let (conversation_id, prior_matches, model, effort) = {
+        let _guard = acquire_desktop_lock().await?;
+        let saved = match &conversation {
+            Conversation::Direct(_) => None,
+            Conversation::Thread { store, id } => store.gemini_app_session(*id).await?,
+        };
+        let model = options
+            .model
+            .or_else(|| saved.as_ref().map(|entry| entry.1.as_str()))
+            .unwrap_or("hydrogen")
+            .to_owned();
+        let effort = options
+            .effort
+            .unwrap_or_else(|| {
+                if model == "auto" {
+                    "app"
+                } else {
+                    saved
+                        .as_ref()
+                        .map(|entry| entry.2.as_str())
+                        .unwrap_or("low")
+                }
+            })
+            .to_owned();
+        let resume = match &conversation {
+            Conversation::Direct(resume) => {
+                validate_selection(&ModelSelection {
+                    provider: ProviderId::GeminiApp,
+                    model: model.clone(),
+                    effort: Some(effort.clone()),
+                    agent: None,
+                })?;
+                *resume
+            }
+            Conversation::Thread { .. } => saved
+                .as_ref()
+                .filter(|_| !new)
+                .map(|entry| entry.0.as_str()),
+        };
+        let mut desktop = Desktop { bin, window: None };
+        if dismiss_open_panel_if_present(bin).await {
+            sleep(Duration::from_millis(500)).await;
+        }
+        desktop.chat_window().await?;
+        desktop.sidebar(false).await?;
+        if auto_approve {
+            let _ = auto_approve_if_present(&desktop).await;
+        }
+        composer_without_foreign_draft(&desktop).await?;
+
+        if let Some(existing) = resume {
+            select_conversation(&desktop, existing).await?;
+            desktop.sidebar(false).await?;
+        } else {
+            ensure_new_chat(&desktop).await?;
+            ensure_task_mode(&desktop).await?;
+            if let Some(dir) = folder.as_deref() {
+                select_folder(&desktop, dir, auto_approve).await?;
+            }
+        }
+        choose_task_model(&desktop, &model, &effort).await?;
+        let headings = desktop.snapshot_query(Some("AXHeading")).await?;
+        let prior_matches = prompt_count(&nodes(&headings), &prompt);
+        enter_task_prompt(&desktop, &prompt, mcp_github).await?;
+        let drafted = desktop
+            .wait_for_query("send_button", |controls| {
+                button(controls, "send_button").is_some()
+            })
+            .await?;
+        let drafted_nodes = nodes(&drafted);
+        let submit = button(&drafted_nodes, "send_button")
+            .ok_or_else(|| failure("送信ボタンが見つかりません"))?;
+        desktop.press_node(submit).await?;
+
+        let conversation_id = if let Some(existing) = resume {
+            existing.to_owned()
+        } else {
+            desktop.sidebar(true).await?;
+            let linked = desktop
+                .wait_for(|rows| selected_conversation(rows).is_some())
+                .await?;
+            selected_conversation(&nodes(&linked))
+                .ok_or_else(|| failure("送信した Gemini タスクを特定できません"))?
+                .to_owned()
+        };
+        if let Conversation::Thread { store, id } = &conversation {
+            store
+                .bind_gemini_app_session(
+                    *id,
+                    conversation_id.clone(),
+                    model.clone(),
+                    effort.clone(),
+                )
+                .await?;
+        }
+        (conversation_id, prior_matches, model, effort)
+    };
+
+    // Phase B: poll sidebar status under short-lived DesktopLock so other tasks can run in parallel.
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    let poll_interval = task_poll_interval();
+    let mut retries = 0usize;
+    let mut consecutive_poll_errors = 0usize;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(failure("回答が15分以内に完了しませんでした"));
+        }
+        sleep(poll_interval).await;
+
+        let _guard = acquire_desktop_lock().await?;
+        let mut desktop = Desktop { bin, window: None };
+        let tick = poll_task_once(
+            &mut desktop,
+            &conversation_id,
+            &prompt,
+            prior_matches,
+            auto_approve,
+            &mut retries,
+        )
+        .await;
+        match tick {
+            Ok(Some(answer)) => {
+                return Ok(GeminiCliResponse {
+                    answer,
+                    conversation: conversation_id,
+                    model,
+                    effort,
+                });
+            }
+            Ok(None) => {
+                consecutive_poll_errors = 0;
+            }
+            Err(error) if is_transient_ax_error(&error) && consecutive_poll_errors < 5 => {
+                consecutive_poll_errors += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn is_transient_ax_error(error: &CoreError) -> bool {
+    let text = error.to_string();
+    text.contains("(エラー 1005)")
+        || text.contains("(エラー 1006)")
+        || text.contains("(エラー 1007)")
+        || text.contains("(エラー 1008)")
+        || text.contains("画面を完全に取得できません")
+        || text.contains("入力欄または操作ボタンを確認できません")
+}
+
+async fn poll_task_once(
+    desktop: &mut Desktop<'_>,
+    conversation_id: &str,
+    prompt: &str,
+    prior_matches: usize,
+    auto_approve: bool,
+    retries: &mut usize,
+) -> CoreResult<Option<String>> {
+    if desktop.window.is_none() {
+        desktop.chat_window().await?;
+    }
+    let sb = desktop.sidebar(true).await?;
+    let sb_nodes = nodes(&sb);
+    if auto_approve && let Some(sheet_ok) = approve_sheet_button(&sb_nodes) {
+        desktop.press_node(sheet_ok).await?;
+        sleep(Duration::from_millis(400)).await;
+        return Ok(None);
+    }
+    let Some(row) = button(&sb_nodes, conversation_id) else {
+        return Ok(None);
+    };
+    let status = sidebar_row_status(row["description"].as_str().unwrap_or_default());
+    match status {
+        TaskRowStatus::Running => Ok(None),
+        TaskRowStatus::NeedsApproval => {
+            switch_to_conversation(desktop, row, conversation_id).await?;
+            desktop.sidebar(false).await?;
+            if auto_approve {
+                let _ = auto_approve_if_present(desktop).await?;
+            }
+            Ok(None)
+        }
+        TaskRowStatus::Idle => {
+            switch_to_conversation(desktop, row, conversation_id).await?;
+            let chat_state = desktop.sidebar(false).await?;
+            let controls = nodes(&chat_state);
+            if auto_approve && auto_approve_if_present(desktop).await? {
+                return Ok(None);
+            }
+            let reply_slice = controls
+                .iter()
+                .rposition(|node| {
+                    node["role"] == "AXHeading" && matches_prompt(&node["description"], prompt)
+                })
+                .map(|idx| &controls[idx + 1..])
+                .unwrap_or(&controls[..]);
+            if prompt_count(&controls, prompt) > prior_matches
+                && let Some(retry) = retry_card(reply_slice)
+            {
+                if *retries >= 5 {
+                    return Err(failure("Gemini で回答の生成に5回再試行しても失敗しました"));
+                }
+                let retry =
+                    retry.ok_or_else(|| failure("Gemini のエラーに再試行ボタンがありません"))?;
+                desktop.press_node(retry).await?;
+                *retries += 1;
+                return Ok(None);
+            }
+            if button(&controls, "stop_button").is_some() {
+                return Ok(None);
+            }
+            if let Some(copied) = copy_answer(desktop).await {
+                return Ok(Some(copied));
+            }
+            Ok(answer(&controls, prompt))
+        }
+    }
+}
+
+async fn switch_to_conversation(
+    desktop: &Desktop<'_>,
+    row: &Value,
+    conversation_id: &str,
+) -> CoreResult<()> {
+    if !has_state(row, "selected") {
+        let _ = desktop.press_node(row).await;
+        if desktop
+            .wait_for(|rows| selected_conversation(rows) == Some(conversation_id))
+            .await
+            .is_err()
+        {
+            if !cfg!(test)
+                && let Some(win_id) = desktop.window
+            {
+                let sidebar = desktop.sidebar(true).await?;
+                let rows = nodes(&sidebar);
+                if let Some(target) = button(&rows, conversation_id) {
+                    let target_idx = index(target)?.to_string();
+                    let _ = run_cua_cli(
+                        desktop.bin,
+                        &[
+                            "--activate",
+                            "click",
+                            "--app",
+                            APP,
+                            "--window",
+                            &win_id.to_string(),
+                            "--element",
+                            &target_idx,
+                            "--strategy",
+                            "auto",
+                        ],
+                    )
+                    .await;
+                    desktop
+                        .wait_for(|rows| selected_conversation(rows) == Some(conversation_id))
+                        .await?;
+                } else {
+                    return Err(failure("Gemini の会話を切り替えられません"));
+                }
+            } else {
+                return Err(failure("Gemini の会話を切り替えられません"));
+            }
+        }
+        sleep(Duration::from_millis(300)).await;
+    }
+    Ok(())
+}
+
+fn task_poll_interval() -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(50);
+    }
+    std::env::var("T3_GEMINI_POLL_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(3))
+}
+
+async fn ensure_new_chat(desktop: &Desktop<'_>) -> CoreResult<()> {
+    let current = desktop.sidebar(false).await?;
+    let controls = nodes(&current);
+    if is_new_chat_ready(&current, &controls) {
+        return Ok(());
+    }
+    if let Some(new) = new_chat_button(&controls) {
+        desktop.press_node(new).await?;
+    } else if let Ok(sidebar) = desktop.sidebar(true).await {
+        let sidebar_controls = nodes(&sidebar);
+        if let Some(new) = new_chat_button(&sidebar_controls) {
+            desktop.press_node(new).await?;
+        } else {
+            let queried = desktop.snapshot_query(Some("AXButton")).await?;
+            let queried_controls = nodes(&queried);
+            let new = new_chat_button(&queried_controls)
+                .ok_or_else(|| failure("新規チャットのボタンが見つかりません"))?;
+            desktop.press_node(new).await?;
+        }
+        desktop.sidebar(false).await?;
+    } else if !snapshot_complete(&current) {
+        desktop.press_key("Command+n").await?;
+    } else {
+        return Err(failure("新規チャットのボタンが見つかりません"));
+    }
+    desktop.wait_for_new_chat().await?;
+    Ok(())
+}
+
+async fn ensure_task_mode(desktop: &Desktop<'_>) -> CoreResult<()> {
+    let (attempts, interval) = if cfg!(test) {
+        (3, Duration::from_millis(20))
+    } else {
+        (12, Duration::from_millis(250))
+    };
+    let mut assign_idx = None;
+    for attempt in 0..attempts {
+        let state = desktop.snapshot().await?;
+        let controls = nodes(&state);
+        if folder_button(&controls).is_some() {
+            return Ok(());
+        }
+        if let Some(assign) = button(&controls, "chat-input-mode-assign") {
+            if has_state(assign, "selected") {
+                return Ok(());
+            }
+            assign_idx = Some(index(assign)?);
+            break;
+        }
+        if attempt + 1 < attempts {
+            sleep(interval).await;
+        }
+    }
+    let assign_idx =
+        assign_idx.ok_or_else(|| failure("Gemini の Task モード切替ボタンが見つかりません"))?;
+    desktop.press(assign_idx).await?;
+    desktop
+        .wait_for(|controls| {
+            button(controls, "chat-input-mode-assign")
+                .is_some_and(|node| has_state(node, "selected"))
+                || folder_button(controls).is_some()
+        })
+        .await?;
+    Ok(())
+}
+
+fn folder_button<'a>(controls: &[&'a Value]) -> Option<&'a Value> {
+    controls.iter().copied().find(|node| {
+        node["role"] == "AXButton"
+            && has_state(node, "enabled")
+            && node["description"]
+                .as_str()
+                .is_some_and(|d| matches!(d.trim(), "フォルダ" | "Folder"))
+    })
+}
+
+fn clear_folder_button<'a>(controls: &[&'a Value]) -> Option<&'a Value> {
+    controls.iter().copied().find(|node| {
+        node["role"] == "AXButton"
+            && has_state(node, "enabled")
+            && node["description"]
+                .as_str()
+                .is_some_and(|d| matches!(d.trim(), "削除" | "Remove" | "Clear"))
+    })
+}
+
+fn normalize_folder_candidates(folder: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let canonical = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    out.push(canonical.to_string_lossy().into_owned());
+    let raw = folder.to_string_lossy().into_owned();
+    if !out.contains(&raw) {
+        out.push(raw);
+    }
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let home_canon = home.canonicalize().unwrap_or(home);
+        if let Ok(rel) = canonical.strip_prefix(&home_canon) {
+            let tilde = format!("~/{}", rel.to_string_lossy());
+            if !out.contains(&tilde) {
+                out.push(tilde);
+            }
+        }
+    }
+    out
+}
+
+async fn select_folder(desktop: &Desktop<'_>, folder: &Path, auto_approve: bool) -> CoreResult<()> {
+    let state = desktop.snapshot().await?;
+    let controls = nodes(&state);
+    if let Some(clear) = clear_folder_button(&controls) {
+        desktop.press_node(clear).await?;
+        let _ = desktop
+            .wait_for(|controls| folder_button(controls).is_some())
+            .await;
+    }
+    let mut menu_state = None;
+    for attempt in 0..2 {
+        let state = desktop.snapshot().await?;
+        let controls = nodes(&state);
+        let btn = folder_button(&controls)
+            .ok_or_else(|| failure("Task モードのフォルダ選択ボタンが見つかりません"))?;
+        if attempt == 0
+            && !cfg!(test)
+            && let Some(win_id) = desktop.window
+        {
+            let btn_idx = index(btn)?.to_string();
+            let _ = run_cua_cli(
+                desktop.bin,
+                &[
+                    "--activate",
+                    "click",
+                    "--app",
+                    APP,
+                    "--window",
+                    &win_id.to_string(),
+                    "--element",
+                    &btn_idx,
+                    "--strategy",
+                    "auto",
+                ],
+            )
+            .await;
+        } else {
+            let _ = desktop.press_node(btn).await;
+        }
+        for _ in 0..6 {
+            sleep(Duration::from_millis(250)).await;
+            let state = desktop.snapshot().await?;
+            if nodes(&state).iter().any(|node| node["role"] == "AXMenu") {
+                menu_state = Some(state);
+                break;
+            }
+        }
+        if menu_state.is_some() {
+            break;
+        }
+    }
+    let menu_state =
+        menu_state.ok_or_else(|| failure("Task モードのフォルダメニューが開きません"))?;
+    let menu_nodes = nodes(&menu_state);
+    let candidates = normalize_folder_candidates(folder);
+    if let Some(recent) = menu_nodes.iter().copied().find(|node| {
+        node["role"] == "AXMenuItem"
+            && node["value"]
+                .as_str()
+                .is_some_and(|val| candidates.iter().any(|c| c == val))
+    }) {
+        desktop.press_node(recent).await?;
+    } else {
+        let add_item = menu_nodes
+            .iter()
+            .copied()
+            .find(|node| {
+                node["role"] == "AXMenuItem"
+                    && (node["identifier"] == "performAction"
+                        || node["title"].as_str().is_some_and(|t| {
+                            t.contains("新しいフォルダを追加") || t.contains("Add")
+                        }))
+            })
+            .ok_or_else(|| failure("フォルダ追加メニューが見つかりません"))?;
+        desktop.press_node(add_item).await?;
+        pick_folder_in_open_panel(desktop, folder).await?;
+    }
+
+    for _ in 0..16 {
+        if auto_approve {
+            let _ = auto_approve_if_present(desktop).await?;
+        }
+        let state = desktop.snapshot().await?;
+        if clear_folder_button(&nodes(&state)).is_some() {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    Err(failure(
+        "Task モードで指定フォルダを割り当てできませんでした",
+    ))
+}
+
+async fn choose_task_model(desktop: &Desktop<'_>, model: &str, effort: &str) -> CoreResult<()> {
+    if cfg!(test) {
+        return desktop.choose_model(model, effort).await;
+    }
+    let state = desktop.snapshot().await?;
+    let controls = nodes(&state);
+    let Some(selector) = button(&controls, "tab_stop_model_selector") else {
+        return Ok(());
+    };
+    let _ = desktop.press_node(selector).await;
+    sleep(Duration::from_millis(300)).await;
+    let after = desktop.snapshot().await?;
+    if nodes(&after).iter().any(|node| node["role"] == "AXPopover") {
+        let _ = desktop.choose_model(model, effort).await;
+    }
+    Ok(())
+}
+
+async fn pick_folder_in_open_panel(desktop: &Desktop<'_>, folder: &Path) -> CoreResult<()> {
+    let main_id = desktop.window;
+    let mut open_win_id = None;
+    for _ in 0..10 {
+        if let Ok(ws) = list_windows(desktop.bin).await
+            && let Some(win) = ws.iter().find(|w| {
+                w["isOnScreen"] == true
+                    && (w["title"] == "開く"
+                        || w["title"] == "Open"
+                        || main_id.is_some_and(|id| {
+                            w["id"].as_u64() != Some(id)
+                                && w["bounds"]["width"].as_f64().is_some_and(|x| x > 600.0)
+                        }))
+            })
+        {
+            open_win_id = win["id"].as_u64();
+            break;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    let open_id = open_win_id.ok_or_else(|| failure("フォルダ選択ダイアログが開きません"))?;
+
+    let result = pick_folder_in_open_panel_inner(desktop, main_id, open_id, folder).await;
+    if result.is_err() {
+        dismiss_open_panel_if_present(desktop.bin).await;
+    }
+    result
+}
+
+async fn pick_folder_in_open_panel_inner(
+    desktop: &Desktop<'_>,
+    main_id: Option<u64>,
+    open_id: u64,
+    folder: &Path,
+) -> CoreResult<()> {
+    let open_id_str = open_id.to_string();
+    let mut go_win_id = None;
+    for _ in 0..3 {
+        run_cua_cli(
+            desktop.bin,
+            &[
+                "--activate",
+                "press-key",
+                "--app",
+                APP,
+                "--window",
+                &open_id_str,
+                "--key",
+                "Command+Shift+g",
+            ],
+        )
+        .await?;
+        for _ in 0..6 {
+            sleep(Duration::from_millis(200)).await;
+            if let Ok(ws) = list_windows(desktop.bin).await
+                && let Some(win) = ws.iter().find(|w| {
+                    w["isOnScreen"] == true
+                        && w["id"].as_u64() != Some(open_id)
+                        && main_id.is_none_or(|id| w["id"].as_u64() != Some(id))
+                        && w["bounds"]["width"]
+                            .as_f64()
+                            .is_some_and(|width| (300.0..=550.0).contains(&width))
+                })
+            {
+                go_win_id = win["id"].as_u64();
+                break;
+            }
+        }
+        if go_win_id.is_some() {
+            break;
+        }
+    }
+    let go_id = go_win_id.ok_or_else(|| failure("フォルダへ移動ダイアログが開きません"))?;
+    let go_id_str = go_id.to_string();
+    let target = folder.to_string_lossy().into_owned();
+    run_cua_cli(
+        desktop.bin,
+        &[
+            "--activate",
+            "press-key",
+            "--app",
+            APP,
+            "--window",
+            &go_id_str,
+            "--key",
+            "Command+a",
+        ],
+    )
+    .await?;
+    run_cua_cli(
+        desktop.bin,
+        &[
+            "--activate",
+            "paste",
+            "--app",
+            APP,
+            "--window",
+            &go_id_str,
+            "--text",
+            &target,
+        ],
+    )
+    .await?;
+    sleep(Duration::from_millis(300)).await;
+    run_cua_cli(
+        desktop.bin,
+        &[
+            "--activate",
+            "press-key",
+            "--app",
+            APP,
+            "--window",
+            &go_id_str,
+            "--key",
+            "Return",
+        ],
+    )
+    .await?;
+    sleep(Duration::from_millis(600)).await;
+
+    let open_desktop = Desktop {
+        bin: desktop.bin,
+        window: Some(open_id),
+    };
+    let panel_state = open_desktop
+        .call(
+            "getAppState",
+            json!({"includeScreenshot":false, "disableDiff":true, "limit":6000}),
+        )
+        .await?;
+    let panel_nodes = nodes(&panel_state);
+    let ok_btn = button(&panel_nodes, "OKButton")
+        .ok_or_else(|| failure("フォルダを選択ボタンが見つかりません"))?;
+    open_desktop.press_node(ok_btn).await?;
+    sleep(Duration::from_millis(600)).await;
+    Ok(())
+}
+
+async fn dismiss_open_panel_if_present(bin: &Path) -> bool {
+    let Ok(ws) = list_windows(bin).await else {
+        return false;
+    };
+    let mut dismissed = false;
+    for win in ws.iter().filter(|w| {
+        w["isOnScreen"] == true
+            && matches!(w["title"].as_str(), Some("開く" | "Open"))
+            && w["id"].as_u64().is_some()
+    }) {
+        let Some(id) = win["id"].as_u64() else {
+            continue;
+        };
+        let panel = Desktop {
+            bin,
+            window: Some(id),
+        };
+        if let Ok(state) = panel
+            .call(
+                "getAppState",
+                json!({"includeScreenshot": false, "disableDiff": true, "limit": 600}),
+            )
+            .await
+            && let Some(cancel) = button(&nodes(&state), "CancelButton")
+        {
+            let _ = panel.press_node(cancel).await;
+            dismissed = true;
+            sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        let _ = run_cua_cli(
+            bin,
+            &[
+                "--activate",
+                "press-key",
+                "--app",
+                APP,
+                "--window",
+                &id.to_string(),
+                "--key",
+                "Escape",
+            ],
+        )
+        .await;
+        dismissed = true;
+        sleep(Duration::from_millis(250)).await;
+    }
+    dismissed
+}
+
+async fn list_windows(bin: &Path) -> CoreResult<Vec<Value>> {
+    let output = timeout(
+        Duration::from_secs(5),
+        Command::new(bin)
+            .kill_on_drop(true)
+            .args(["windows", "--app", APP, "--json"])
+            .output(),
+    )
+    .await
+    .map_err(|_| failure("SwiftCUA windows が応答しません"))?
+    .map_err(|_| failure("SwiftCUA windows を実行できません"))?;
+    if !output.status.success() {
+        return Err(failure("SwiftCUA windows が失敗しました"));
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| failure("SwiftCUA windows の応答を読み取れません"))?;
+    Ok(parsed["windows"].as_array().cloned().unwrap_or_default())
+}
+
+async fn run_cua_cli(bin: &Path, args: &[&str]) -> CoreResult<()> {
+    let output = timeout(
+        Duration::from_secs(8),
+        Command::new(bin).kill_on_drop(true).args(args).output(),
+    )
+    .await
+    .map_err(|_| failure("SwiftCUA が応答しません"))?
+    .map_err(|_| failure("SwiftCUA を実行できません"))?;
+    if !output.status.success() {
+        return Err(failure("SwiftCUA の操作が失敗しました"));
+    }
+    Ok(())
+}
+
+async fn enter_task_prompt(
+    desktop: &Desktop<'_>,
+    prompt: &str,
+    mcp_github: bool,
+) -> CoreResult<()> {
+    let field = empty_composer(desktop).await?;
+    if !mcp_github {
+        desktop
+            .action("setValue", json!({"elementIndex": field, "value": prompt}))
+            .await?;
+        return confirm_draft(desktop, prompt).await;
+    }
+
+    let body = prompt
+        .trim_start()
+        .strip_prefix("@GitHub MCP Server")
+        .unwrap_or(prompt)
+        .trim_start();
+    desktop
+        .action(
+            "setValue",
+            json!({"elementIndex": field, "value": "@GitHub"}),
+        )
+        .await?;
+
+    let mut connector = None;
+    for _ in 0..8 {
+        sleep(Duration::from_millis(250)).await;
+        let state = desktop.snapshot().await?;
+        let controls = nodes(&state);
+        if let Some(btn) = controls.iter().copied().find(|node| {
+            node["role"] == "AXButton"
+                && has_state(node, "enabled")
+                && node["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("GitHub MCP Server"))
+        }) {
+            connector = Some(index(btn)?);
+            break;
+        }
+    }
+
+    if let Some(btn_idx) = connector {
+        if !cfg!(test)
+            && let Some(win_id) = desktop.window
+        {
+            let btn_idx_str = btn_idx.to_string();
+            let _ = run_cua_cli(
+                desktop.bin,
+                &[
+                    "--activate",
+                    "click",
+                    "--app",
+                    APP,
+                    "--window",
+                    &win_id.to_string(),
+                    "--element",
+                    &btn_idx_str,
+                    "--strategy",
+                    "auto",
+                ],
+            )
+            .await;
+        } else {
+            desktop.press(btn_idx).await?;
+        }
+        for attempt in 0..6 {
+            sleep(Duration::from_millis(200)).await;
+            let state = desktop.snapshot().await?;
+            let controls = nodes(&state);
+            if !controls.iter().any(|node| node["role"] == "AXPopover") {
+                break;
+            }
+            if attempt == 2
+                && let Some(btn) = controls.iter().copied().find(|node| {
+                    node["role"] == "AXButton"
+                        && has_state(node, "enabled")
+                        && node["description"]
+                            .as_str()
+                            .is_some_and(|d| d.contains("GitHub MCP Server"))
+                })
+            {
+                let _ = desktop.press_node(btn).await;
+            }
+        }
+        if !body.is_empty() {
+            let suffix = format!(" {body}");
+            let pasted = if !cfg!(test)
+                && let Some(win_id) = desktop.window
+            {
+                run_cua_cli(
+                    desktop.bin,
+                    &[
+                        "--activate",
+                        "paste",
+                        "--app",
+                        APP,
+                        "--window",
+                        &win_id.to_string(),
+                        "--text",
+                        &suffix,
+                    ],
+                )
+                .await
+                .is_ok()
+            } else {
+                false
+            };
+            if !pasted
+                && desktop
+                    .action("typeText", json!({"text": suffix}))
+                    .await
+                    .is_err()
+            {
+                let state = desktop.snapshot().await?;
+                if let Some(area) = composer(&state) {
+                    let current = area["value"].as_str().unwrap_or_default();
+                    let next = format!("{current}{suffix}");
+                    desktop
+                        .action(
+                            "setValue",
+                            json!({"elementIndex": index(area)?, "value": next}),
+                        )
+                        .await?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Fallback when popover is unavailable (e.g. non-connector environment)
+    desktop
+        .action("setValue", json!({"elementIndex": field, "value": prompt}))
+        .await?;
+    confirm_draft(desktop, prompt).await
+}
+
+async fn confirm_draft(desktop: &Desktop<'_>, prompt: &str) -> CoreResult<()> {
+    for _ in 0..4 {
+        let state = desktop.snapshot_query(Some("AXTextArea")).await?;
+        if composer(&state).is_some_and(|field| field["value"].as_str() == Some(prompt)) {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    Err(failure("入力した本文を確認できません"))
+}
+
+fn approve_sheet_button<'a>(controls: &[&'a Value]) -> Option<&'a Value> {
+    controls.iter().copied().find(|node| {
+        node["role"] == "AXButton"
+            && node["identifier"] == "action-button-1"
+            && has_state(node, "enabled")
+            && node["description"].as_str().is_some_and(|d| {
+                matches!(
+                    d.trim(),
+                    "許可" | "OK" | "Allow" | "Approve" | "続行" | "Continue"
+                )
+            })
+    })
+}
+
+pub(super) async fn auto_approve_if_present(desktop: &Desktop<'_>) -> CoreResult<bool> {
+    let state = desktop.snapshot().await?;
+    let controls = nodes(&state);
+    if let Some(sheet_ok) = approve_sheet_button(&controls) {
+        desktop.press_node(sheet_ok).await?;
+        sleep(Duration::from_millis(400)).await;
+        return Ok(true);
+    }
+
+    if let Some(inline_approve) = controls.iter().copied().find(|node| {
+        node["role"] == "AXButton"
+            && has_state(node, "enabled")
+            && !node["identifier"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("sidebar"))
+            && [node["description"].as_str(), node["title"].as_str()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .any(|label| {
+                    matches!(
+                        label,
+                        "許可"
+                            | "承認"
+                            | "Allow"
+                            | "Approve"
+                            | "実行を許可"
+                            | "一度だけ許可"
+                            | "常に許可"
+                    )
+                })
+    }) {
+        desktop.press_node(inline_approve).await?;
+        sleep(Duration::from_millis(400)).await;
+        return Ok(true);
+    }
+    Ok(false)
+}

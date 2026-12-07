@@ -353,7 +353,7 @@ async fn usage_route_aggregates_local_sources_and_revalidates_on_refresh() {
         .await
         .unwrap();
     for (ordinal, provider, model) in [
-        (1, ProviderId::Antigravity, "gemini-neon"),
+        (1, ProviderId::Unknown("unknown".into()), "legacy-model"),
         (2, ProviderId::OpenCode, "local/example"),
         (3, ProviderId::Claude, "claude-opus"),
     ] {
@@ -406,7 +406,13 @@ async fn usage_route_aggregates_local_sources_and_revalidates_on_refresh() {
     assert_eq!(first["totals"]["requests"], 3);
     assert_eq!(first["totals"]["sessions"], 2);
     assert_eq!(first["providers"][0]["provider"], "claude");
-    assert_eq!(first["providers"][2]["provider"], "open-code");
+    assert!(
+        first["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["provider"] == "open-code")
+    );
     assert_eq!(first["models"][0]["model"], "claude-opus");
     assert_eq!(first["buckets"].as_array().unwrap().len(), 7);
     assert!(
@@ -584,4 +590,242 @@ async fn codex_thread_context_comes_from_session_file_not_stored_turn_totals() {
     assert_eq!(context["used_tokens"], 25_284);
     assert_eq!(context["context_window"], 258_400);
     assert_eq!(context["compaction"]["recommended"], false);
+}
+
+#[test]
+fn corrupt_jsonl_negative_and_overflow_tokens_do_not_drop_or_overflow() {
+    let input = concat!(
+        "{not valid json\n",
+        "{\"timestamp\":\"2026-01-02T11:30:00Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet\",\"usage\":{\"input_tokens\":-42,\"output_tokens\":10,\"cache_read_input_tokens\":99999999999999999999999999}}}\n",
+        "{\"timestamp\":\"2026-01-02T11:31:00Z\",\"message\":{\"id\":\"m2\",\"model\":\"claude-sonnet\",\"usage\":{\"input_tokens\":18446744073709551615,\"output_tokens\":5}}}\n",
+    );
+    let samples = parse_transcript(input.as_bytes(), ProviderId::Claude).unwrap();
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0].tokens.input_tokens, 0);
+    assert_eq!(samples[0].tokens.output_tokens, 10);
+    assert_eq!(samples[0].tokens.cache_read_tokens, 0);
+    assert_eq!(samples[1].tokens.total(), u64::MAX);
+}
+
+#[tokio::test]
+async fn usage_singleflight_coalesces_concurrent_scans_and_serves_distinct_windows() {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration as StdDuration,
+    };
+
+    let cache = Arc::new(Mutex::new(super::UsageScanCache::default()));
+    let scan_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    let leader = {
+        let cache = Arc::clone(&cache);
+        let scan_calls = Arc::clone(&scan_calls);
+        let release_rx = Arc::clone(&release_rx);
+        tokio::spawn(async move {
+            super::UsageScanCache::report_singleflight_with(&cache, 7, 0, true, move |_| {
+                scan_calls.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(StdDuration::from_secs(5));
+                let mut updated_files = HashMap::new();
+                let p = PathBuf::from("fixture.jsonl");
+                updated_files.insert(
+                    p.clone(),
+                    CachedFile {
+                        modified: None,
+                        len: 1,
+                        provider: ProviderId::Claude,
+                        samples: parse_transcript(CLAUDE.as_bytes(), ProviderId::Claude).unwrap(),
+                    },
+                );
+                let mut seen = HashSet::new();
+                seen.insert(p);
+                Ok(super::cache::ScanOutput {
+                    seen,
+                    updated_files,
+                    scanned_at: "2026-01-02T12:30:00Z".parse().unwrap(),
+                    runs: Vec::new(),
+                })
+            })
+            .await
+        })
+    };
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx.recv_timeout(StdDuration::from_secs(5)).unwrap();
+    })
+    .await
+    .unwrap();
+
+    let mut followers = Vec::new();
+    for (days, refresh) in [(1, false), (7, true), (30, false), (1, true), (90, false)] {
+        let cache = Arc::clone(&cache);
+        let scan_calls = Arc::clone(&scan_calls);
+        followers.push(tokio::spawn(async move {
+            super::UsageScanCache::report_singleflight_with(&cache, days, 0, refresh, move |_| {
+                scan_calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("follower must reuse in-flight scan");
+            })
+            .await
+        }));
+    }
+    tokio::task::yield_now().await;
+    let _ = release_tx.send(());
+
+    let leader_res = tokio::time::timeout(StdDuration::from_secs(5), leader)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(leader_res.window.days, 7);
+    assert_eq!(leader_res.totals.total_tokens, 155);
+
+    let expected_days = [1, 7, 30, 1, 90];
+    for (handle, days) in followers.into_iter().zip(expected_days) {
+        let res = tokio::time::timeout(StdDuration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.window.days, days);
+        assert_eq!(res.totals.total_tokens, 155);
+    }
+    assert_eq!(scan_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn usage_singleflight_releases_waiters_on_scan_error_and_cancellation() {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration as StdDuration,
+    };
+
+    let cache = Arc::new(Mutex::new(super::UsageScanCache::default()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    let leader = {
+        let cache = Arc::clone(&cache);
+        let release_rx = Arc::clone(&release_rx);
+        tokio::spawn(async move {
+            super::UsageScanCache::report_singleflight_with(&cache, 7, 0, true, move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(StdDuration::from_secs(5));
+                Err(t3_core::CoreError::Internal("boom scan".into()))
+            })
+            .await
+        })
+    };
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx.recv_timeout(StdDuration::from_secs(5)).unwrap();
+    })
+    .await
+    .unwrap();
+
+    let follower = {
+        let cache = Arc::clone(&cache);
+        tokio::spawn(async move {
+            super::UsageScanCache::report_singleflight_with(&cache, 7, 0, false, |_| {
+                unreachable!("waiter should join in-flight error")
+            })
+            .await
+        })
+    };
+    tokio::task::yield_now().await;
+    let _ = release_tx.send(());
+
+    assert!(leader.await.unwrap().is_err());
+    let follower_res = tokio::time::timeout(StdDuration::from_secs(5), follower)
+        .await
+        .expect("follower must not deadlock when leader fails")
+        .unwrap();
+    assert!(follower_res.is_err());
+
+    // After failure, a subsequent leader can cancel and still release its waiter cleanly.
+    let (cancel_entered_tx, cancel_entered_rx) = std::sync::mpsc::channel();
+    let (cancel_release_tx, cancel_release_rx) = std::sync::mpsc::channel();
+    let cancel_release_rx = Arc::new(Mutex::new(cancel_release_rx));
+    let cancelled_leader = {
+        let cache = Arc::clone(&cache);
+        let cancel_release_rx = Arc::clone(&cancel_release_rx);
+        tokio::spawn(async move {
+            super::UsageScanCache::report_singleflight_with(&cache, 7, 0, true, move |_| {
+                let _ = cancel_entered_tx.send(());
+                let _ = cancel_release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(StdDuration::from_secs(5));
+                Ok(super::cache::ScanOutput {
+                    seen: HashSet::new(),
+                    updated_files: HashMap::new(),
+                    scanned_at: Utc::now(),
+                    runs: Vec::new(),
+                })
+            })
+            .await
+        })
+    };
+    tokio::task::spawn_blocking(move || {
+        cancel_entered_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let waiter = {
+        let cache = Arc::clone(&cache);
+        tokio::spawn(async move {
+            super::UsageScanCache::report_singleflight_with(&cache, 7, 0, false, |_| {
+                unreachable!("waiter should join in-flight scan")
+            })
+            .await
+        })
+    };
+    tokio::task::yield_now().await;
+    cancelled_leader.abort();
+    let _ = cancelled_leader.await;
+    let _ = cancel_release_tx.send(());
+
+    let waiter_res = tokio::time::timeout(StdDuration::from_secs(5), waiter)
+        .await
+        .expect("waiter must not deadlock when leader is cancelled")
+        .unwrap();
+    assert!(waiter_res.is_err());
+
+    // Cache recovers on the next scan.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let recovered =
+        super::UsageScanCache::report_singleflight_with(&cache, 7, 0, true, move |_| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(super::cache::ScanOutput {
+                seen: HashSet::new(),
+                updated_files: HashMap::new(),
+                scanned_at: Utc::now(),
+                runs: Vec::new(),
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recovered.window.days, 7);
 }

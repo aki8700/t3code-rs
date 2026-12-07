@@ -1,15 +1,12 @@
 use std::fs;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{TimeZone, Utc};
 use serde_json::json;
-use t3_core::ProviderId;
 use uuid::Uuid;
 
 use super::{
-    LimitSource, LimitStatus, ProviderUsageLimits, UsageLimitsCache, UsageLimitsResponse,
-    decode_go_keyring_secret, iso, parse_antigravity_summary_windows, parse_claude_usage_response,
-    parse_codex_rate_limits_response, read_codex_session_log_limits, sort_antigravity_windows,
+    LimitSource, LimitStatus, parse_claude_usage_response, parse_codex_rate_limits_response,
+    read_codex_session_log_limits,
 };
 
 #[test]
@@ -93,86 +90,6 @@ fn parses_codex_app_server_rate_limits_and_reset_credits() {
 }
 
 #[test]
-fn parses_antigravity_summary_buckets_with_untouched_reset_and_sort_order() {
-    let requested_at = Utc.with_ymd_and_hms(2026, 11, 25, 6, 0, 0).unwrap();
-    let raw = json!({
-        "groups": [
-            {
-                "displayName": "Claude and GPT models",
-                "buckets": [
-                    {
-                        "bucketId": "3p-weekly",
-                        "window": "weekly",
-                        "remainingFraction": 1.0,
-                        "resetTime": "2026-12-02T06:00:05Z"
-                    },
-                    {
-                        "bucketId": "3p-5h",
-                        "window": "5h",
-                        "remainingFraction": 1.0,
-                        "resetTime": "2026-11-25T11:00:02Z"
-                    }
-                ]
-            },
-            {
-                "displayName": "Gemini Models",
-                "buckets": [
-                    {
-                        "bucketId": "gemini-weekly",
-                        "window": "weekly",
-                        "remainingFraction": 0.8,
-                        "description": "Used some weekly limit",
-                        "resetTime": "2026-12-01T08:28:09Z"
-                    },
-                    {
-                        "bucketId": "gemini-5h",
-                        "window": "5h",
-                        "remainingFraction": 0.58,
-                        "description": "Used some 5h limit",
-                        "resetTime": "2026-11-25T08:00:23Z"
-                    }
-                ]
-            }
-        ]
-    });
-    let mut windows = parse_antigravity_summary_windows(&raw, requested_at);
-    sort_antigravity_windows(&mut windows);
-    assert_eq!(windows.len(), 4);
-    assert_eq!(windows[0].id, "gemini-5h");
-    assert_eq!(windows[0].label, "Gemini · 5-hour");
-    assert_eq!(windows[0].remaining_percent, 58.0);
-    assert_eq!(
-        windows[0].resets_at.as_deref(),
-        Some("2026-11-25T08:00:23Z")
-    );
-    assert_eq!(windows[1].id, "gemini-weekly");
-    assert_eq!(windows[1].label, "Gemini · Weekly");
-    assert_eq!(windows[1].remaining_percent, 80.0);
-    assert_eq!(windows[2].id, "3p-5h");
-    assert_eq!(windows[2].label, "Claude & GPT (shared) · 5-hour");
-    assert_eq!(windows[2].remaining_percent, 100.0);
-    assert_eq!(windows[2].resets_at, None);
-    assert_eq!(windows[3].id, "3p-weekly");
-    assert_eq!(windows[3].label, "Claude & GPT (shared) · Weekly");
-    assert_eq!(windows[3].resets_at, None);
-}
-
-#[test]
-fn decodes_go_keyring_base64_and_hex_secrets() {
-    let plain = r#"{"token":{"access_token":"abc"}}"#;
-    let b64 = format!("go-keyring-base64:{}", BASE64.encode(plain));
-    assert_eq!(decode_go_keyring_secret(&b64).as_deref(), Some(plain));
-    let hex: String = plain
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let encoded = format!("go-keyring-encoded:{hex}");
-    assert_eq!(decode_go_keyring_secret(&encoded).as_deref(), Some(plain));
-    assert_eq!(decode_go_keyring_secret(plain).as_deref(), Some(plain));
-}
-
-#[test]
 fn falls_back_to_codex_session_jsonl_rate_limits() {
     let dir = std::env::temp_dir().join(format!("t3-limits-test-{}", Uuid::new_v4()));
     let sess = dir.join(".codex/sessions/2026/11/25");
@@ -223,31 +140,201 @@ fn falls_back_to_codex_session_jsonl_rate_limits() {
 }
 
 #[test]
-fn runtime_limit_overlays_unsupported_provider() {
-    let cache = UsageLimitsCache::default();
-    cache.record_runtime_limit(
-        ProviderId::Antigravity,
-        Some(120),
-        "Rate limited by Antigravity",
-    );
-    let resp = UsageLimitsResponse {
-        checked_at: iso(Utc::now()),
-        providers: vec![ProviderUsageLimits {
-            provider: "antigravity".into(),
-            label: "Antigravity".into(),
+fn runtime_limit_overlays_active_entries() {
+    let cache = super::UsageLimitsCache::default();
+    let base = super::UsageLimitsResponse {
+        checked_at: "2026-11-25T06:00:00Z".into(),
+        providers: vec![super::ProviderUsageLimits {
+            provider: "claude".into(),
+            label: "Claude Code".into(),
             plan: None,
-            status: LimitStatus::Unsupported,
+            status: LimitStatus::Unavailable,
             source: LimitSource::None,
-            checked_at: iso(Utc::now()),
-            message: Some("unsupported".into()),
+            checked_at: "2026-11-25T06:00:00Z".into(),
+            message: None,
             reset_credits: None,
             windows: Vec::new(),
         }],
     };
-    let merged = cache.overlay_runtime(resp);
-    assert_eq!(merged.providers[0].status, LimitStatus::Ok);
-    assert_eq!(merged.providers[0].source, LimitSource::Runtime);
-    assert_eq!(merged.providers[0].windows.len(), 1);
-    assert_eq!(merged.providers[0].windows[0].remaining_percent, 0.0);
-    assert!(merged.providers[0].windows[0].resets_at.is_some());
+    cache.record_runtime_limit(t3_core::ProviderId::Claude, Some(600), "429 rate limited");
+    let overlaid = cache.overlay_runtime(base);
+    assert_eq!(overlaid.providers[0].status, LimitStatus::Ok);
+    assert_eq!(overlaid.providers[0].source, LimitSource::Runtime);
+    assert_eq!(overlaid.providers[0].windows.len(), 1);
+}
+
+#[tokio::test]
+async fn limits_singleflight_coalesces_concurrent_fetches() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration as StdDuration,
+    };
+    use tokio::sync::Notify;
+
+    let cache = Arc::new(super::UsageLimitsCache::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let leader = {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&calls);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            cache
+                .fetch_with(true, || async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(super::UsageLimitsResponse {
+                        checked_at: "2026-12-03T04:00:00Z".into(),
+                        providers: Vec::new(),
+                    })
+                })
+                .await
+        })
+    };
+
+    entered.notified().await;
+
+    let mut followers = Vec::new();
+    for refresh in [false, true, false, true, false] {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&calls);
+        followers.push(tokio::spawn(async move {
+            cache
+                .fetch_with(refresh, || async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("follower must reuse in-flight limits fetch");
+                })
+                .await
+        }));
+    }
+    tokio::task::yield_now().await;
+    release.notify_waiters();
+
+    let leader_res = tokio::time::timeout(StdDuration::from_secs(5), leader)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(leader_res.checked_at, "2026-12-03T04:00:00Z");
+
+    for handle in followers {
+        let res = tokio::time::timeout(StdDuration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.checked_at, "2026-12-03T04:00:00Z");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn limits_singleflight_releases_waiters_on_error_and_cancellation() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration as StdDuration,
+    };
+    use tokio::sync::Notify;
+
+    let cache = Arc::new(super::UsageLimitsCache::default());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let err_leader = {
+        let cache = Arc::clone(&cache);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            cache
+                .fetch_with(true, || async {
+                    entered.notify_one();
+                    release.notified().await;
+                    Err(t3_core::CoreError::Provider("probe failed".into()))
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    let err_follower = {
+        let cache = Arc::clone(&cache);
+        tokio::spawn(async move {
+            cache
+                .fetch_with(false, || async {
+                    unreachable!("waiter should join in-flight error")
+                })
+                .await
+        })
+    };
+    tokio::task::yield_now().await;
+    release.notify_waiters();
+
+    assert!(err_leader.await.unwrap().is_err());
+    let follower_res = tokio::time::timeout(StdDuration::from_secs(5), err_follower)
+        .await
+        .expect("follower must not deadlock on probe error")
+        .unwrap();
+    assert!(follower_res.is_err());
+
+    // Cancellation: aborting leader unblocks waiters and clears inflight state.
+    let cancel_entered = Arc::new(Notify::new());
+    let cancel_leader = {
+        let cache = Arc::clone(&cache);
+        let cancel_entered = Arc::clone(&cancel_entered);
+        tokio::spawn(async move {
+            cache
+                .fetch_with(true, || async {
+                    cancel_entered.notify_one();
+                    std::future::pending::<Result<super::UsageLimitsResponse, t3_core::CoreError>>()
+                        .await
+                })
+                .await
+        })
+    };
+    cancel_entered.notified().await;
+
+    let cancel_waiter = {
+        let cache = Arc::clone(&cache);
+        tokio::spawn(async move {
+            cache
+                .fetch_with(false, || async {
+                    unreachable!("waiter should join in-flight fetch")
+                })
+                .await
+        })
+    };
+    tokio::task::yield_now().await;
+    cancel_leader.abort();
+    let _ = cancel_leader.await;
+
+    let waiter_res = tokio::time::timeout(StdDuration::from_secs(5), cancel_waiter)
+        .await
+        .expect("waiter must not deadlock when leader is cancelled")
+        .unwrap();
+    assert!(waiter_res.is_err());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let recovered = cache
+        .fetch_with(true, || async move {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(super::UsageLimitsResponse {
+                checked_at: "2026-12-03T04:01:00Z".into(),
+                providers: Vec::new(),
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recovered.checked_at, "2026-12-03T04:01:00Z");
 }

@@ -79,6 +79,140 @@ async fn seed(store: &SqliteStore, title: &str) -> Run {
         .unwrap()
 }
 
+#[tokio::test]
+async fn legacy_provider_survives_thread_handoff_and_swarm_resaves() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let project = store
+        .create_project("Workspace".into(), "/work/project".into())
+        .await
+        .unwrap();
+    let original = store
+        .create_thread(thread(project.id, "Legacy"))
+        .await
+        .unwrap();
+    let raw_selection = r#"{"provider":"antigravity","model":"legacy-model"}"#;
+    store
+        .with_writer({
+            let id = original.id.to_string();
+            move |connection| {
+                connection
+                    .execute(
+                        "UPDATE threads SET model_selection = ?2 WHERE id = ?1",
+                        rusqlite::params![id, raw_selection],
+                    )
+                    .map_err(storage_error)?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let loaded = store.get_thread(original.id).await.unwrap();
+    assert_eq!(loaded.model_selection.provider, ProviderId::Antigravity);
+    assert_eq!(loaded.model_selection.provider.as_str(), "antigravity");
+    store
+        .update_thread_model(original.id, loaded.model_selection.clone())
+        .await
+        .unwrap();
+    let legacy_run = store
+        .create_run(run(original.id, 1, ProviderId::Antigravity))
+        .await
+        .unwrap();
+    store
+        .finish_run(
+            legacy_run.id,
+            FinishRunOutcome {
+                status: RunStatus::Completed,
+                provider_session_id: None,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                reasoning_tokens: None,
+                duration_ms: 1,
+                error_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fork = store
+        .create_thread(Thread {
+            id: Uuid::new_v4(),
+            parent_thread_id: Some(original.id),
+            relationship: Some("fork".into()),
+            title: "Fork".into(),
+            ..loaded.clone()
+        })
+        .await
+        .unwrap();
+    let handoff = store
+        .record_handoff(ContextHandoff {
+            id: Uuid::new_v4(),
+            source_thread_id: original.id,
+            target_thread_id: fork.id,
+            from_model: loaded.model_selection.clone(),
+            to_model: fork.model_selection.clone(),
+            summary: "handoff".into(),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(handoff.from_model.provider.as_str(), "antigravity");
+
+    store.ensure_swarm_board(loaded.clone()).await.unwrap();
+    let board = store
+        .get_swarm_board_by_thread(original.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(board.members[0].provider.as_str(), "antigravity");
+    store
+        .upsert_swarm_member(board.members[0].clone())
+        .await
+        .unwrap();
+
+    store
+        .with_reader(move |connection| {
+            let values: Vec<String> = [
+                "SELECT json_extract(model_selection, '$.provider') FROM threads WHERE id = ?1",
+                "SELECT json_extract(from_model, '$.provider') FROM context_handoffs WHERE id = ?1",
+                "SELECT provider FROM swarm_members WHERE board_id = ?1 AND name = 'coordinator'",
+                "SELECT provider FROM runs WHERE id = ?1",
+            ]
+            .into_iter()
+            .map(|sql| {
+                connection
+                    .query_row(
+                        sql,
+                        [if sql.contains("context_handoffs") {
+                            handoff.id.to_string()
+                        } else if sql.contains("swarm_members") {
+                            board.board_id.to_string()
+                        } else if sql.contains("runs") {
+                            legacy_run.id.to_string()
+                        } else {
+                            original.id.to_string()
+                        }],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)
+            })
+            .collect::<CoreResult<_>>()?;
+            assert_eq!(
+                values,
+                vec![
+                    "antigravity",
+                    "antigravity",
+                    r#""antigravity""#,
+                    r#""antigravity""#
+                ]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 fn item(run: &Run, payload: Value) -> NewTurnItem {
     NewTurnItem {
         thread_id: run.thread_id,
@@ -278,15 +412,15 @@ async fn project_metadata_migrates_and_updates() {
         .unwrap();
     assert_eq!(updated.title, "Updated title");
     assert_eq!(updated.default_model, Some(ModelSelection::default()));
-    assert_eq!(updated.instructions.as_deref(), Some("cargo test"));
+    assert_eq!(updated.instructions.as_deref(), Some("  cargo test  "));
     assert_eq!(updated.verify_command, None);
     let listed = store.list_projects().await.unwrap();
-    assert_eq!(listed[0].instructions.as_deref(), Some("cargo test"));
+    assert_eq!(listed[0].instructions.as_deref(), Some("  cargo test  "));
     drop(store);
 
     let reopened = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
     let persisted = reopened.get_project(id).await.unwrap();
-    assert_eq!(persisted.instructions.as_deref(), Some("cargo test"));
+    assert_eq!(persisted.instructions.as_deref(), Some("  cargo test  "));
 }
 
 #[tokio::test]
@@ -378,15 +512,17 @@ async fn entity_lifecycle_and_cascade() {
     store
         .finish_run(
             run.id,
-            RunStatus::Completed,
-            Some("continued".into()),
-            Some(13),
-            Some(21),
-            Some(4),
-            Some(6),
-            Some(3),
-            40,
-            None,
+            FinishRunOutcome {
+                status: RunStatus::Completed,
+                provider_session_id: Some("continued".into()),
+                input_tokens: Some(13),
+                output_tokens: Some(21),
+                cache_read_tokens: Some(4),
+                cache_creation_tokens: Some(6),
+                reasoning_tokens: Some(3),
+                duration_ms: 40,
+                error_message: None,
+            },
         )
         .await
         .unwrap();
@@ -745,30 +881,34 @@ async fn finished_runs_keep_session_and_error() {
     store
         .finish_run(
             succeeded.id,
-            RunStatus::Completed,
-            None,
-            Some(80),
-            Some(15),
-            Some(8),
-            Some(2),
-            Some(3),
-            100,
-            None,
+            FinishRunOutcome {
+                status: RunStatus::Completed,
+                provider_session_id: None,
+                input_tokens: Some(80),
+                output_tokens: Some(15),
+                cache_read_tokens: Some(8),
+                cache_creation_tokens: Some(2),
+                reasoning_tokens: Some(3),
+                duration_ms: 100,
+                error_message: None,
+            },
         )
         .await
         .unwrap();
     store
         .finish_run(
             failed.id,
-            RunStatus::Failed,
-            None,
-            Some(7),
-            None,
-            Some(1),
-            None,
-            Some(1),
-            300,
-            Some("failure".into()),
+            FinishRunOutcome {
+                status: RunStatus::Failed,
+                provider_session_id: None,
+                input_tokens: Some(7),
+                output_tokens: None,
+                cache_read_tokens: Some(1),
+                cache_creation_tokens: None,
+                reasoning_tokens: Some(1),
+                duration_ms: 300,
+                error_message: Some("failure".into()),
+            },
         )
         .await
         .unwrap();
@@ -837,7 +977,7 @@ async fn file_pragmas_and_reopen() {
         for (pragma, value) in [
             ("query_only", 1),
             ("busy_timeout", 5000),
-            ("cache_size", -8000),
+            ("cache_size", -32000),
             ("temp_store", 2),
         ] {
             let actual: i64 = reader
@@ -1441,4 +1581,404 @@ fn every_added_column_in_projects_and_runs_has_a_migration_and_matches_fresh_sch
             "upgraded table `{table}` schema diverged from fresh schema.sql"
         );
     }
+}
+
+#[tokio::test]
+async fn open_for_gc_handles_paths_with_spaces_and_unicode_without_panicking() {
+    let root = std::env::temp_dir().join(format!("t3-gc-{}", Uuid::new_v4()));
+    let nested = root.join("gc dir 日本語");
+    std::fs::create_dir_all(&nested).unwrap();
+    let db_path = nested.join("state.db");
+    let store = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
+    store
+        .create_project("GC Path".into(), nested.clone())
+        .await
+        .unwrap();
+    drop(store);
+
+    let gc_store = SqliteStore::open_for_gc(&db_path, StorageConfig::default(), false).unwrap();
+    let report = gc_store
+        .gc_storage(&nested.join("attachments"), false)
+        .await
+        .unwrap();
+    assert!(!report.applied);
+    assert_eq!(report.orphan_blobs_count, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn immediate_tx_rolls_back_and_normalizes_storage_errors() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let project_id = Uuid::new_v4();
+    let err = store
+        .with_writer(move |connection| {
+            immediate_tx(connection, |tx| {
+                tx.execute(
+                    "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
+                     VALUES (?1, 'Rolled Back', '/tmp/rollback', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    [project_id.to_string()],
+                )
+                .map_err(storage_error)?;
+                tx.execute("INSERT INTO nonexistent_table (id) VALUES (1)", [])
+                    .map_err(storage_error)?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)),
+        "unexpected error: {err:?}"
+    );
+    assert!(store.list_projects().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn memory_recall_ranks_updates_and_forgets_active_entries() {
+    use t3_core::{MemoryEntry, MemoryKind};
+
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let old = Utc::now() - chrono::TimeDelta::days(14);
+    let memory = |kind, key: &str, content: &str| MemoryEntry {
+        id: Uuid::new_v4(),
+        scope: "project".into(),
+        kind,
+        mem_key: key.into(),
+        content: content.into(),
+        confidence: 0.8,
+        access_count: 0,
+        last_accessed_at: old,
+        created_at: old,
+        superseded_by: None,
+    };
+    let superseded = memory(MemoryKind::Note, "key", "古い記録");
+    let core = memory(MemoryKind::Core, "key", "現在の記録");
+    let daily = memory(MemoryKind::Daily, "journal", "現在の記録 100%");
+    store.save_memory(superseded.clone()).await.unwrap();
+    store.save_memory(core.clone()).await.unwrap();
+    store.save_memory(daily.clone()).await.unwrap();
+    let mut other = memory(MemoryKind::Note, "key", "古い記録");
+    other.scope = "other".into();
+    store.save_memory(other).await.unwrap();
+
+    assert!(
+        store
+            .recall_memories("project".into(), "古い記録".into(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let hits = store
+        .recall_memories("project".into(), "現在の".into(), 2)
+        .await
+        .unwrap();
+    assert_eq!(hits[0].entry.id, core.id);
+    assert_eq!(hits[0].score, 0.8);
+    assert_eq!(hits[1].entry.id, daily.id);
+    assert!((hits[1].score - 0.2).abs() < 0.0001);
+    assert_eq!(hits[1].entry.access_count, 1);
+    assert!(hits[1].entry.last_accessed_at > old);
+
+    let hits = store
+        .recall_memories("project".into(), "%".into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry.id, daily.id);
+    assert_eq!(hits[0].entry.access_count, 2);
+    assert!(hits[0].score > 0.8);
+
+    assert!(store.forget_memory(core.id).await.unwrap());
+    store
+        .with_writer(|db| db.execute_batch("VACUUM").map_err(storage_error))
+        .await
+        .unwrap();
+    let hits = store
+        .recall_memories("project".into(), "現在の".into(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry.id, daily.id);
+    assert!(store.forget_memory(daily.id).await.unwrap());
+    assert!(
+        store
+            .recall_memories("project".into(), "現在の".into(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn canvas_enforces_limits_and_gc_preserves_shared_content() {
+    use t3_core::CanvasFrame;
+
+    let dir = TempDir::new();
+    let db = dir.0.join("canvas.sqlite");
+    let attachments = dir.0.join("attachments");
+    let cfg = StorageConfig::default();
+    let store = SqliteStore::open(&db, cfg.clone()).unwrap();
+    let thread_id = seed(&store, "Canvas").await.thread_id;
+    let mut frame = CanvasFrame {
+        thread_id,
+        frame_id: "0".into(),
+        revision: 0,
+        title: "Frame".into(),
+        mime_type: "application/octet-stream".into(),
+        blob_hash: String::new(),
+        x: 0.0,
+        y: 0.0,
+        w: 100.0,
+        h: 100.0,
+        updated_at: Utc::now(),
+    };
+    let content = vec![0, 255, 17];
+    let first = store
+        .put_canvas_frame(frame.clone(), content.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.revision, 1);
+    for index in 1..MAX_CANVAS_FRAMES_PER_THREAD {
+        frame.frame_id = index.to_string();
+        let saved = store
+            .put_canvas_frame(frame.clone(), content.clone())
+            .await
+            .unwrap();
+        assert_eq!(saved.blob_hash, first.blob_hash);
+    }
+    frame.frame_id = "overflow".into();
+    assert!(matches!(
+        store.put_canvas_frame(frame.clone(), vec![]).await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .put_canvas_frame(first.clone(), vec![0; MAX_CANVAS_FRAME_BYTES + 1])
+            .await,
+        Err(CoreError::InvalidArgument(_))
+    ));
+    let new_content = vec![1; MAX_CANVAS_FRAME_BYTES];
+    let updated = store
+        .put_canvas_frame(first, new_content.clone())
+        .await
+        .unwrap();
+    assert_eq!(updated.revision, 2);
+    assert_eq!(
+        store.list_canvas_frames(thread_id).await.unwrap().len(),
+        MAX_CANVAS_FRAMES_PER_THREAD
+    );
+    drop(store);
+
+    let gc = SqliteStore::open_for_gc(&db, cfg.clone(), true).unwrap();
+    assert_eq!(
+        gc.gc_storage(&attachments, true)
+            .await
+            .unwrap()
+            .orphan_blobs_count,
+        0
+    );
+    drop(gc);
+    let store = SqliteStore::open(&db, cfg).unwrap();
+    assert_eq!(
+        store
+            .get_canvas_frame_content(thread_id, "1".into())
+            .await
+            .unwrap(),
+        Some(content)
+    );
+    assert_eq!(
+        store
+            .get_canvas_frame_content(thread_id, "0".into())
+            .await
+            .unwrap(),
+        Some(new_content)
+    );
+    assert!(
+        store
+            .delete_canvas_frame(thread_id, "0".into())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .gc_storage(&attachments, true)
+            .await
+            .unwrap()
+            .orphan_blobs_count,
+        1
+    );
+    assert_eq!(
+        store
+            .get_canvas_frame_content(thread_id, "0".into())
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn notification_dedupe_and_cursor_preserve_first_write() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let mut item = t3_core::NotificationItem {
+        seq: 0,
+        dedupe_key: "one".into(),
+        kind: "completed".into(),
+        thread_id: Some(Uuid::new_v4()),
+        title: "title".into(),
+        body: "original".into(),
+        created_at: Utc::now(),
+    };
+    let first = store
+        .record_notification(item.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    item.body = "retry".into();
+    assert!(
+        store
+            .record_notification(item.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    item.dedupe_key = "two".into();
+    let second = store.record_notification(item).await.unwrap().unwrap();
+    assert!(second.seq > first.seq);
+    assert_eq!(
+        store.list_notifications(0, 1).await.unwrap(),
+        vec![first.clone()]
+    );
+    assert_eq!(
+        store.list_notifications(first.seq, 10).await.unwrap(),
+        vec![second]
+    );
+}
+
+#[tokio::test]
+async fn provider_holds_keep_longest_deadline_and_purge_expired_rows() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let now = Utc::now();
+    let provider_hold = t3_core::PersistedProviderHold {
+        provider: ProviderId::Mock,
+        model: None,
+        until: now + chrono::TimeDelta::minutes(10),
+        reason: "original".into(),
+        failure_class: "quota".into(),
+        updated_at: now,
+    };
+    store
+        .upsert_provider_hold(provider_hold.clone())
+        .await
+        .unwrap();
+    let shorter = t3_core::PersistedProviderHold {
+        until: now + chrono::TimeDelta::minutes(1),
+        reason: "shorter".into(),
+        ..provider_hold.clone()
+    };
+    store.upsert_provider_hold(shorter.clone()).await.unwrap();
+    let model_hold = t3_core::PersistedProviderHold {
+        model: Some("model".into()),
+        ..shorter
+    };
+    store
+        .upsert_provider_hold(model_hold.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_active_provider_holds(now).await.unwrap(),
+        vec![provider_hold.clone(), model_hold.clone()]
+    );
+    assert_eq!(
+        store
+            .list_active_provider_holds(model_hold.until)
+            .await
+            .unwrap(),
+        vec![provider_hold]
+    );
+    assert!(
+        !store
+            .delete_provider_hold(ProviderId::Mock, model_hold.model)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .delete_provider_hold(ProviderId::Mock, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .list_active_provider_holds(now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn gemini_web_session_persists_and_updates_across_reload() {
+    let dir = TempDir::new();
+    let db_path = dir.0.join("state.sqlite");
+    let store = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
+    let project = store
+        .create_project("Web".into(), dir.0.clone())
+        .await
+        .unwrap();
+    let mut thread = thread(project.id, "Gemini Web");
+    thread.model_selection = ModelSelection {
+        provider: ProviderId::GeminiWeb,
+        model: "auto".into(),
+        effort: None,
+        agent: None,
+    };
+    store.create_thread(thread.clone()).await.unwrap();
+
+    assert!(store.gemini_web_session(thread.id).await.unwrap().is_none());
+
+    let initial = GeminiWebSession {
+        thread_id: thread.id,
+        conversation_url: "https://gemini.google.com/app/conv_111".into(),
+        conversation_id: "conv_111".into(),
+        model: "auto".into(),
+        task_space_id: Some(7),
+        page_label: Some("p1".into()),
+        last_model_turns: 1,
+        executed_tool_ids: vec!["tool_a".into()],
+    };
+    store
+        .upsert_gemini_web_session(initial.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.gemini_web_session(thread.id).await.unwrap(),
+        Some(initial)
+    );
+
+    drop(store);
+    let reopened = SqliteStore::open(&db_path, StorageConfig::default()).unwrap();
+    let reloaded = reopened
+        .gemini_web_session(thread.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reloaded.conversation_url,
+        "https://gemini.google.com/app/conv_111"
+    );
+    assert_eq!(reloaded.executed_tool_ids, vec!["tool_a".to_string()]);
+
+    let updated = GeminiWebSession {
+        last_model_turns: 2,
+        executed_tool_ids: vec!["tool_a".into(), "tool_b".into()],
+        ..reloaded
+    };
+    reopened
+        .upsert_gemini_web_session(updated.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.gemini_web_session(thread.id).await.unwrap(),
+        Some(updated)
+    );
 }

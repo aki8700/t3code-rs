@@ -2,15 +2,17 @@ mod execute;
 mod locks;
 mod queue;
 mod quota_resume;
+mod settle;
 mod start;
 mod state;
 mod stream;
+mod workspace_data;
 use crate::auth::{ActiveMcpToken, McpTokens, RunMcpToken};
-use crate::provider_hold::{ProviderHold, ProviderHolds, limited_until, model_scoped};
+use crate::provider_hold::{ProviderHold, ProviderHolds, limit_model, limited_until};
 use crate::swarm::{SwarmTurn, is_swarm_command};
 use chrono::Utc;
 use locks::KeyedLocks;
-pub(crate) use locks::ThreadGuard;
+pub(crate) use locks::{BoardGuard, ThreadGuard};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -35,6 +37,16 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct RunCoordinator(pub(crate) Arc<Coordinator>);
 
+/// The token columns of one `runs` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RunTokens {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_creation: Option<u64>,
+    pub reasoning: Option<u64>,
+}
+
 pub(crate) struct Coordinator {
     pub(crate) cfg: ServerConfig,
     pub(crate) settings: crate::settings::SettingsStore,
@@ -56,6 +68,9 @@ pub(crate) struct Coordinator {
     tokens: McpTokens,
     limits: Arc<crate::limits::UsageLimitsCache>,
     pub(crate) holds: ProviderHolds,
+    hold_updates: Mutex<()>,
+    pub(crate) secrets: SecretMasker,
+    latency: StdMutex<t3_providers::latency::LatencyTracker>,
     quota_timers: quota_resume::Timers,
     user_runs: StdMutex<HashSet<Uuid>>,
     queued_tickets: StdMutex<HashMap<Uuid, watch::Sender<bool>>>,
@@ -83,7 +98,7 @@ impl ThreadStatusDeduper {
     }
 }
 
-const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
+pub(crate) const MAX_LIVE_CONTEXT_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LiveContextUsage {
@@ -124,7 +139,16 @@ pub(crate) struct ActiveRun {
     pub(crate) wake_depth: u8,
     pub(crate) runtime_mode: RuntimeMode,
     pub(crate) interaction_mode: InteractionMode,
+    compacting: Arc<AtomicBool>,
     pending: HashMap<Uuid, PendingRequest>,
+}
+
+pub(super) struct AutoCompactPlan {
+    pub(super) route: crate::compact::CompactionRoute,
+    pub(super) session_id: String,
+    pub(super) utilization_pct: f64,
+    pub(super) used_tokens: u64,
+    pub(super) context_window: u64,
 }
 
 #[derive(Default, Deserialize)]
@@ -167,6 +191,7 @@ pub struct MonitorSnapshot {
 }
 
 struct Outcome {
+    first_token_since: Option<Instant>,
     provider: ProviderId,
     model: String,
     session: Option<String>,
@@ -229,6 +254,14 @@ impl RunCoordinator {
                 store.clone(),
             )));
         }
+        if cfg.enabled_providers.contains(&ProviderId::GeminiWeb)
+            || (cfg.computer_use_enabled && cfg.resolved_ego_browser_bin().is_some())
+        {
+            providers.register(Arc::new(crate::gemini_web::Driver::new(
+                &cfg,
+                store.clone(),
+            )));
+        }
         Self(Arc::new(Coordinator {
             git: GitManager::new(cfg.worktrees_dir()),
             providers,
@@ -239,6 +272,14 @@ impl RunCoordinator {
             tokens,
             limits,
             holds: ProviderHolds::default(),
+            hold_updates: Mutex::default(),
+            secrets: std::env::var_os("T3_SECRETS_FILE").map_or_else(SecretMasker::new, |path| {
+                SecretMasker::from_env_file(path).unwrap_or_else(|error| {
+                    tracing::warn!(kind = ?error.kind(), "Could not load configured secrets file");
+                    SecretMasker::new()
+                })
+            }),
+            latency: StdMutex::default(),
             quota_timers: Default::default(),
             user_runs: StdMutex::default(),
             queued_tickets: StdMutex::default(),
@@ -290,7 +331,41 @@ impl RunCoordinator {
     }
 
     pub async fn rollback_run(&self, thread_id: Uuid, run_id: Uuid) -> CoreResult<()> {
+        self.rollback_run_paths(thread_id, run_id, &[]).await
+    }
+
+    pub(crate) async fn rollback_run_paths(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+        paths: &[String],
+    ) -> CoreResult<()> {
         let _thread = self.lock_thread(thread_id).await;
+        let (workspace, pre_tree) = self.rollback_target(thread_id, run_id).await?;
+        if paths.is_empty() {
+            GitManager::restore_tree(&workspace, &pre_tree).await
+        } else {
+            GitManager::restore_tree_paths(&workspace, &pre_tree, paths)
+                .await
+                .map(|_| ())
+        }
+    }
+
+    pub(crate) async fn rollback_preview(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+    ) -> CoreResult<Vec<t3_git::RestorePreviewEntry>> {
+        let _thread = self.lock_thread(thread_id).await;
+        let (workspace, pre_tree) = self.rollback_target(thread_id, run_id).await?;
+        GitManager::preview_restore_tree(&workspace, &pre_tree, None).await
+    }
+
+    async fn rollback_target(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+    ) -> CoreResult<(std::path::PathBuf, String)> {
         if self.active().contains_key(&thread_id) {
             return Err(CoreError::InvalidArgument(
                 "cannot rollback while thread has an active run".into(),
@@ -307,7 +382,7 @@ impl RunCoordinator {
             .await?
             .ok_or_else(|| CoreError::NotFound("run checkpoint".into()))?;
         let workspace = self.workspace(&thread).await?;
-        GitManager::restore_tree(&workspace, &pre_tree).await
+        Ok((workspace, pre_tree))
     }
 }
 
@@ -348,13 +423,27 @@ struct RunningTurn {
     verify_dead_ends: Vec<VerifyDeadEnd>,
     fallback_attempts: u8,
     mcp_token: Option<RunMcpToken>,
+    harness_kind: HarnessKind,
     swarm: Option<SwarmTurn>,
-    started_at: chrono::DateTime<Utc>,
     workspace_dir: std::path::PathBuf,
     verify_command: Option<String>,
+    compacting: Arc<AtomicBool>,
+    pre_turn_compact: Option<AutoCompactPlan>,
 }
 
-fn redact_and_tail(text: &str, max_chars: usize) -> String {
+pub(super) fn should_inject_mcp(
+    driver_supports_mcp: bool,
+    harness_kind: HarnessKind,
+    is_swarm: bool,
+) -> bool {
+    driver_supports_mcp && (harness_kind != HarnessKind::Freehand || is_swarm)
+}
+
+pub(super) fn should_run_verify_loop(harness_kind: HarnessKind) -> bool {
+    harness_kind != HarnessKind::Freehand
+}
+
+fn redact_secrets(text: &str) -> String {
     let cred_scrubbed = crate::threads::redact_credentials(text);
     let mut cleaned = Vec::new();
     for line in cred_scrubbed.lines() {
@@ -377,7 +466,12 @@ fn redact_and_tail(text: &str, max_chars: usize) -> String {
         }
         cleaned.push(out_tokens.join(" "));
     }
-    let joined = cleaned.join("\n");
+    cleaned.join("\n")
+}
+
+#[cfg(test)]
+fn redact_and_tail(text: &str, max_chars: usize) -> String {
+    let joined = redact_secrets(text);
     let count = joined.chars().count();
     if count <= max_chars {
         joined
@@ -479,8 +573,16 @@ mod output_tail_tests {
         .expect("verify shell should run");
         let tail = redact_and_tail(&out.stdout, 4_000);
         let summary = crate::verify::summarize_failure("verify", Some(1), false, &tail);
-        let prompt =
-            crate::verify::build_fix_prompt("verify", Some(1), false, &summary, &tail, 1, 3, &[]);
+        let prompt = crate::verify::build_fix_prompt(&crate::verify::FixPromptContext {
+            command: "verify",
+            exit_code: Some(1),
+            timed_out: false,
+            summary: &summary,
+            redacted_tail: &tail,
+            next_attempt: 1,
+            max_attempts: 3,
+            dead_ends: &[],
+        });
 
         assert!(prompt.contains("VERIFY_FINAL_LINE_MARKER"));
         assert!(summary.contains("VERIFY_FINAL_LINE_MARKER"));
@@ -502,5 +604,17 @@ mod output_tail_tests {
         assert!(deduper.should_emit(t1, ThreadStatus::Idle));
         assert!(!deduper.should_emit(t1, ThreadStatus::Idle));
         assert!(deduper.should_emit(t1, ThreadStatus::Running));
+    }
+
+    #[test]
+    fn freehand_skips_mcp_on_non_swarm_and_skips_verify_loop() {
+        assert!(!should_inject_mcp(true, HarnessKind::Freehand, false));
+        assert!(should_inject_mcp(true, HarnessKind::Freehand, true));
+        assert!(should_inject_mcp(true, HarnessKind::Standard, false));
+        assert!(should_inject_mcp(true, HarnessKind::Standard, true));
+        assert!(!should_inject_mcp(false, HarnessKind::Standard, true));
+
+        assert!(!should_run_verify_loop(HarnessKind::Freehand));
+        assert!(should_run_verify_loop(HarnessKind::Standard));
     }
 }

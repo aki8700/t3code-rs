@@ -9,7 +9,9 @@ use axum::{
 };
 use futures_util::{Sink, SinkExt, StreamExt};
 use std::collections::{HashSet, VecDeque};
-use t3_core::{AuthIdentity, TELEMETRY_ENABLED, WsClientMessage, WsServerMessage};
+use t3_core::{
+    AuthIdentity, SequencedWsServerMessage, TELEMETRY_ENABLED, WsClientMessage, WsServerMessage,
+};
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
@@ -20,11 +22,10 @@ pub(crate) fn serialize_with_seq(
     message: &WsServerMessage,
     seq: u64,
 ) -> serde_json::Result<String> {
-    let mut value = serde_json::to_value(message)?;
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("seq".to_owned(), serde_json::Value::from(seq));
-    }
-    serde_json::to_string(&value)
+    serde_json::to_string(&SequencedWsServerMessage {
+        message: message.clone(),
+        seq,
+    })
 }
 
 /// Three-lane bounded per-client outbound queue:
@@ -250,6 +251,7 @@ async fn send(
 #[cfg(test)]
 mod lane_queue_tests {
     use super::*;
+    use t3_core::{DeltaChannel, ShellStream};
 
     #[tokio::test]
     async fn pending_controls_survive_a_burst_larger_than_the_control_lane() {
@@ -284,13 +286,13 @@ mod lane_queue_tests {
                 0 => WsServerMessage::Delta {
                     thread_id,
                     run_id,
-                    channel: "assistant".into(),
+                    channel: DeltaChannel::Assistant,
                     text: i.to_string(),
                 },
                 1 => WsServerMessage::ShellOutput {
                     exec_id: run_id,
                     thread_id: Some(thread_id),
-                    stream: "stdout".into(),
+                    stream: ShellStream::Stdout,
                     chunk: i.to_string(),
                 },
                 _ => WsServerMessage::TurnItemAdded {
@@ -362,7 +364,7 @@ mod lane_queue_tests {
                     .push(WsServerMessage::Delta {
                         thread_id: Uuid::nil(),
                         run_id: Uuid::nil(),
-                        channel: "assistant".into(),
+                        channel: DeltaChannel::Assistant,
                         text: i.to_string(),
                     })
                     .is_none()

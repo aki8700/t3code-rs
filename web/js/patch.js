@@ -76,7 +76,7 @@ export function patchLines(patch, max = 3000, filePath = '') {
   let inHunk = !lines.some((l) => l.startsWith('@@'));
   const row = (cls, o, n, sign, text) => {
     const tx = h('span', { class: 'tx' });
-    if (lang) tx.innerHTML = highlightLine(text, lang);
+    if (lang) tx.innerHTML = highlightLine(text, lang); // check-web-allow: innerHTML (highlightLine() escapes every token)
     else tx.textContent = text;
     frag.append(h('div', { class: `dl ${cls}` },
       h('span', { class: 'ln', text: o }), h('span', { class: 'ln', text: n }), h('span', { class: 'sg', text: sign }), tx));

@@ -1,7 +1,7 @@
 {
   "name": "t3code-rs",
   "short_name": "t3code",
-  "description": "ゼロテレメトリのマルチプロバイダ AI コーディングエージェント UI（Claude / Codex / Antigravity / OpenCode）",
+  "description": "ゼロテレメトリのマルチプロバイダ AI コーディングエージェント UI（Claude / Codex / OpenCode）",
   "lang": "ja",
   "dir": "ltr",
   "id": "/",

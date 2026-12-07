@@ -167,9 +167,10 @@ export function limitsSummaryData(providers, now) {
   for (const p of providers || []) {
     const live = p.windows.filter((w) => !limitIsReset(w, now));
     if (!live.length) continue;
-    const least = Math.min(...live.map((w) => w.remaining));
-    exhausted ||= least <= 0;
-    parts.push(`${p.label} ${fmtLeft(least)}`);
+    const tightest = live.reduce((lowest, w) => w.remaining < lowest.remaining ? w : lowest);
+    const label = p.source === 'antigravity-cli' ? `${p.label} ${tightest.label}` : p.label;
+    exhausted ||= tightest.remaining <= 0;
+    parts.push(`${label} ${fmtLeft(tightest.remaining)}`);
   }
   return { text: parts.length ? `上限の残り: ${parts.join(' · ')}` : '', exhausted };
 }

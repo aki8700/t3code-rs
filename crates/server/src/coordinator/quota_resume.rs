@@ -1,7 +1,6 @@
 //! Resume a terminal quota-limited swarm turn, including after a daemon restart.
 use super::*;
 use chrono::{DateTime, Duration, Local, NaiveTime, TimeZone};
-use rusqlite::OptionalExtension;
 use tokio::sync::oneshot;
 
 pub(super) const CONTEXT_NOTICE: &str = "利用枠のリセット予定を記録しました";
@@ -13,7 +12,6 @@ pub(super) fn deadline(message: &str, ended: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<DateTime<Utc>> {
-    // Prefer the absolute timestamp appended by the driver or persisted at completion.
     for (offset, key) in message.rmatch_indices("reset_at") {
         let tail = &message[offset + key.len()..];
         let raw = tail
@@ -70,6 +68,46 @@ fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<Da
 }
 
 impl RunCoordinator {
+    async fn restore_provider_holds(&self) -> CoreResult<()> {
+        let releases = self.0.store.load_provider_hold_releases().await?;
+        for hold in self.0.store.list_active_provider_holds(Utc::now()).await? {
+            let provider = serde_json::to_string(&hold.provider)
+                .map_err(|error| CoreError::Storage(error.to_string()))?;
+            if releases
+                .get(&provider)
+                .is_some_and(|released_at| hold.updated_at <= *released_at)
+            {
+                continue;
+            }
+            self.hold_provider(ProviderHold {
+                provider: hold.provider,
+                model: hold.model,
+                until: hold.until,
+                reason: hold.reason,
+            });
+        }
+        let rows = self.0.store.list_rate_limited_runs().await?;
+        for (provider, model, error, ended) in rows {
+            let ended_at = DateTime::parse_from_rfc3339(&ended)
+                .map_err(|error| CoreError::Storage(error.to_string()))?
+                .with_timezone(&Utc);
+            if releases
+                .get(&provider)
+                .is_some_and(|released_at| ended_at <= *released_at)
+            {
+                continue;
+            }
+            let provider = serde_json::from_str(&provider)
+                .map_err(|error| CoreError::Storage(error.to_string()))?;
+            if let Some(hold) = restored_provider_hold(provider, model, error, ended_at)
+                && hold.until > Utc::now()
+            {
+                self.hold_provider(hold);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn quota_reset_time(
         &self,
         selection: &ModelSelection,
@@ -203,19 +241,10 @@ impl RunCoordinator {
         thread_id: Uuid,
         run_id: Uuid,
     ) -> CoreResult<ResumeContext> {
-        let ordinal: Option<i64> = self
-            .sql(move |db| {
-                db.query_row(
-                    "SELECT ordinal FROM turn_items WHERE run_id=?1 AND (kind=?2 OR (kind=?3 AND summary=?4))
-                     ORDER BY (kind=?3) DESC, ordinal LIMIT 1",
-                    [
-                        run_id.to_string(),
-                        json!(TurnItemKind::UserMessage).to_string(),
-                        json!(TurnItemKind::SystemNotice).to_string(), CONTEXT_NOTICE.into(),
-                    ],
-                    |row| row.get(0),
-                ).optional()
-            })
+        let ordinal = self
+            .0
+            .store
+            .quota_prompt_context_ordinal(run_id, CONTEXT_NOTICE)
             .await?;
         let Some(ordinal) = ordinal else {
             return Ok(ResumeContext::default());
@@ -233,32 +262,12 @@ impl RunCoordinator {
         }
     }
 
-    // Only the latest run may resume. Also repair missing notices for superseded turns
-    // on startup if shutdown interrupted their finalization after the durable quota notice.
     async fn limited_turns(&self, thread_id: Option<Uuid>) -> CoreResult<Vec<LimitedTurn>> {
-        let encoded: Vec<String> = self.sql(move |db| {
-            let mut query = db.prepare(
-                "SELECT json_object('thread_id', m.thread_id, 'role', m.role, 'name', m.name,
-                        'board_id', m.board_id, 'id', r.id, 'status', json(r.status),
-                        'ended', r.completed_at, 'error', coalesce(r.error_message, ''), 'prompt', r.prompt,
-                        'model_selection', json_object('provider', json(r.provider), 'model', r.model, 'effort', r.effort),
-                        'latest', r.id=latest.id)
-                 FROM swarm_members m JOIN threads t ON t.id=m.thread_id
-                 JOIN runs latest ON latest.id=(
-                     SELECT id FROM runs WHERE thread_id=m.thread_id ORDER BY ordinal DESC LIMIT 1)
-                 JOIN runs r ON r.thread_id=m.thread_id
-                 WHERE (?3 IS NULL OR m.thread_id=?3) AND t.archived=0 AND m.state<>'killed'
-                   AND r.completed_at IS NOT NULL
-                   AND (r.status=?1 OR (r.status=?2 AND r.error_message GLOB 'usage_limit:*'))
-                   AND (r.id=latest.id OR (?3 IS NULL AND NOT EXISTS (
-                       SELECT 1 FROM swarm_messages WHERE board_id=m.board_id AND sender='system' AND sender_run_id=r.id)
-                       AND EXISTS (SELECT 1 FROM turn_items WHERE run_id=r.id AND kind=?4 AND summary=?5)))"
-            )?;
-            query.query_map(rusqlite::params![
-                json!(RunStatus::RateLimited).to_string(), json!(RunStatus::Failed).to_string(),
-                thread_id.map(|id| id.to_string()), json!(TurnItemKind::SystemNotice).to_string(), CONTEXT_NOTICE
-            ], |row| row.get(0))?.collect()
-        }).await?;
+        let encoded = self
+            .0
+            .store
+            .list_limited_swarm_turns(thread_id, CONTEXT_NOTICE)
+            .await?;
         encoded
             .iter()
             .map(|text| {
@@ -268,8 +277,7 @@ impl RunCoordinator {
     }
 
     pub(crate) async fn restore_quota_resumes(&self, excluded: &HashSet<Uuid>) -> CoreResult<()> {
-        // Startup calls this before accepting requests. Every timer also rechecks the
-        // persisted run identity under the thread lock at dispatch.
+        self.restore_provider_holds().await?;
         for run in self.limited_turns(None).await? {
             let _guard = self.lock_thread(run.thread_id).await;
             let until = deadline(&run.error, run.ended);
@@ -299,31 +307,18 @@ impl RunCoordinator {
         until: DateTime<Utc>,
     ) -> CoreResult<()> {
         let signature = format!("worker {name} ended ({status:?}) without posting");
-        // Older t3d versions wrote the silent-worker notice without a sender_run_id.
         let present = self
-            .sql(move |db| {
-                db.query_row(
-                    "SELECT 1 FROM swarm_messages WHERE board_id=?1 AND sender='system'
-             AND (sender_run_id=?2 OR (sender_run_id IS NULL AND created_at>=?3 AND instr(text,?4)>0)) LIMIT 1",
-                    rusqlite::params![
-                        board_id.to_string(),
-                        run_id.to_string(),
-                        ended.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-                        signature
-                    ],
-                    |_| Ok(()),
-                )
-                .optional()
-            })
-            .await?
-            .is_some();
+            .0
+            .store
+            .has_quota_notice(board_id, run_id, ended, &signature)
+            .await?;
         if !present {
             self.0
                 .store
                 .append_swarm_message_with_run(
                     board_id,
                     "system".into(),
-                    format!("[system] {name} ended ({status:?}). 利用枠のリセット予定 {until}"),
+                    format!("[system] {name} run {run_id} ended ({status:?}). 利用枠のリセット予定 {until}"),
                     vec![],
                     Some(run_id),
                 )
@@ -331,6 +326,26 @@ impl RunCoordinator {
         }
         Ok(())
     }
+}
+
+fn restored_provider_hold(
+    provider: ProviderId,
+    model: String,
+    error: String,
+    ended: DateTime<Utc>,
+) -> Option<ProviderHold> {
+    let lower = error.to_ascii_lowercase();
+    if !lower.contains("limit") {
+        return None;
+    }
+    let until = deadline(&error, ended);
+    let model = crate::provider_hold::limit_model(&provider, &model, &error);
+    (until > ended).then_some(ProviderHold {
+        provider,
+        model,
+        until,
+        reason: error,
+    })
 }
 
 #[derive(Deserialize)]
@@ -360,6 +375,346 @@ struct ResumeContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("t3-quota-hold-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_restores_a_persisted_non_swarm_provider_hold() {
+        let dir = TempDir::new();
+        let config = ServerConfig {
+            data_dir: dir.0.join("server"),
+            enabled_providers: vec![ProviderId::Mock],
+            ..ServerConfig::default()
+        };
+        let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+        let project = state
+            .store
+            .create_project("quota restore".into(), dir.0.clone())
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let selection = ModelSelection {
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            ..ModelSelection::default()
+        };
+        let thread_id = Uuid::new_v4();
+        state
+            .store
+            .create_thread(Thread {
+                id: thread_id,
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "limited".into(),
+                model_selection: selection.clone(),
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                interaction_mode: InteractionMode::Plan,
+                status: ThreadStatus::RateLimited,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        t3_store::insert_test_rate_limited_run(
+            &state.config.db_path(),
+            run_id,
+            thread_id,
+            &ProviderId::Mock,
+            "mock",
+            "usage_limit: reset_at: 2030-11-30T01:00:00Z",
+            now,
+        )
+        .unwrap();
+
+        state
+            .coordinator
+            .restore_quota_resumes(&HashSet::new())
+            .await
+            .unwrap();
+        let (hold, _) = state
+            .coordinator
+            .0
+            .holds
+            .blocking(&selection, None)
+            .expect("startup restores the persisted provider hold");
+        assert_eq!(hold.provider, ProviderId::Mock);
+        assert_eq!(
+            hold.until,
+            "2030-11-30T01:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_release_survives_two_restarts_and_keeps_later_limits() {
+        async fn record_limit(
+            state: &crate::ServerState,
+            project_id: Uuid,
+            provider: ProviderId,
+            model: &str,
+        ) {
+            let now = Utc::now();
+            let thread_id = Uuid::new_v4();
+            state
+                .store
+                .create_thread(Thread {
+                    id: thread_id,
+                    project_id,
+                    parent_thread_id: None,
+                    relationship: None,
+                    title: format!("limited {model}"),
+                    model_selection: ModelSelection {
+                        provider: provider.clone(),
+                        model: model.into(),
+                        ..ModelSelection::default()
+                    },
+                    runtime_mode: RuntimeMode::AutoAcceptEdits,
+                    interaction_mode: InteractionMode::Plan,
+                    status: ThreadStatus::RateLimited,
+                    worktree_path: None,
+                    branch: None,
+                    provider_session_id: None,
+                    archived: false,
+                    pinned: false,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+            t3_store::insert_test_rate_limited_run(
+                &state.config.db_path(),
+                Uuid::new_v4(),
+                thread_id,
+                &provider,
+                model,
+                &format!("{model} limit: reset_at: 2030-11-30T01:00:00Z"),
+                now,
+            )
+            .unwrap();
+        }
+
+        fn selection(provider: ProviderId, model: &str) -> ModelSelection {
+            ModelSelection {
+                provider,
+                model: model.into(),
+                ..ModelSelection::default()
+            }
+        }
+
+        let dir = TempDir::new();
+        let config = ServerConfig {
+            data_dir: dir.0.join("server"),
+            enabled_providers: vec![ProviderId::Mock],
+            ..ServerConfig::default()
+        };
+        let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+        let project = state
+            .store
+            .create_project("release restore".into(), dir.0.clone())
+            .await
+            .unwrap();
+        record_limit(&state, project.id, ProviderId::Codex, "codex-haiku-model").await;
+        record_limit(&state, project.id, ProviderId::Claude, "claude-other-model").await;
+        record_limit(&state, project.id, ProviderId::Mock, "mock").await;
+        state.coordinator.restore_provider_holds().await.unwrap();
+        let queued_thread_id = Uuid::new_v4();
+        let queued_selection = selection(ProviderId::Mock, "mock");
+        let now = Utc::now();
+        state
+            .store
+            .create_thread(Thread {
+                id: queued_thread_id,
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "queued behind reset".into(),
+                model_selection: queued_selection,
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                interaction_mode: InteractionMode::Plan,
+                status: ThreadStatus::Idle,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        state.coordinator.set_pause_all(true).await.unwrap();
+        let queued_run_id = state
+            .coordinator
+            .send(
+                queued_thread_id,
+                Message {
+                    prompt: "run once after restart".into(),
+                    ..Message::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .list_queued_runs(queued_thread_id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the mock run remains queued while its hold and pause are active"
+        );
+        state
+            .coordinator
+            .release_provider_hold(ProviderId::Codex)
+            .await;
+        state
+            .coordinator
+            .release_provider_hold(ProviderId::Mock)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        record_limit(&state, project.id, ProviderId::Codex, "codex-opus-model").await;
+        drop(state);
+
+        for restart in 1..=2 {
+            let state = crate::ServerState::new(config.clone(), "http://127.0.0.1".into()).unwrap();
+            state.coordinator.restore_provider_holds().await.unwrap();
+            state.coordinator.resume_queued_runs().await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if state
+                        .store
+                        .list_runs(queued_thread_id)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|run| run.id == queued_run_id && run.status == RunStatus::Completed)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("released queued mock run starts promptly after restart");
+            let holds = &state.coordinator.0.holds;
+            assert!(
+                holds
+                    .blocking(&selection(ProviderId::Codex, "codex-haiku-model"), None)
+                    .is_none(),
+                "released Codex hold must stay cleared on restart {restart}"
+            );
+            for (provider, model) in [
+                (ProviderId::Codex, "codex-opus-model"),
+                (ProviderId::Claude, "claude-other-model"),
+            ] {
+                assert!(
+                    holds
+                        .blocking(&selection(provider.clone(), model), None)
+                        .is_some(),
+                    "unreleased/new hold {provider:?}/{model} must survive restart {restart}"
+                );
+            }
+            let runs = state.store.list_runs(queued_thread_id).await.unwrap();
+            assert_eq!(
+                runs.iter().filter(|run| run.id == queued_run_id).count(),
+                1,
+                "the queued mock run has one persisted start after restart {restart}"
+            );
+            assert_eq!(
+                runs.iter()
+                    .find(|run| run.id == queued_run_id)
+                    .unwrap()
+                    .status,
+                RunStatus::Completed,
+                "the queued mock run starts immediately after restart {restart}"
+            );
+            drop(state);
+        }
+
+        t3_store::drop_provider_hold_releases_table(&config.db_path()).unwrap();
+        let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+        let table_exists =
+            t3_store::has_provider_hold_releases_table(&state.config.db_path()).unwrap();
+        assert!(
+            table_exists,
+            "opening an existing pre-change database creates the release table"
+        );
+        drop(state);
+    }
+
+    #[test]
+    fn restored_provider_holds_keep_provider_and_model_scope_without_shortening() {
+        let ended = "2026-11-30T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let hold = restored_provider_hold(
+            ProviderId::Claude,
+            "claude-opus-5-5".into(),
+            "You've reached your Opus limit (reset_at: 2030-11-30T01:00:00Z)".into(),
+            ended,
+        )
+        .unwrap();
+        assert_eq!(hold.provider, ProviderId::Claude);
+        assert_eq!(hold.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            hold.until,
+            "2030-11-30T01:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+
+        let holds = ProviderHolds::default();
+        let mut later = hold.clone();
+        later.until = "2030-11-30T02:00:00Z".parse().unwrap();
+        assert!(holds.record(later.clone()));
+        assert!(!holds.record(hold));
+        let selection = ModelSelection {
+            provider: ProviderId::Claude,
+            model: "claude-opus-5-5".into(),
+            ..ModelSelection::default()
+        };
+        assert_eq!(
+            holds.blocking(&selection, None).unwrap().0.until,
+            later.until
+        );
+
+        let generic = restored_provider_hold(
+            ProviderId::Claude,
+            "claude-opus-5-5".into(),
+            "usage limit resets at 2030-11-30T01:00:00Z".into(),
+            ended,
+        )
+        .unwrap();
+        assert_eq!(generic.model, None);
+        assert!(
+            restored_provider_hold(
+                ProviderId::Claude,
+                "claude-opus-5-5".into(),
+                "ordinary failure".into(),
+                ended,
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn parses_resets_relative_to_the_original_local_failure_time() {
         let ended = DateTime::parse_from_rfc3339("2026-11-28T13:01:00+09:00").unwrap();

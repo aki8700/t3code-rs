@@ -76,9 +76,19 @@ pub(super) fn find_claude_session_file(home: &Path, session_id: &str) -> Option<
     None
 }
 
+pub(super) fn find_antigravity_session_file(home: &Path, session_id: &str) -> Option<PathBuf> {
+    let candidate = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(session_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::symlink_metadata(&candidate)
+        .is_ok_and(|m| m.is_file())
+        .then_some(candidate)
+}
+
 /// Whether the provider can resume `session_id` from `workspace`, judged from the session file
-/// the provider keeps on disk. Providers without a stable on-disk session layout (Antigravity,
-/// OpenCode, Mock) are assumed resumable.
+/// the provider keeps on disk. Providers without a stable on-disk session layout (OpenCode,
+/// Mock) are assumed resumable.
 pub(crate) fn provider_session_resumable(
     provider: ProviderId,
     home: Option<&Path>,
@@ -97,10 +107,12 @@ pub(crate) fn provider_session_resumable(
         ProviderId::Codex => find_codex_session_file(home, session_id).is_some_and(|path| {
             has_session_line(&path, |line| line.kind.as_deref() == Some("session_meta"))
         }),
-        ProviderId::Antigravity
-        | ProviderId::OpenCode
+        ProviderId::OpenCode
+        | ProviderId::Antigravity
         | ProviderId::GeminiApp
+        | ProviderId::GeminiWeb
         | ProviderId::Mock => true,
+        ProviderId::Unknown(_) => false,
     }
 }
 

@@ -77,22 +77,19 @@ pub(super) fn append_item(
     item: NewTurnItem,
     cfg: &StorageConfig,
 ) -> CoreResult<TurnItem> {
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(storage_error)?;
-    let saved = insert_item(
-        &transaction,
-        item,
-        cfg,
-        ItemPosition {
-            id: Uuid::new_v4(),
-            ordinal: None,
-            created_at: Utc::now(),
-        },
-        true,
-    )?;
-    transaction.commit().map_err(storage_error)?;
-    Ok(saved)
+    immediate_tx(connection, |transaction| {
+        insert_item(
+            transaction,
+            item,
+            cfg,
+            ItemPosition {
+                id: Uuid::new_v4(),
+                ordinal: None,
+                created_at: Utc::now(),
+            },
+            true,
+        )
+    })
 }
 
 pub(super) struct ItemPosition {
@@ -210,31 +207,39 @@ pub(super) fn store_item_blob(
     cfg: &StorageConfig,
 ) -> CoreResult<(Option<String>, Option<usize>)> {
     if raw_bytes > cfg.zstd_threshold_bytes {
-        let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-        // A matching blob may have been compressed with a previous configuration.
-        let stored_bytes = connection
-            .prepare_cached("SELECT compressed_bytes FROM blob_store WHERE hash = ?1")
-            .map_err(storage_error)?
-            .query_row([&hash], |row| row.get::<_, usize>(0))
-            .optional()
-            .map_err(storage_error)?;
-        let compressed_bytes = if let Some(stored_bytes) = stored_bytes {
-            stored_bytes
-        } else {
-            let data =
-                zstd::bulk::compress(text.as_bytes(), cfg.zstd_level).map_err(storage_error)?;
-            connection
-                .prepare_cached(
-                    "INSERT INTO blob_store (hash, raw_bytes, compressed_bytes, zstd_data)
-                 VALUES (?1, ?2, ?3, ?4)",
-                )
-                .map_err(storage_error)?
-                .execute(params![hash, text.len(), data.len(), data])
-                .map_err(storage_error)?;
-            data.len()
-        };
+        let (hash, compressed_bytes) = store_blob(connection, text.as_bytes(), cfg.zstd_level)?;
         Ok((Some(hash), Some(compressed_bytes)))
     } else {
         Ok((None, None))
     }
+}
+
+pub(super) fn store_blob(
+    connection: &Connection,
+    content: &[u8],
+    zstd_level: i32,
+) -> CoreResult<(String, usize)> {
+    let hash = blake3::hash(content).to_hex().to_string();
+    // A matching blob may have been compressed with a previous configuration.
+    let stored_bytes = connection
+        .prepare_cached("SELECT compressed_bytes FROM blob_store WHERE hash = ?1")
+        .map_err(storage_error)?
+        .query_row([&hash], |row| row.get::<_, usize>(0))
+        .optional()
+        .map_err(storage_error)?;
+    let compressed_bytes = if let Some(stored_bytes) = stored_bytes {
+        stored_bytes
+    } else {
+        let data = zstd::bulk::compress(content, zstd_level).map_err(storage_error)?;
+        connection
+            .prepare_cached(
+                "INSERT INTO blob_store (hash, raw_bytes, compressed_bytes, zstd_data)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(storage_error)?
+            .execute(params![hash, content.len(), data.len(), data])
+            .map_err(storage_error)?;
+        data.len()
+    };
+    Ok((hash, compressed_bytes))
 }

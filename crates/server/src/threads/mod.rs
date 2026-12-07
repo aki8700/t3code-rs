@@ -1,3 +1,5 @@
+mod context;
+mod git;
 mod handoff;
 mod orchestrator;
 mod worktree;
@@ -7,12 +9,8 @@ mod tests;
 
 pub(crate) use handoff::redact_credentials;
 
-use crate::{
-    coordinator::{Message, RunCoordinator, RunTicket, compact, text_value},
-    database::with_db,
-};
+use crate::coordinator::{Message, RunCoordinator, RunTicket, compact, text_value};
 use chrono::Utc;
-use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::json;
 use t3_core::*;
@@ -24,6 +22,7 @@ use uuid::Uuid;
 pub struct CreateThread {
     pub project_id: Uuid,
     pub title: String,
+    #[serde(default, deserialize_with = "deserialize_model_selection_input")]
     pub model_selection: Option<ModelSelection>,
     #[serde(default)]
     pub runtime_mode: RuntimeMode,
@@ -37,6 +36,7 @@ pub struct CreateThread {
 #[derive(Deserialize)]
 pub struct PatchThread {
     pub title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_model_selection_input")]
     pub model_selection: Option<ModelSelection>,
     #[serde(default)]
     pub runtime_mode: Option<RuntimeMode>,
@@ -44,6 +44,9 @@ pub struct PatchThread {
     pub interaction_mode: Option<InteractionMode>,
     pub archived: Option<bool>,
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub mcp_tool_profile: Option<McpToolProfile>,
+    pub computer_use_enabled: Option<bool>,
 }
 
 impl RunCoordinator {
@@ -80,19 +83,32 @@ impl RunCoordinator {
             store.archive_thread(id, archived).await?;
         }
         if let Some(pinned) = patch.pinned {
-            self.sql(move |db| {
-                db.execute(
-                    "UPDATE threads SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![
-                        id.to_string(),
-                        pinned,
-                        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
-                    ],
-                )
-            })
-            .await?;
+            store.set_thread_pinned(id, pinned).await?;
+        }
+        if patch.mcp_tool_profile.is_some() || patch.computer_use_enabled.is_some() {
+            self.set_thread_mcp_settings(id, patch.mcp_tool_profile, patch.computer_use_enabled)
+                .await?;
         }
         store.get_thread(id).await
+    }
+
+    pub(crate) async fn thread_mcp_settings(&self, id: Uuid) -> (McpToolProfile, bool) {
+        self.0.store.thread_mcp_settings(id).await
+    }
+
+    pub(crate) async fn set_thread_mcp_settings(
+        &self,
+        id: Uuid,
+        profile: Option<McpToolProfile>,
+        computer_use_enabled: Option<bool>,
+    ) -> CoreResult<()> {
+        let (current_profile, current_cua) = self.thread_mcp_settings(id).await;
+        let next_profile = profile.unwrap_or(current_profile);
+        let next_cua = computer_use_enabled.unwrap_or(current_cua);
+        self.0
+            .store
+            .set_thread_mcp_settings(id, next_profile, next_cua)
+            .await
     }
 
     pub(crate) async fn select_model(
@@ -109,15 +125,10 @@ impl RunCoordinator {
                 .update_thread_model(thread.id, model.clone())
                 .await;
         }
-        let id = thread.id.to_string();
-        let selection =
-            serde_json::to_string(model).map_err(|error| CoreError::Internal(error.to_string()))?;
-        self.sql(move |db| {
-            db.execute(
-                "UPDATE threads SET model_selection = ?2, provider_session_id = NULL, updated_at = ?3 WHERE id = ?1",
-                params![id, selection, Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)],
-            )
-        }).await?;
+        self.0
+            .store
+            .reset_thread_model_and_session(thread.id, model)
+            .await?;
         self.clear_live_context(thread.id).await;
         Ok(())
     }
@@ -335,7 +346,7 @@ impl RunCoordinator {
     }
 
     /// Compacts a Codex thread's own session instead of forking it. Other providers either
-    /// compact natively through `/compact` (Claude, Antigravity) or fall back to `fork_thread`.
+    /// compact natively through `/compact` (Claude) or fall back to `fork_thread`.
     pub async fn compact_thread(&self, id: Uuid) -> CoreResult<()> {
         let _guard = self.lock_thread(id).await;
         let thread = self.0.store.get_thread(id).await?;
@@ -369,14 +380,7 @@ impl RunCoordinator {
                 tracing::error!(%error, thread_id = %thread.id, "Could not clear queued thread bookkeeping");
             }
         }
-        let id = thread.id.to_string();
-        if let Err(error) = self
-            .sql(move |db| {
-                db.pragma_update(None, "foreign_keys", true)?;
-                db.execute("DELETE FROM threads WHERE id = ?1", [id])
-            })
-            .await
-        {
+        if let Err(error) = self.0.store.delete_thread(thread.id).await {
             tracing::error!(%error, thread_id = %thread.id, "Could not discard incomplete thread");
         }
     }
@@ -390,7 +394,7 @@ impl RunCoordinator {
                 id: thread.id,
                 thread_id: thread.id,
                 ordinal: 0,
-                provider: thread.model_selection.provider,
+                provider: thread.model_selection.provider.clone(),
                 model: thread.model_selection.model.clone(),
                 effort: thread.model_selection.effort.clone(),
                 status: RunStatus::Completed,
@@ -453,15 +457,7 @@ impl RunCoordinator {
     }
 
     pub(crate) async fn recent_items(&self, id: Uuid, limit: usize) -> CoreResult<Vec<TurnItem>> {
-        let count = self
-            .sql(move |db| {
-                db.query_row(
-                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
-                    [id.to_string()],
-                    |row| row.get::<_, usize>(0),
-                )
-            })
-            .await?;
+        let count = self.0.store.count_turn_items(id).await?;
         self.0
             .store
             .list_turn_items(id, limit, count.saturating_sub(limit))
@@ -469,17 +465,7 @@ impl RunCoordinator {
     }
 
     pub(super) async fn latest_assistant(&self, id: Uuid) -> CoreResult<Option<String>> {
-        let ordinal = self
-            .sql(move |db| {
-                db.query_row(
-                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < (
-                    SELECT max(ordinal) FROM turn_items WHERE thread_id = ?1 AND kind = ?2
-                )",
-                    params![id.to_string(), r#""assistant_message""#],
-                    |row| row.get::<_, usize>(0),
-                )
-            })
-            .await?;
+        let ordinal = self.0.store.latest_assistant_ordinal(id).await?;
         Ok(self
             .0
             .store
@@ -492,13 +478,6 @@ impl RunCoordinator {
                     .or(item.summary.as_deref())
                     .map(|text| compact(text, 1000))
             }))
-    }
-
-    pub(crate) async fn sql<T: Send + 'static>(
-        &self,
-        query: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
-    ) -> CoreResult<T> {
-        with_db(self.0.cfg.db_path(), query).await
     }
 }
 

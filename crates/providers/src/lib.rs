@@ -1,23 +1,36 @@
 //! Local CLI providers and turn orchestration for t3code-rs.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+mod adapter;
 mod catalog;
 mod cli_drivers;
+mod failure_classifier;
+mod freehand;
+pub mod latency;
 mod mock;
 mod parsers;
 mod process;
 mod retry;
 mod watchdog;
 
+pub use adapter::{ApprovalPrompt, CliAdapter, CliDriver};
 pub use catalog::context_window_for;
-pub use cli_drivers::{AntigravityDriver, ClaudeDriver, CodexDriver, OpenCodeDriver};
+pub use cli_drivers::{
+    AntigravityAdapter, AntigravityDriver, ClaudeAdapter, ClaudeDriver, CodexAdapter, CodexDriver,
+    OpenCodeAdapter, OpenCodeDriver,
+};
+pub use failure_classifier::{
+    ClassHoldRule, FailureClass, FailureClassifier, HoldPolicy, classify_harness_failure,
+    classify_provider_failure, classify_rate_limit, format_delegated_error, format_run_error,
+    format_worker_error,
+};
+pub use freehand::{is_frontier_model, resolve_harness};
 pub use mock::MockDriver;
 #[cfg(unix)]
 pub use process::startup::with_spawn_hook;
-pub use retry::{
-    FailureClass, MAX_CAPACITY_RETRIES, MAX_RETRY_AFTER_SECS, classify_harness_failure,
-    classify_provider_failure, classify_rate_limit, format_delegated_error, format_run_error,
-    format_worker_error, is_hard_rate_limit, is_quota_exhausted, run_turn_with_retry,
-};
+pub use retry::{MAX_CAPACITY_RETRIES, MAX_RETRY_AFTER_SECS, run_turn_with_retry};
+pub use watchdog::worker_turn_limits;
 
 use std::{collections::HashMap, sync::Arc};
 use t3_core::{
@@ -39,25 +52,22 @@ impl ProviderRegistry {
             drivers: HashMap::new(),
             order: Vec::new(),
         };
-        for &id in &cfg.enabled_providers {
-            if registry.drivers.contains_key(&id) {
+        for id in &cfg.enabled_providers {
+            if registry.drivers.contains_key(id) {
                 continue;
             }
             let driver: Arc<dyn ProviderDriver> = match id {
-                ProviderId::GeminiApp => continue, // The desktop bridge is supplied by the server.
+                ProviderId::GeminiApp | ProviderId::GeminiWeb => continue, // Supplied by server with store.
+                ProviderId::Antigravity => Arc::new(AntigravityDriver::new(
+                    cfg.providers.antigravity_bin.clone(),
+                )),
                 ProviderId::Claude => Arc::new(ClaudeDriver::new(cfg.providers.claude_bin.clone())),
                 ProviderId::Codex => Arc::new(CodexDriver::new(cfg.providers.codex_bin.clone())),
-                ProviderId::Antigravity => Arc::new(
-                    AntigravityDriver::with_data_dir(
-                        cfg.providers.antigravity_bin.clone(),
-                        cfg.antigravity_dir(),
-                    )
-                    .with_mcp(cfg.antigravity_mcp_enabled),
-                ),
                 ProviderId::OpenCode => {
                     Arc::new(OpenCodeDriver::new(cfg.providers.opencode_bin.clone()))
                 }
                 ProviderId::Mock => Arc::new(MockDriver::new()),
+                _ => continue,
             };
             registry.register(driver);
         }
@@ -66,7 +76,7 @@ impl ProviderRegistry {
 
     pub fn register(&mut self, driver: Arc<dyn ProviderDriver>) {
         let id = driver.provider_id();
-        if self.drivers.insert(id, driver).is_none() {
+        if self.drivers.insert(id.clone(), driver).is_none() {
             self.order.push(id);
         }
     }
@@ -76,11 +86,9 @@ impl ProviderRegistry {
     }
 
     pub async fn health_all(&self) -> Vec<ProviderHealth> {
-        let mut health = Vec::with_capacity(self.order.len());
-        for id in &self.order {
-            health.push(self.drivers[id].health_check().await);
-        }
-        health
+        // Probes spawn external CLIs, so run them concurrently; join_all keeps configuration order.
+        futures_util::future::join_all(self.order.iter().map(|id| self.drivers[id].health_check()))
+            .await
     }
 
     pub fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
@@ -94,8 +102,7 @@ fn test_request(provider: ProviderId) -> t3_core::traits::TurnRequest {
         thread_id: uuid::Uuid::new_v4(),
         run_id: uuid::Uuid::new_v4(),
         workspace_dir: std::env::temp_dir(),
-        prompt: "hello".into(),
-        claude_slash_context: None,
+        prompt: t3_core::traits::PromptPayload::text("hello"),
         model_selection: t3_core::types::ModelSelection {
             provider,
             model: "test-model".into(),
@@ -107,6 +114,7 @@ fn test_request(provider: ProviderId) -> t3_core::traits::TurnRequest {
         resume_session_id: None,
         attachments: Vec::new(),
         mcp_injection: None,
+        harness_kind: t3_core::types::HarnessKind::Standard,
     }
 }
 

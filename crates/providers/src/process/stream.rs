@@ -1,4 +1,33 @@
-use super::*;
+use super::{
+    ControlRequest, ControlRequests, Input, STDERR_LIMIT, STDOUT_LINE_LIMIT, StdinMsg,
+    command::prepare, startup_timeout, warn_agent, warn_agent_of_tool_failure,
+};
+use crate::{
+    parsers::Parser,
+    watchdog::{
+        BudgetAction, RepetitionWatchdog, ToolFailureAction, ToolFailureWatchdog, ToolLoopWatchdog,
+        TurnBudgetWatchdog,
+    },
+};
+use serde_json::json;
+use std::{
+    borrow::Cow,
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use t3_core::{
+    protocol::StreamEvent,
+    traits::CoreError,
+    types::{HarnessKind, ProviderId, TurnItemKind},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, Command},
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 #[cfg(unix)]
 pub(super) fn process_start_time(pid: u32) -> Option<String> {
@@ -80,19 +109,56 @@ pub(super) enum ReadOutcome {
     Stopped(Cow<'static, str>),
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StreamReadContext<'a> {
+    pub(super) provider: ProviderId,
+    pub(super) secret: Option<&'a str>,
+    pub(super) tx: &'a mpsc::UnboundedSender<StreamEvent>,
+    pub(super) steer: Option<&'a mpsc::UnboundedSender<StdinMsg>>,
+    pub(super) control_requests: &'a ControlRequests,
+    pub(super) close_stdin: oneshot::Sender<()>,
+    pub(super) stop_process: oneshot::Sender<()>,
+    pub(super) idle_timeout: Duration,
+    pub(super) tool_profile: t3_core::McpToolProfile,
+    pub(super) harness_kind: HarnessKind,
+}
+
+fn apply_budget_action(
+    action: BudgetAction,
+    harness_kind: HarnessKind,
+    steer: Option<&mpsc::UnboundedSender<StdinMsg>>,
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+) -> Option<String> {
+    match action {
+        BudgetAction::Stop(msg) => return Some(msg),
+        BudgetAction::Warn(msg) if harness_kind != HarnessKind::Freehand => {
+            warn_agent(steer, tx, &msg);
+        }
+        BudgetAction::FinalWarn(msg) => {
+            if let Some(steer) = steer {
+                let _ = steer.send(StdinMsg::Steer(msg));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 pub(super) async fn read_events(
     stdout: impl AsyncRead + Unpin,
-    provider: ProviderId,
-    secret: Option<&str>,
-    tx: &mpsc::UnboundedSender<StreamEvent>,
-    steer: Option<&mpsc::UnboundedSender<StdinMsg>>,
-    control_requests: &ControlRequests,
-    close_stdin: oneshot::Sender<()>,
-    mut stop_process: oneshot::Sender<()>,
-    idle_timeout: Duration,
-    tool_profile: t3_core::McpToolProfile,
+    ctx: StreamReadContext<'_>,
 ) -> io::Result<ReadOutcome> {
+    let StreamReadContext {
+        provider,
+        secret,
+        tx,
+        steer,
+        control_requests,
+        close_stdin,
+        mut stop_process,
+        idle_timeout,
+        tool_profile,
+        harness_kind,
+    } = ctx;
     let mut lines = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut parser = Parser::new(provider);
@@ -103,24 +169,62 @@ pub(super) async fn read_events(
     let mut tool_loop = ToolLoopWatchdog::default();
     let mut failed_tools = ToolFailureWatchdog::default();
     let mut budget = TurnBudgetWatchdog::for_profile(tool_profile);
-    let mut in_flight = InFlightTools::default();
     let startup_limit = startup_timeout(idle_timeout);
     let mut saw_first_event = false;
+    let mut idle_started = None;
     loop {
         let wait = if !saw_first_event {
             startup_limit.min(idle_timeout)
         } else {
-            match in_flight.oldest() {
-                Some(_) => idle_timeout * IN_FLIGHT_TOOL_IDLE_FACTOR,
-                None => idle_timeout,
-            }
+            idle_timeout
         };
         // A CLI waiting for the user's approval is silent by design, so an unanswered
-        // request (or one answered during this wait) re-arms the idle limit.
-        let awaiting_approval = !control_requests.lock().unwrap().is_empty();
-        let chunk = match tokio::time::timeout(wait, lines.fill_buf()).await {
-            Ok(result) => result?,
-            Err(_) if awaiting_approval || !control_requests.lock().unwrap().is_empty() => {
+        // request (or one answered during this wait) re-arms the idle limit and pauses
+        // the active wall-clock budget.
+        let awaiting_approval = !control_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        budget.set_awaiting_approval(awaiting_approval);
+        let watch_wall =
+            !awaiting_approval && !matches!(terminal, Some(StreamEvent::Completed { .. }));
+        if watch_wall
+            && let Some(msg) =
+                apply_budget_action(budget.check_wall_clock(), harness_kind, steer, tx)
+        {
+            let _ = stop_process.send(());
+            return Ok(ReadOutcome::Stopped(msg.into()));
+        }
+        let elapsed = idle_started.get_or_insert_with(Instant::now).elapsed();
+        let read = tokio::select! {
+            biased;
+            result = tokio::time::timeout(wait.saturating_sub(elapsed), lines.fill_buf()) => result,
+            _ = tokio::time::sleep(budget.next_wall_check_in()), if watch_wall => continue,
+        };
+        idle_started = None;
+        let chunk = match read {
+            Ok(result) => {
+                budget.set_awaiting_approval(
+                    !control_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                );
+                result?
+            }
+            Err(_)
+                if awaiting_approval
+                    || !control_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty() =>
+            {
+                budget.set_awaiting_approval(
+                    !control_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                );
                 continue;
             }
             Err(_) => {
@@ -137,14 +241,9 @@ pub(super) async fn read_events(
                         .into(),
                     ));
                 }
-                return Ok(ReadOutcome::Stopped(match in_flight.oldest() {
-                    Some(tool) => format!(
-                        "provider tool `{tool}` was still running with no stdout output after {}s",
-                        wait.as_secs()
-                    )
-                    .into(),
-                    None => "provider produced no stdout output before the idle timeout".into(),
-                }));
+                return Ok(ReadOutcome::Stopped(
+                    "provider produced no stdout output before the idle timeout".into(),
+                ));
             }
         };
         if chunk.is_empty() {
@@ -171,20 +270,18 @@ pub(super) async fn read_events(
             if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
                 redact_value(&mut value, secret);
             }
-            in_flight.observe(provider, &value);
             if value["type"] == "control_cancel_request"
                 && let Some(provider_request_id) = value["request_id"].as_str()
             {
-                control_requests
-                    .lock()
-                    .unwrap()
-                    .retain(|&request_id, request| {
-                        let cancelled = request.provider_request_id == provider_request_id;
-                        if cancelled {
-                            let _ = tx.send(StreamEvent::PendingResolved { request_id });
-                        }
-                        !cancelled
-                    });
+                let mut requests = control_requests.lock().unwrap_or_else(|e| e.into_inner());
+                requests.retain(|&request_id, request| {
+                    let cancelled = request.provider_request_id == provider_request_id;
+                    if cancelled {
+                        let _ = tx.send(StreamEvent::PendingResolved { request_id });
+                    }
+                    !cancelled
+                });
+                budget.set_awaiting_approval(!requests.is_empty());
             }
             for event in parser.parse(&value) {
                 saw_first_event = true;
@@ -192,13 +289,15 @@ pub(super) async fn read_events(
                     && let Some(provider_request_id) =
                         request.payload["_provider_request_id"].as_str()
                 {
-                    control_requests.lock().unwrap().insert(
+                    let mut requests = control_requests.lock().unwrap_or_else(|e| e.into_inner());
+                    requests.insert(
                         request.id,
                         ControlRequest {
                             provider_request_id: provider_request_id.to_owned(),
                             input: request.payload["input"].clone(),
                         },
                     );
+                    budget.set_awaiting_approval(!requests.is_empty());
                 }
                 if !matches!(terminal, Some(StreamEvent::Completed { .. })) {
                     let failure_action = match &event {
@@ -211,7 +310,9 @@ pub(super) async fn read_events(
                     };
                     match failure_action {
                         ToolFailureAction::Warn => {
-                            warn_agent_of_tool_failure(steer, tx);
+                            if harness_kind != HarnessKind::Freehand {
+                                warn_agent_of_tool_failure(steer, tx);
+                            }
                         }
                         ToolFailureAction::Stop => {
                             let _ = stop_process.send(());
@@ -238,13 +339,13 @@ pub(super) async fn read_events(
                         ),
                         _ => BudgetAction::None,
                     };
-                    match budget_action {
-                        BudgetAction::None => {}
-                        BudgetAction::Warn(msg) => warn_agent(steer, tx, &msg),
-                        BudgetAction::Stop(msg) => {
-                            let _ = stop_process.send(());
-                            return Ok(ReadOutcome::Stopped(msg.into()));
-                        }
+                    let budget_action = match budget_action {
+                        BudgetAction::None => budget.check_wall_clock(),
+                        other => other,
+                    };
+                    if let Some(msg) = apply_budget_action(budget_action, harness_kind, steer, tx) {
+                        let _ = stop_process.send(());
+                        return Ok(ReadOutcome::Stopped(msg.into()));
                     }
                     let stop_reason = match &event {
                         StreamEvent::AssistantDelta { text } if assistant.push(text) => Some(
@@ -354,7 +455,7 @@ pub(super) async fn read_tail_watching_limit(
         let size = input.read(&mut buf).await?;
         if size == 0 {
             if !line_buf.is_empty() {
-                check_stderr_limit_line(&line_buf, provider, &fatal_limit, &stop_notify);
+                check_stderr_limit_line(&line_buf, provider.clone(), &fatal_limit, &stop_notify);
             }
             return Ok(tail);
         }
@@ -365,7 +466,7 @@ pub(super) async fn read_tail_watching_limit(
 
         for &byte in chunk {
             if byte == b'\n' {
-                check_stderr_limit_line(&line_buf, provider, &fatal_limit, &stop_notify);
+                check_stderr_limit_line(&line_buf, provider.clone(), &fatal_limit, &stop_notify);
                 line_buf.clear();
             } else if line_buf.len() < 4096 {
                 line_buf.push(byte);

@@ -26,7 +26,7 @@ impl RunCoordinator {
         let previous_run = store.previous_run(thread.id, run_id).await?;
         let resume_session_id = if let Some(session) = queued.restart_session {
             if !self
-                .session_resumable(selection.provider, &workspace_dir, &session)
+                .session_resumable(selection.provider.clone(), &workspace_dir, &session)
                 .await
             {
                 tracing::warn!(%run_id, %session, "Cancelling a run interrupted by restart: its provider session cannot be resumed");
@@ -42,7 +42,7 @@ impl RunCoordinator {
             {
                 Some(session)
                     if !self
-                        .session_resumable(selection.provider, &workspace_dir, &session)
+                        .session_resumable(selection.provider.clone(), &workspace_dir, &session)
                         .await =>
                 {
                     tracing::warn!(%run_id, %session, "Provider session cannot be resumed; starting a new session");
@@ -52,11 +52,11 @@ impl RunCoordinator {
             }
         };
         let project = store.get_project(thread.project_id).await?;
-        let original_prompt = queued.prompt.clone();
+        let original_prompt = self.0.secrets.mask(&queued.prompt);
         let request_prompt = if restarted {
             crate::resume::RESTART_PROMPT.to_owned()
         } else {
-            queued.prompt
+            original_prompt.clone()
         };
         let claude_slash = selection.provider == ProviderId::Claude
             && request_prompt
@@ -71,7 +71,10 @@ impl RunCoordinator {
                                     .all(|c| c.is_ascii_alphanumeric() || c == b'-')
                         })
                 });
-        let desktop = selection.provider == ProviderId::GeminiApp;
+        let desktop = matches!(
+            selection.provider,
+            ProviderId::GeminiApp | ProviderId::GeminiWeb
+        );
         let handoff = if restarted || desktop {
             None
         } else if previous_run.is_some() && resume_session_id.is_none() {
@@ -91,23 +94,14 @@ impl RunCoordinator {
         } else {
             None
         };
-        let mut prompt = if claude_slash {
-            handoff.unwrap_or_default()
-        } else if let Some(handoff) = handoff {
-            format!("{handoff}\n\nCurrent request:\n{request_prompt}")
-        } else {
-            request_prompt.clone()
-        };
-        if !desktop
-            && resume_session_id.is_none()
-            && let Some(instructions) = project
-                .instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            prompt = format!("Project instructions:\n{instructions}\n\n{prompt}");
-        }
+        let project_instructions = (!desktop && resume_session_id.is_none())
+            .then(|| {
+                project
+                    .instructions
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .flatten();
         let attachment_ids = queued.input.attachment_ids.clone();
         // The interrupted turn already delivered its attachments to the session.
         let attachments = if restarted {
@@ -115,25 +109,17 @@ impl RunCoordinator {
         } else {
             self.attachments(thread.id, &attachment_ids).await?
         };
-        let swarm = self
-            .get_board(thread.id)
-            .await?
-            .map(|board| {
-                SwarmTurn::prepare(
-                    &board,
-                    thread.id,
-                    selection.provider,
-                    resume_session_id.is_some(),
-                    &mut prompt,
-                )
-            })
-            .transpose()?;
-        let live = self.0.settings.get();
-        let enable_mcp = if selection.provider == ProviderId::Antigravity {
-            live.antigravity_mcp_enabled
-        } else {
-            driver.supports_mcp()
-        };
+        let settings = self.0.settings.get();
+        let harness_kind = t3_providers::resolve_harness(
+            settings.harness_policy,
+            &selection.provider,
+            &selection.model,
+        );
+        let board = self.get_board(thread.id).await?;
+        let is_swarm = board.is_some() || thread.relationship.as_deref() == Some("swarm-worker");
+        let supports_mcp = driver.supports_mcp()
+            || (selection.provider == ProviderId::Antigravity && settings.antigravity_mcp_enabled);
+        let enable_mcp = should_inject_mcp(supports_mcp, harness_kind, is_swarm);
         let (mcp_token, mcp_injection) = if enable_mcp {
             let token = self.0.tokens.register(ActiveMcpToken {
                 thread_id: thread.id,
@@ -144,36 +130,101 @@ impl RunCoordinator {
             let mut injection = self.0.injection.clone();
             injection.thread_id = thread.id;
             injection.internal_token = token.token.clone();
+            let (_, thread_computer_use) = self.thread_mcp_settings(thread.id).await;
             injection.tool_profile =
                 t3_mcp::OrchestratorBackend::tool_profile(self, thread.id).await;
+            injection.computer_use_enabled = self.0.cfg.computer_use_enabled && thread_computer_use;
             (Some(token), Some(injection))
         } else {
             (None, None)
         };
-        let (prompt, claude_slash_context) = if claude_slash {
-            (request_prompt, Some(prompt.trim().to_owned()))
+        let previous_mcp_error = crate::swarm::previous_run_had_mcp_error(previous_run.as_ref());
+        let omit_mcp_fallback = crate::swarm::can_omit_mcp_fallback(
+            &selection.provider,
+            thread.runtime_mode,
+            thread.interaction_mode,
+            mcp_injection.is_some(),
+            previous_mcp_error,
+        );
+        let (swarm, swarm_sections) = if let Some(board) = board {
+            let omit_resumed_roster = if let Some(session_id) = resume_session_id.as_deref() {
+                let current_hash = crate::swarm::swarm_roster_hash(
+                    &crate::swarm::resumed_roster_text(&board, thread.id),
+                );
+                store
+                    .get_swarm_member_roster_state(thread.id)
+                    .await?
+                    .is_some_and(|(saved_session, saved_hash)| {
+                        saved_session == session_id && saved_hash == current_hash
+                    })
+            } else {
+                false
+            };
+            let (turn, sections) = SwarmTurn::prepare_sections(
+                &board,
+                thread.id,
+                selection.provider.clone(),
+                resume_session_id.is_some(),
+                crate::swarm::SwarmPromptOptions {
+                    omit_mcp_fallback,
+                    omit_resumed_roster,
+                },
+            )?;
+            (Some(turn), Some(sections))
         } else {
-            (prompt, None)
+            (None, None)
         };
+        let mut assembled_prompt = crate::swarm::assemble_turn_prompt(
+            project_instructions,
+            swarm_sections.as_ref(),
+            handoff.as_deref(),
+            &request_prompt,
+            claude_slash,
+        );
+        assembled_prompt.push_str(&self.memory_pack(thread.project_id).await);
+        let assembled_prompt = self.0.secrets.mask(&assembled_prompt);
+        let prompt = if claude_slash {
+            PromptPayload::claude_slash(request_prompt, Some(assembled_prompt.trim().to_owned()))
+        } else {
+            PromptPayload::text(assembled_prompt)
+        };
+        let pre_turn_compact = if !restarted
+            && !claude_slash
+            && let Some(session_id) = resume_session_id.as_deref()
+        {
+            self.pre_turn_auto_compact_plan(&thread, &selection, session_id)
+                .await
+        } else {
+            None
+        };
+        let compacting = Arc::new(AtomicBool::new(pre_turn_compact.is_some()));
+        let sent_roster_hash = swarm_sections
+            .as_ref()
+            .and_then(|sections| sections.sent_roster_hash.clone());
         let request = TurnRequest {
             thread_id: thread.id,
             run_id,
             workspace_dir: workspace_dir.clone(),
             prompt,
-            claude_slash_context,
             model_selection: selection.clone(),
             runtime_mode: thread.runtime_mode,
             interaction_mode: thread.interaction_mode,
             resume_session_id: resume_session_id.clone(),
             attachments,
             mcp_injection,
+            harness_kind,
         };
         let run = store
-            .start_queued_run(run_id, selection.clone(), resume_session_id)
+            .start_queued_run(run_id, selection.clone(), resume_session_id.clone())
             .await?;
-        // A resumed run keeps its original start, so posts made before the restart still count
-        // for the swarm's silent-exit check.
-        let run_started_at = run.started_at;
+        if let (Some(session_id), Some(roster_hash)) =
+            (resume_session_id.as_deref(), sent_roster_hash.as_deref())
+            && let Err(error) = store
+                .set_swarm_member_roster_state(thread.id, session_id, roster_hash)
+                .await
+        {
+            tracing::warn!(%error, %run_id, "Could not persist swarm roster state");
+        }
         let (cancel, cancellation) = watch::channel(false);
         let (done, completion) = self
             .0
@@ -200,6 +251,7 @@ impl RunCoordinator {
                 wake_depth: queued.input.wake_depth,
                 runtime_mode: thread.runtime_mode,
                 interaction_mode: thread.interaction_mode,
+                compacting: compacting.clone(),
                 pending: HashMap::new(),
             },
         );
@@ -212,7 +264,7 @@ impl RunCoordinator {
             status: ThreadStatus::Running,
         });
         if swarm.is_some()
-            && let Err(error) = self.swarm_state(thread.id, "working").await
+            && let Err(error) = self.swarm_state(thread.id, SwarmMemberState::Working).await
         {
             tracing::error!(%error, %run_id, "Could not persist swarm member state");
         }
@@ -256,12 +308,98 @@ impl RunCoordinator {
             verify_dead_ends: queued.input.verify_dead_ends,
             fallback_attempts: queued.input.fallback_attempts,
             mcp_token,
+            harness_kind,
             swarm,
-            started_at: run_started_at,
             workspace_dir,
             verify_command: project.verify_command,
+            compacting,
+            pre_turn_compact,
         };
         Ok(Some((ticket, turn)))
+    }
+
+    async fn pre_turn_auto_compact_plan(
+        &self,
+        thread: &Thread,
+        selection: &ModelSelection,
+        session_id: &str,
+    ) -> Option<AutoCompactPlan> {
+        if !self.0.settings.get().auto_compact_enabled {
+            return None;
+        }
+        if crate::compact::compaction_route(&selection.provider)
+            == crate::compact::CompactionRoute::Unsupported
+        {
+            return None;
+        }
+        let mut context_window =
+            t3_providers::context_window_for(selection.provider.clone(), &selection.model);
+        let is_codex = selection.provider == ProviderId::Codex;
+        let matches_selection = |snap: &LiveContextUsage| {
+            snap.provider == selection.provider
+                && snap.model == selection.model
+                && snap
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|saved| saved == session_id)
+        };
+        let live = if is_codex {
+            None
+        } else {
+            self.live_context(thread.id).await.filter(matches_selection)
+        };
+        let stored = if live.is_none() && !is_codex {
+            self.stored_context(thread.id)
+                .await
+                .filter(matches_selection)
+        } else {
+            None
+        };
+        let (usage_source, used_tokens) = if let Some(snap) = live {
+            (crate::compact::UsageSource::Live, snap.context_tokens)
+        } else if let Some(snap) = stored {
+            (crate::compact::UsageSource::Stored, snap.context_tokens)
+        } else if matches!(
+            selection.provider,
+            ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity
+        ) {
+            let home = self
+                .0
+                .session_home
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let provider = selection.provider.clone();
+            let sid = session_id.to_owned();
+            let sess = tokio::task::spawn_blocking(move || {
+                let mut cache = crate::usage::UsageScanCache::default();
+                cache.session_context_usage(home.as_deref(), provider, &sid)
+            })
+            .await
+            .ok()
+            .flatten()?;
+            if let Some(window) = sess.context_window {
+                context_window = window;
+            }
+            (crate::compact::UsageSource::Session, sess.context_tokens)
+        } else {
+            return None;
+        };
+        let eval =
+            crate::compact::evaluate_compaction(&crate::compact::CompactionEvalInput::for_model(
+                selection.provider.clone(),
+                &selection.model,
+                context_window,
+                used_tokens,
+                usage_source,
+            ));
+        eval.should_auto_compact.then(|| AutoCompactPlan {
+            route: eval.route,
+            session_id: session_id.to_owned(),
+            utilization_pct: eval.utilization_pct,
+            used_tokens,
+            context_window,
+        })
     }
 
     /// Cancels a run that a restart queued again when its provider session turns out unusable.
@@ -271,17 +409,20 @@ impl RunCoordinator {
             .store
             .finish_run(
                 run_id,
-                RunStatus::Cancelled,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                0,
-                Some(error.clone()),
+                FinishRunOutcome {
+                    status: RunStatus::Cancelled,
+                    provider_session_id: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                    reasoning_tokens: None,
+                    duration_ms: 0,
+                    error_message: Some(error.clone()),
+                },
             )
             .await?;
+        self.discard_wake_delivery(thread_id, run_id).await;
         self.emit(WsServerMessage::RunStatusChanged {
             thread_id,
             run_id,
@@ -324,6 +465,7 @@ impl RunCoordinator {
             self.cancel(run)
         });
         for run_id in self.0.store.cancel_queued_runs(id).await? {
+            self.clear_wake_delivery_cache(id, run_id);
             self.clear_user_run(run_id);
             self.complete_queued_ticket(run_id);
             self.emit(WsServerMessage::RunStatusChanged {
@@ -345,7 +487,9 @@ impl RunCoordinator {
 
     pub(crate) fn ensure_accepting_runs(&self) -> CoreResult<()> {
         if self.0.shutting_down.load(Ordering::SeqCst) {
-            return Err(CoreError::Provider("server is shutting down".into()));
+            return Err(CoreError::ProviderUnavailable(
+                "server is shutting down".into(),
+            ));
         }
         Ok(())
     }

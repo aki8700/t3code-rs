@@ -3,8 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use t3_core::{
-    CoreError, CoreResult, ProviderId, RuntimeSettings, RuntimeSettingsPatch, ServerConfig,
-    create_private_dir,
+    CoreError, CoreResult, ModelSelection, ProviderId, RuntimeSettings, RuntimeSettingsPatch,
+    ServerConfig, create_private_dir,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -60,8 +60,7 @@ impl SettingsStore {
         }
     }
 
-    /// Creates a non-persisted store (primarily for tests).
-    #[allow(dead_code)]
+    /// Creates a non-persisted store (primarily for tests and in-memory coordinator helpers).
     pub(crate) fn in_memory(initial: RuntimeSettings) -> Self {
         Self {
             inner: Arc::new(RwLock::new(SettingsState {
@@ -88,11 +87,11 @@ impl SettingsStore {
         patch: RuntimeSettingsPatch,
         enabled_providers: &[ProviderId],
     ) -> CoreResult<RuntimeSettings> {
-        validate_patch_providers(&patch, enabled_providers)?;
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        validate_patch_providers(&patch, &guard.snapshot, enabled_providers)?;
         let mut next = guard.snapshot.clone();
         next.apply_patch(patch.clone())
             .map_err(|err| CoreError::InvalidArgument(err.to_string()))?;
@@ -126,29 +125,76 @@ fn merge_patch(target: &mut RuntimeSettingsPatch, update: RuntimeSettingsPatch) 
     if update.verify_max_auto_fixes.is_some() {
         target.verify_max_auto_fixes = update.verify_max_auto_fixes;
     }
+    if update.auto_compact_enabled.is_some() {
+        target.auto_compact_enabled = update.auto_compact_enabled;
+    }
+    if update.harness_policy.is_some() {
+        target.harness_policy = update.harness_policy;
+    }
     if update.antigravity_mcp_enabled.is_some() {
         target.antigravity_mcp_enabled = update.antigravity_mcp_enabled;
-    }
-    if update.antigravity_quota_probe.is_some() {
-        target.antigravity_quota_probe = update.antigravity_quota_probe;
     }
 }
 
 fn validate_patch_providers(
     patch: &RuntimeSettingsPatch,
+    current: &RuntimeSettings,
     enabled_providers: &[ProviderId],
 ) -> CoreResult<()> {
-    if let Some(sel) = &patch.default_model
-        && !enabled_providers.contains(&sel.provider)
-    {
-        return Err(CoreError::InvalidArgument(format!(
-            "provider '{}' is not enabled",
-            sel.provider.as_str()
-        )));
+    if let Some(sel) = &patch.default_model {
+        match &sel.provider {
+            ProviderId::Unknown(value) => {
+                if current.default_model != *sel {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unknown provider '{value}'"
+                    )));
+                }
+            }
+            ProviderId::Antigravity
+                if current.default_model == *sel && !enabled_providers.contains(&sel.provider) =>
+            {
+                // Keep a saved selection from before Antigravity was disabled in config.
+            }
+            provider if !enabled_providers.contains(provider) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "provider '{}' is not enabled",
+                    provider.as_str()
+                )));
+            }
+            _ => {}
+        }
     }
     if let Some(fallbacks) = &patch.fallback_models {
+        let mut remaining_legacy: Vec<&ModelSelection> = current
+            .fallback_models
+            .iter()
+            .filter(|sel| {
+                matches!(sel.provider, ProviderId::Unknown(_))
+                    || (sel.provider == ProviderId::Antigravity
+                        && !enabled_providers.contains(&sel.provider))
+            })
+            .collect();
         for sel in fallbacks {
-            if !enabled_providers.contains(&sel.provider) {
+            if matches!(sel.provider, ProviderId::Unknown(_))
+                || (sel.provider == ProviderId::Antigravity
+                    && !enabled_providers.contains(&sel.provider))
+            {
+                if let Some(pos) = remaining_legacy
+                    .iter()
+                    .position(|existing| *existing == sel)
+                {
+                    remaining_legacy.swap_remove(pos);
+                } else if let ProviderId::Unknown(value) = &sel.provider {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unknown provider '{value}'"
+                    )));
+                } else {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "fallback provider '{}' is not enabled",
+                        sel.provider.as_str()
+                    )));
+                }
+            } else if !enabled_providers.contains(&sel.provider) {
                 return Err(CoreError::InvalidArgument(format!(
                     "fallback provider '{}' is not enabled",
                     sel.provider.as_str()
@@ -163,14 +209,22 @@ fn validate_settings_providers(
     settings: &RuntimeSettings,
     enabled_providers: &[ProviderId],
 ) -> CoreResult<()> {
-    if !enabled_providers.contains(&settings.default_model.provider) {
+    if !matches!(
+        settings.default_model.provider,
+        ProviderId::Unknown(_) | ProviderId::Antigravity
+    ) && !enabled_providers.contains(&settings.default_model.provider)
+    {
         return Err(CoreError::InvalidArgument(format!(
             "provider '{}' is not enabled",
             settings.default_model.provider.as_str()
         )));
     }
     for sel in &settings.fallback_models {
-        if !enabled_providers.contains(&sel.provider) {
+        if !matches!(
+            sel.provider,
+            ProviderId::Unknown(_) | ProviderId::Antigravity
+        ) && !enabled_providers.contains(&sel.provider)
+        {
             return Err(CoreError::InvalidArgument(format!(
                 "fallback provider '{}' is not enabled",
                 sel.provider.as_str()
@@ -263,7 +317,7 @@ fn persist_atomic(path: &Path, overrides: &RuntimeSettingsPatch) -> CoreResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use t3_core::{FollowUpBehavior, ModelSelection};
+    use t3_core::{FollowUpBehavior, HarnessPolicy};
 
     struct TempDir(PathBuf);
 
@@ -298,13 +352,11 @@ mod tests {
         let dir = TempDir::new("missing");
         let mut cfg = test_config(dir.path().to_path_buf());
         cfg.verify_max_auto_fixes = 4;
-        cfg.antigravity_quota_probe = true;
 
         let store = SettingsStore::load_or_init(&cfg);
         let current = store.get();
         assert_eq!(current, cfg.runtime_settings());
         assert_eq!(current.verify_max_auto_fixes, 4);
-        assert!(current.antigravity_quota_probe);
         assert!(!cfg.runtime_settings_path().exists());
     }
 
@@ -332,6 +384,43 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_mcp_opt_in_persists_across_restart_and_can_be_disabled() {
+        let dir = TempDir::new("antigravity-mcp");
+        let cfg = test_config(dir.path().to_path_buf());
+        let initial = SettingsStore::load_or_init(&cfg);
+        assert!(!initial.get().antigravity_mcp_enabled);
+        initial
+            .patch(
+                RuntimeSettingsPatch {
+                    antigravity_mcp_enabled: Some(true),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert!(
+            SettingsStore::load_or_init(&cfg)
+                .get()
+                .antigravity_mcp_enabled
+        );
+
+        initial
+            .patch(
+                RuntimeSettingsPatch {
+                    antigravity_mcp_enabled: Some(false),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert!(
+            !SettingsStore::load_or_init(&cfg)
+                .get()
+                .antigravity_mcp_enabled
+        );
+    }
+
+    #[test]
     fn explicit_default_values_and_empty_lists_survive_config_changes() {
         let dir = TempDir::new("explicit-defaults");
         let cfg = test_config(dir.path().to_path_buf());
@@ -340,7 +429,6 @@ mod tests {
             .patch(
                 RuntimeSettingsPatch {
                     fallback_models: Some(Vec::new()),
-                    antigravity_mcp_enabled: Some(false),
                     ..Default::default()
                 },
                 &cfg.enabled_providers,
@@ -354,11 +442,9 @@ mod tests {
             effort: None,
             agent: None,
         }];
-        edited_cfg.antigravity_mcp_enabled = true;
         let reloaded = SettingsStore::load_or_init(&edited_cfg);
 
         assert!(reloaded.get().fallback_models.is_empty());
-        assert!(!reloaded.get().antigravity_mcp_enabled);
     }
 
     #[test]
@@ -389,7 +475,6 @@ mod tests {
         store
             .patch(
                 RuntimeSettingsPatch {
-                    antigravity_quota_probe: Some(true),
                     ..Default::default()
                 },
                 &cfg.enabled_providers,
@@ -400,7 +485,6 @@ mod tests {
         edited_cfg.verify_max_auto_fixes = 6;
         let reloaded = SettingsStore::load_or_init(&edited_cfg);
         assert_eq!(reloaded.get().verify_max_auto_fixes, 6);
-        assert!(reloaded.get().antigravity_quota_probe);
     }
 
     #[test]
@@ -465,14 +549,15 @@ mod tests {
                     auto_resume_limited_threads: Some(false),
                     rate_limit_max_retries: Some(2),
                     fallback_models: Some(vec![ModelSelection {
-                        provider: ProviderId::Antigravity,
-                        model: "gemini-4-neon".into(),
+                        provider: ProviderId::Claude,
+                        model: "claude-opus".into(),
                         effort: None,
                         agent: None,
                     }]),
                     verify_max_auto_fixes: Some(7),
-                    antigravity_mcp_enabled: Some(true),
-                    antigravity_quota_probe: Some(true),
+                    auto_compact_enabled: Some(true),
+                    harness_policy: Some(HarnessPolicy::Freehand),
+                    ..Default::default()
                 },
                 &cfg.enabled_providers,
             )
@@ -499,6 +584,201 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["runtime_settings.json"]);
+    }
+
+    #[test]
+    fn patch_preserves_unknown_provider_string_on_disk() {
+        let dir = TempDir::new("unknown-provider-persist");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        let legacy = ModelSelection {
+            provider: ProviderId::Unknown("future-provider".into()),
+            model: "legacy-model".into(),
+            effort: None,
+            agent: None,
+        };
+        cfg.default_model = legacy.clone();
+        let store = SettingsStore::load_or_init(&cfg);
+        store
+            .patch(
+                RuntimeSettingsPatch {
+                    default_model: Some(legacy),
+                    ..RuntimeSettingsPatch::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+
+        let raw = fs::read_to_string(cfg.runtime_settings_path()).unwrap();
+        assert!(raw.contains(r#""provider": "future-provider""#), "{raw}");
+        assert_eq!(
+            SettingsStore::load_or_init(&cfg)
+                .get()
+                .default_model
+                .provider
+                .as_str(),
+            "future-provider"
+        );
+    }
+
+    #[test]
+    fn patch_preserves_saved_antigravity_selection_when_provider_is_disabled() {
+        let dir = TempDir::new("antigravity-selection-preserve");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.enabled_providers = vec![ProviderId::Claude];
+        let saved = ModelSelection {
+            provider: ProviderId::Antigravity,
+            model: "gemini-4-hydrogen".into(),
+            effort: None,
+            agent: None,
+        };
+        fs::write(
+            cfg.runtime_settings_path(),
+            serde_json::to_vec_pretty(&RuntimeSettingsPatch {
+                default_model: Some(saved.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = SettingsStore::load_or_init(&cfg);
+        assert_eq!(store.get().default_model, saved);
+        store
+            .patch(
+                RuntimeSettingsPatch {
+                    follow_up_behavior: Some(FollowUpBehavior::Queue),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+
+        let persisted = fs::read_to_string(cfg.runtime_settings_path()).unwrap();
+        assert!(
+            persisted.contains(r#""provider": "antigravity""#),
+            "{persisted}"
+        );
+        assert_eq!(SettingsStore::load_or_init(&cfg).get().default_model, saved);
+    }
+
+    #[test]
+    fn patch_preserves_existing_unknown_fallback_models_and_rejects_new_ones() {
+        let dir = TempDir::new("unknown-fallback-preserve");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.enabled_providers = vec![ProviderId::Mock, ProviderId::Claude];
+        let legacy = ModelSelection {
+            provider: ProviderId::Unknown("future-provider".into()),
+            model: "legacy-model".into(),
+            effort: None,
+            agent: None,
+        };
+        let mock_entry = ModelSelection {
+            provider: ProviderId::Mock,
+            model: "mock-a".into(),
+            effort: None,
+            agent: None,
+        };
+        let claude_entry = ModelSelection {
+            provider: ProviderId::Claude,
+            model: "claude-sonnet-5-5".into(),
+            effort: None,
+            agent: None,
+        };
+        fs::write(
+            cfg.runtime_settings_path(),
+            serde_json::to_vec_pretty(&RuntimeSettingsPatch {
+                fallback_models: Some(vec![legacy.clone(), mock_entry.clone()]),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = SettingsStore::load_or_init(&cfg);
+        // Reorder
+        let reordered = store
+            .patch(
+                RuntimeSettingsPatch {
+                    fallback_models: Some(vec![mock_entry.clone(), legacy.clone()]),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert_eq!(
+            reordered.fallback_models,
+            vec![mock_entry.clone(), legacy.clone()]
+        );
+
+        // Add another enabled provider entry
+        let added = store
+            .patch(
+                RuntimeSettingsPatch {
+                    fallback_models: Some(vec![mock_entry, legacy.clone(), claude_entry.clone()]),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert_eq!(added.fallback_models.len(), 3);
+        assert_eq!(added.fallback_models[1], legacy);
+
+        // Delete a different entry while keeping legacy
+        let deleted = store
+            .patch(
+                RuntimeSettingsPatch {
+                    fallback_models: Some(vec![legacy.clone(), claude_entry.clone()]),
+                    ..Default::default()
+                },
+                &cfg.enabled_providers,
+            )
+            .unwrap();
+        assert_eq!(
+            deleted.fallback_models,
+            vec![legacy.clone(), claude_entry.clone()]
+        );
+        let raw = fs::read_to_string(cfg.runtime_settings_path()).unwrap();
+        assert!(raw.contains(r#""provider": "future-provider""#), "{raw}");
+
+        // Adding a new unknown provider, a different unknown model, or duplicating the existing
+        // unknown entry must all be rejected without mutating state.
+        for invalid in [
+            vec![
+                legacy.clone(),
+                ModelSelection {
+                    provider: ProviderId::Unknown("future-provider".into()),
+                    model: "future-model".into(),
+                    effort: None,
+                    agent: None,
+                },
+            ],
+            vec![
+                legacy.clone(),
+                ModelSelection {
+                    provider: ProviderId::Unknown("future-provider".into()),
+                    model: "other-model".into(),
+                    effort: None,
+                    agent: None,
+                },
+            ],
+            vec![legacy.clone(), legacy.clone()],
+        ] {
+            let err = store
+                .patch(
+                    RuntimeSettingsPatch {
+                        fallback_models: Some(invalid),
+                        ..Default::default()
+                    },
+                    &cfg.enabled_providers,
+                )
+                .unwrap_err();
+            assert!(matches!(err, CoreError::InvalidArgument(_)), "{err:?}");
+            assert!(err.to_string().contains("unknown provider"), "{err}");
+            assert_eq!(
+                store.get().fallback_models,
+                vec![legacy.clone(), claude_entry.clone()]
+            );
+        }
     }
 
     #[test]
@@ -558,7 +838,6 @@ mod tests {
             .patch(
                 RuntimeSettingsPatch {
                     verify_max_auto_fixes: Some(11),
-                    antigravity_mcp_enabled: Some(true),
                     ..Default::default()
                 },
                 &cfg.enabled_providers,
@@ -612,13 +891,13 @@ mod tests {
         cfg.rate_limit_max_retries = 2;
         fs::write(
             cfg.runtime_settings_path(),
-            r#"{"antigravity_mcp_enabled": true}"#,
+            r#"{"verify_max_auto_fixes": 4}"#,
         )
         .unwrap();
 
         let store = SettingsStore::load_or_init(&cfg);
         let current = store.get();
-        assert!(current.antigravity_mcp_enabled);
+        assert_eq!(current.verify_max_auto_fixes, 4);
         assert_eq!(current.rate_limit_max_retries, 2);
     }
 
@@ -673,12 +952,12 @@ mod tests {
         let dir = TempDir::new("symlink");
         let cfg = test_config(dir.path().to_path_buf());
         let target = dir.path().join("outside.json");
-        fs::write(&target, r#"{"antigravity_quota_probe": true}"#).unwrap();
+        fs::write(&target, r#"{"unknown_legacy_setting": true}"#).unwrap();
         symlink(&target, cfg.runtime_settings_path()).unwrap();
 
         // Load ignores symlink.
         let store = SettingsStore::load_or_init(&cfg);
-        assert!(!store.get().antigravity_quota_probe);
+        assert_eq!(store.get(), cfg.runtime_settings());
 
         // Patch refuses to overwrite symlink.
         let err = store

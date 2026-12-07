@@ -1,23 +1,26 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
-    sync::Mutex as StdMutex,
+    future::Future,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration as StdDuration, Instant},
 };
 
 use chrono::{DateTime, Duration, Utc};
 use t3_core::{CoreError, ProviderId, ServerConfig};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 
 use super::{
     CodexResetError, ConsumeResetCreditResponse, LimitSource, LimitStatus, ProviderUsageLimits,
-    UsageLimitWindow, UsageLimitsResponse, WindowKind, consume_codex_reset_credit_rpc, iso,
-    parse_provider_key, probe_antigravity, probe_claude, probe_codex, provider_key, provider_label,
-    unavailable,
+    UsageLimitWindow, UsageLimitsResponse, WindowKind, antigravity::probe_antigravity,
+    consume_codex_reset_credit_rpc, iso, parse_provider_key, probe_claude, probe_codex,
+    provider_key, provider_label, unavailable,
 };
 
 const LIMITS_CACHE_TTL: StdDuration = StdDuration::from_secs(60);
+/// A stale snapshot older than this is not served; the caller waits for a fresh probe.
+const LIMITS_MAX_STALE: StdDuration = StdDuration::from_secs(600);
 
 #[derive(Debug, Clone)]
 struct RuntimeRateLimit {
@@ -28,13 +31,87 @@ struct RuntimeRateLimit {
 
 struct CachedLimits {
     stamp: Instant,
-    antigravity_quota_probe: bool,
     response: UsageLimitsResponse,
+}
+
+struct InFlightLimits {
+    notify: Notify,
+    outcome: StdMutex<Option<Result<UsageLimitsResponse, String>>>,
+}
+
+impl InFlightLimits {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            outcome: StdMutex::new(None),
+        }
+    }
+
+    fn finish(&self, res: Result<UsageLimitsResponse, String>) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(res);
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) -> Result<UsageLimitsResponse, String> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let guard = self
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(res) = guard.as_ref() {
+                    return res.clone();
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct InFlightLimitsGuard<'a> {
+    cache: &'a UsageLimitsCache,
+    flight: Arc<InFlightLimits>,
+    settled: bool,
+}
+
+impl Drop for InFlightLimitsGuard<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut guard = self
+            .cache
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+        {
+            *guard = None;
+        }
+        drop(guard);
+        self.flight.finish(Err("limits fetch cancelled".into()));
+    }
+}
+
+enum LimitsRole {
+    Leader(Arc<InFlightLimits>),
+    Follower(Arc<InFlightLimits>),
 }
 
 #[derive(Default)]
 pub(crate) struct UsageLimitsCache {
-    cached: AsyncMutex<Option<CachedLimits>>,
+    cached: StdMutex<Option<CachedLimits>>,
+    inflight: StdMutex<Option<Arc<InFlightLimits>>>,
     /// Serializes Codex reset credit redemption and reuses the pending idempotency key on timeout.
     codex_reset_key: AsyncMutex<Option<String>>,
     runtime: StdMutex<HashMap<ProviderId, RuntimeRateLimit>>,
@@ -52,46 +129,182 @@ impl UsageLimitsCache {
             .filter(|secs| *secs > 0)
             .and_then(|secs| i64::try_from(secs).ok())
             .map(|secs| now + Duration::seconds(secs));
-        if let Ok(mut map) = self.runtime.lock() {
-            map.insert(
-                provider,
-                RuntimeRateLimit {
-                    recorded_at: now,
-                    resets_at,
-                    message: message.to_owned(),
-                },
-            );
+        let mut map = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            provider,
+            RuntimeRateLimit {
+                recorded_at: now,
+                resets_at,
+                message: message.to_owned(),
+            },
+        );
+    }
+
+    /// Like `fetch`, but a stale snapshot is returned at once while a probe refreshes it behind the
+    /// request. Only a cold cache, a very old snapshot or `refresh` waits for the CLIs.
+    pub(crate) async fn fetch_swr(
+        self: &Arc<Self>,
+        config: &Arc<ServerConfig>,
+        home: Option<PathBuf>,
+        refresh: bool,
+    ) -> UsageLimitsResponse {
+        if !refresh {
+            let snapshot = self
+                .cached
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .filter(|entry| entry.stamp.elapsed() < LIMITS_MAX_STALE)
+                .map(|entry| {
+                    (
+                        entry.stamp.elapsed() >= LIMITS_CACHE_TTL,
+                        entry.response.clone(),
+                    )
+                });
+            if let Some((stale, response)) = snapshot {
+                if stale {
+                    let this = Arc::clone(self);
+                    let config = Arc::clone(config);
+                    tokio::spawn(async move {
+                        this.fetch(&config, home.as_deref(), true).await;
+                    });
+                }
+                return self.overlay_runtime(response);
+            }
         }
+        self.fetch(config, home.as_deref(), refresh).await
     }
 
     pub(crate) async fn fetch(
         &self,
         config: &ServerConfig,
-        antigravity_quota_probe: bool,
         home: Option<&Path>,
         refresh: bool,
     ) -> UsageLimitsResponse {
-        let mut guard = self.cached.lock().await;
-        if !refresh
-            && let Some(cached) = guard.as_ref()
-            && cached.antigravity_quota_probe == antigravity_quota_probe
-            && cached.stamp.elapsed() < LIMITS_CACHE_TTL
+        match self
+            .fetch_with(refresh, || async {
+                Ok(probe_all(config, home, &self.runtime).await)
+            })
+            .await
         {
-            return self.overlay_runtime(cached.response.clone());
+            Ok(response) => response,
+            Err(_) => {
+                let fallback = self
+                    .cached
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .map(|cached| cached.response.clone())
+                    .unwrap_or_else(|| UsageLimitsResponse {
+                        checked_at: iso(Utc::now()),
+                        providers: Vec::new(),
+                    });
+                self.overlay_runtime(fallback)
+            }
         }
-        let response = probe_all(config, antigravity_quota_probe, home, &self.runtime).await;
-        *guard = Some(CachedLimits {
-            stamp: Instant::now(),
-            antigravity_quota_probe,
-            response: response.clone(),
-        });
-        response
+    }
+
+    pub(super) async fn fetch_with<F, Fut>(
+        &self,
+        refresh: bool,
+        probe: F,
+    ) -> Result<UsageLimitsResponse, CoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<UsageLimitsResponse, CoreError>>,
+    {
+        let role = {
+            if !refresh {
+                let cached = self
+                    .cached
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = cached.as_ref()
+                    && entry.stamp.elapsed() < LIMITS_CACHE_TTL
+                {
+                    return Ok(self.overlay_runtime(entry.response.clone()));
+                }
+            }
+            let mut inflight = self
+                .inflight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = inflight.as_ref() {
+                LimitsRole::Follower(Arc::clone(existing))
+            } else {
+                let flight = Arc::new(InFlightLimits::new());
+                *inflight = Some(Arc::clone(&flight));
+                LimitsRole::Leader(flight)
+            }
+        };
+
+        match role {
+            LimitsRole::Follower(flight) => {
+                let response = flight.wait().await.map_err(CoreError::Provider)?;
+                Ok(self.overlay_runtime(response))
+            }
+            LimitsRole::Leader(flight) => {
+                let mut guard = InFlightLimitsGuard {
+                    cache: self,
+                    flight: Arc::clone(&flight),
+                    settled: false,
+                };
+                match probe().await {
+                    Ok(response) => {
+                        {
+                            let mut cached = self
+                                .cached
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *cached = Some(CachedLimits {
+                                stamp: Instant::now(),
+                                response: response.clone(),
+                            });
+                        }
+                        {
+                            let mut inflight = self
+                                .inflight
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if inflight
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                            {
+                                *inflight = None;
+                            }
+                        }
+                        flight.finish(Ok(response.clone()));
+                        guard.settled = true;
+                        Ok(self.overlay_runtime(response))
+                    }
+                    Err(err) => {
+                        {
+                            let mut inflight = self
+                                .inflight
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if inflight
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                            {
+                                *inflight = None;
+                            }
+                        }
+                        flight.finish(Err(err.to_string()));
+                        guard.settled = true;
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) async fn consume_codex_reset_credit(
         &self,
         config: &ServerConfig,
-        antigravity_quota_probe: bool,
         home: Option<&Path>,
     ) -> Result<ConsumeResetCreditResponse, CoreError> {
         let mut pending = self.codex_reset_key.lock().await;
@@ -119,14 +332,14 @@ impl UsageLimitsCache {
             };
         drop(pending);
 
-        if outcome == "reset"
-            && let Ok(mut map) = self.runtime.lock()
-        {
+        if outcome == "reset" {
+            let mut map = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             map.remove(&ProviderId::Codex);
         }
-        let limits = self
-            .fetch(config, antigravity_quota_probe, home, true)
-            .await;
+        let limits = self.fetch(config, home, true).await;
         let message = match outcome.as_str() {
             "reset" => "リセットを適用しました。上限枠が回復しました。",
             "nothingToReset" => "現在リセットが必要な上限枠はありません。",
@@ -171,9 +384,9 @@ fn active_runtime_limits(
     store: &StdMutex<HashMap<ProviderId, RuntimeRateLimit>>,
     now: DateTime<Utc>,
 ) -> HashMap<ProviderId, RuntimeRateLimit> {
-    let Ok(mut map) = store.lock() else {
-        return HashMap::new();
-    };
+    let mut map = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     map.retain(|_, entry| match entry.resets_at {
         Some(resets) => resets > now,
         None => now - entry.recorded_at < Duration::minutes(15),
@@ -195,7 +408,6 @@ fn runtime_window(rt: &RuntimeRateLimit) -> UsageLimitWindow {
 
 async fn probe_all(
     config: &ServerConfig,
-    antigravity_quota_probe: bool,
     home: Option<&Path>,
     runtime: &StdMutex<HashMap<ProviderId, RuntimeRateLimit>>,
 ) -> UsageLimitsResponse {
@@ -204,8 +416,8 @@ async fn probe_all(
     let mut order = Vec::new();
     let mut seen = HashSet::new();
     for provider in &config.enabled_providers {
-        if *provider != ProviderId::Mock && seen.insert(*provider) {
-            order.push(*provider);
+        if *provider != ProviderId::Mock && seen.insert(provider.clone()) {
+            order.push(provider.clone());
         }
     }
 
@@ -216,7 +428,10 @@ async fn probe_all(
     let codex_bin = config.providers.codex_bin.clone();
     let home_owned = home.map(Path::to_path_buf);
 
-    let (claude_res, codex_res, antigravity_res) = tokio::join!(
+    let wants_gemini = config.computer_use_enabled
+        || order.contains(&ProviderId::GeminiWeb)
+        || order.contains(&ProviderId::GeminiApp);
+    let (claude_res, codex_res, antigravity_res, gemini) = tokio::join!(
         async {
             if wants_claude {
                 Some(probe_claude(&claude_bin, now).await)
@@ -233,7 +448,14 @@ async fn probe_all(
         },
         async {
             if wants_antigravity {
-                Some(probe_antigravity(config, antigravity_quota_probe, now).await)
+                Some(probe_antigravity(&config.providers.antigravity_bin, now).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if wants_gemini {
+                Some(super::gemini::probe(config, now).await)
             } else {
                 None
             }
@@ -243,19 +465,23 @@ async fn probe_all(
     let active_rt = active_runtime_limits(runtime, now);
     let mut providers = Vec::with_capacity(order.len());
     for provider in order {
-        let mut item = match provider {
-            ProviderId::Claude => claude_res
-                .clone()
-                .unwrap_or_else(|| unavailable(provider, now, "Claude CLI の確認に失敗しました")),
-            ProviderId::Codex => codex_res
-                .clone()
-                .unwrap_or_else(|| unavailable(provider, now, "Codex CLI の確認に失敗しました")),
+        let mut item = match provider.clone() {
+            ProviderId::Claude => claude_res.clone().unwrap_or_else(|| {
+                unavailable(provider.clone(), now, "Claude CLI の確認に失敗しました")
+            }),
+            ProviderId::Codex => codex_res.clone().unwrap_or_else(|| {
+                unavailable(provider.clone(), now, "Codex CLI の確認に失敗しました")
+            }),
             ProviderId::Antigravity => antigravity_res.clone().unwrap_or_else(|| {
-                unavailable(provider, now, "Antigravity の上限確認に失敗しました")
+                unavailable(
+                    provider.clone(),
+                    now,
+                    "Antigravity CLI の確認に失敗しました",
+                )
             }),
             ProviderId::OpenCode => ProviderUsageLimits {
-                provider: provider_key(provider).into(),
-                label: provider_label(provider).into(),
+                provider: provider_key(provider.clone()).into(),
+                label: provider_label(provider.clone()).into(),
                 plan: None,
                 status: LimitStatus::Unsupported,
                 source: LimitSource::None,
@@ -267,9 +493,13 @@ async fn probe_all(
                 reset_credits: None,
                 windows: Vec::new(),
             },
-            ProviderId::GeminiApp | ProviderId::Mock => continue,
+            ProviderId::Unknown(_)
+            | ProviderId::GeminiApp
+            | ProviderId::GeminiWeb
+            | ProviderId::Mock => continue,
         };
-        if item.windows.is_empty()
+        if provider != ProviderId::Antigravity
+            && item.windows.is_empty()
             && let Some(rt) = active_rt.get(&provider)
         {
             item.status = LimitStatus::Ok;
@@ -281,6 +511,7 @@ async fn probe_all(
         providers.push(item);
     }
 
+    providers.extend(gemini);
     UsageLimitsResponse {
         checked_at,
         providers,

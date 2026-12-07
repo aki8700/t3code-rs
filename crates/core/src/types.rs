@@ -1,30 +1,32 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProviderId {
     Claude,
     Codex,
-    Antigravity,
-    #[serde(alias = "opencode")]
     OpenCode,
+    Antigravity,
     GeminiApp,
+    GeminiWeb,
     Mock,
+    Unknown(String),
 }
 
 impl ProviderId {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
             Self::GeminiApp => "gemini-app",
+            Self::GeminiWeb => "gemini-web",
             Self::Mock => "mock",
+            Self::Unknown(value) => value,
         }
     }
 
@@ -32,11 +34,87 @@ impl ProviderId {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
-            Self::Antigravity => "Antigravity (Gemini)",
             Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
             Self::GeminiApp => "Gemini for Mac",
+            Self::GeminiWeb => "Gemini Web",
             Self::Mock => "Mock (Test)",
+            Self::Unknown(_) => "Unknown provider",
         }
+    }
+}
+
+impl Serialize for ProviderId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(match self {
+            Self::OpenCode => "open-code",
+            _ => self.as_str(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "claude" => Self::Claude,
+            "codex" => Self::Codex,
+            "opencode" => Self::OpenCode,
+            "open-code" => Self::OpenCode,
+            "antigravity" => Self::Antigravity,
+            "gemini-app" => Self::GeminiApp,
+            "gemini-web" | "gemini_web" => Self::GeminiWeb,
+            "mock" => Self::Mock,
+            _ => Self::Unknown(value),
+        })
+    }
+}
+
+/// Provider identifier accepted from new external inputs. Persisted [`ProviderId`] values stay
+/// permissive so data written by removed or newer versions can still be read and saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ProviderInput(ProviderId);
+
+impl ProviderInput {
+    pub fn into_provider_id(self) -> ProviderId {
+        self.0
+    }
+}
+
+impl From<ProviderInput> for ProviderId {
+    fn from(value: ProviderInput) -> Self {
+        value.into_provider_id()
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        let provider = match value.as_str() {
+            "claude" => ProviderId::Claude,
+            "codex" => ProviderId::Codex,
+            "opencode" | "open-code" => ProviderId::OpenCode,
+            "antigravity" => ProviderId::Antigravity,
+            "gemini-app" => ProviderId::GeminiApp,
+            "gemini-web" | "gemini_web" => ProviderId::GeminiWeb,
+            "mock" => ProviderId::Mock,
+            _ => {
+                return Err(serde::de::Error::custom(format!(
+                    "unknown provider '{value}'"
+                )));
+            }
+        };
+        Ok(Self(provider))
     }
 }
 
@@ -71,6 +149,43 @@ pub struct ModelSelection {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelectionInput {
+    pub provider: ProviderInput,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+impl From<ModelSelectionInput> for ModelSelection {
+    fn from(value: ModelSelectionInput) -> Self {
+        Self {
+            provider: value.provider.into(),
+            model: value.model,
+            effort: value.effort,
+            agent: value.agent,
+        }
+    }
+}
+
+pub fn deserialize_model_selection_input<'de, D>(
+    deserializer: D,
+) -> Result<Option<ModelSelection>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<ModelSelectionInput>::deserialize(deserializer).map(|value| value.map(Into::into))
+}
+
+pub fn deserialize_provider_input<'de, D>(deserializer: D) -> Result<ProviderId, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    ProviderInput::deserialize(deserializer).map(Into::into)
 }
 
 impl Default for ModelSelection {
@@ -249,6 +364,96 @@ pub struct ContextHandoff {
     pub created_at: DateTime<Utc>,
 }
 
+/// Structured handoff payload for compact inter-agent reporting (`swarm_post_message`, `thread_fork`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredHandoff {
+    pub status: String,
+    #[serde(default)]
+    pub facts: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub uncertainties: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    pub next_action: String,
+}
+
+impl StructuredHandoff {
+    pub fn validate(&self) -> crate::CoreResult<()> {
+        if self.status.trim().is_empty() {
+            return Err(crate::CoreError::InvalidArgument(
+                "handoff.status is required".into(),
+            ));
+        }
+        if self.next_action.trim().is_empty() {
+            return Err(crate::CoreError::InvalidArgument(
+                "handoff.next_action is required".into(),
+            ));
+        }
+        if self.facts.is_empty() && self.evidence.is_empty() {
+            return Err(crate::CoreError::InvalidArgument(
+                "handoff must include at least one fact or evidence entry".into(),
+            ));
+        }
+        for (field, items) in [
+            ("facts", &self.facts),
+            ("evidence", &self.evidence),
+            ("uncertainties", &self.uncertainties),
+            ("files", &self.files),
+        ] {
+            if items.iter().any(|item| item.trim().is_empty()) {
+                return Err(crate::CoreError::InvalidArgument(format!(
+                    "handoff.{field} entries must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn format_compact(&self) -> String {
+        let mut lines = vec![format!("status: {}", self.status.trim())];
+        if !self.facts.is_empty() {
+            let joined = self
+                .facts
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(format!("facts: {joined}"));
+        }
+        if !self.evidence.is_empty() {
+            let joined = self
+                .evidence
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(format!("evidence: {joined}"));
+        }
+        if !self.uncertainties.is_empty() {
+            let joined = self
+                .uncertainties
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(format!("uncertainties: {joined}"));
+        }
+        if !self.files.is_empty() {
+            let joined = self
+                .files
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("files: {joined}"));
+        }
+        lines.push(format!("next_action: {}", self.next_action.trim()));
+        lines.join("\n")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegationSpec {
     pub parent_thread_id: Uuid,
@@ -279,12 +484,34 @@ impl DelegationSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingRequestKind {
+    ToolApproval,
+    UserQuestion,
+}
+
+impl PendingRequestKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolApproval => "tool_approval",
+            Self::UserQuestion => "user_question",
+        }
+    }
+}
+
+impl std::fmt::Display for PendingRequestKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingRequest {
     pub id: Uuid,
     pub thread_id: Uuid,
     pub run_id: Uuid,
-    pub kind: String,
+    pub kind: PendingRequestKind,
     pub title: String,
     pub payload: Value,
     pub created_at: DateTime<Utc>,
@@ -422,9 +649,7 @@ pub fn classify_diff_risk(files: &[DiffFile]) -> DiffRiskReport {
                 "auth / schema / manifest / store boundary changed (second-opinion review recommended)",
             );
             push_path(&norm);
-        } else if !is_test_or_doc && file.status.trim().eq_ignore_ascii_case("D")
-            || (!is_test_or_doc && file.status.trim().eq_ignore_ascii_case("deleted"))
-        {
+        } else if !is_test_or_doc && file.status_kind() == DiffFileStatus::Deleted {
             if tier < UndoTier::Cleanup {
                 tier = UndoTier::Cleanup;
             }
@@ -576,6 +801,39 @@ fn has_destructive_sql_addition(patch: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    Untracked,
+    Other(String),
+}
+
+impl DiffFileStatus {
+    pub fn from_git_status(status: &str) -> Self {
+        let trimmed = status.trim();
+        if trimmed.eq_ignore_ascii_case("A") || trimmed.eq_ignore_ascii_case("added") {
+            Self::Added
+        } else if trimmed.eq_ignore_ascii_case("M") || trimmed.eq_ignore_ascii_case("modified") {
+            Self::Modified
+        } else if trimmed.eq_ignore_ascii_case("D") || trimmed.eq_ignore_ascii_case("deleted") {
+            Self::Deleted
+        } else if trimmed.eq_ignore_ascii_case("??") || trimmed.eq_ignore_ascii_case("untracked") {
+            Self::Untracked
+        } else if trimmed.starts_with('R') || trimmed.eq_ignore_ascii_case("renamed") {
+            Self::Renamed
+        } else if trimmed.starts_with('C') || trimmed.eq_ignore_ascii_case("copied") {
+            Self::Copied
+        } else {
+            Self::Other(status.to_owned())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffFile {
     pub path: String,
@@ -585,9 +843,16 @@ pub struct DiffFile {
     pub patch: String,
 }
 
+impl DiffFile {
+    pub fn status_kind(&self) -> DiffFileStatus {
+        DiffFileStatus::from_git_status(&self.status)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffSummary {
     pub workspace_path: PathBuf,
+    pub git_managed: bool,
     pub branch: Option<String>,
     pub clean: bool,
     pub total_additions: usize,
@@ -597,11 +862,39 @@ pub struct DiffSummary {
     pub risk: Option<DiffRiskReport>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthMethod {
+    LocalOnly,
+    Bearer,
+    Tailscale,
+    CloudflareAccess,
+    InternalMcp,
+}
+
+impl AuthMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local-only",
+            Self::Bearer => "bearer",
+            Self::Tailscale => "tailscale",
+            Self::CloudflareAccess => "cloudflare-access",
+            Self::InternalMcp => "internal-mcp",
+        }
+    }
+}
+
+impl std::fmt::Display for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthIdentity {
     pub subject: String,
     pub email: Option<String>,
-    pub method: String,
+    pub method: AuthMethod,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -616,10 +909,125 @@ pub struct ProviderHealth {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum HarnessPolicy {
+    #[default]
+    Auto,
+    Freehand,
+    Standard,
+}
+
+impl HarnessPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Freehand => "freehand",
+            Self::Standard => "standard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Freehand,
+    #[default]
+    Standard,
+}
+
+impl HarnessKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Freehand => "freehand",
+            Self::Standard => "standard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum McpToolProfile {
     #[default]
-    Full,
+    Base,
     Worker,
+    #[serde(alias = "full")]
+    Orchestrator,
+}
+
+impl McpToolProfile {
+    pub const BASE_TOOLS: &'static [&'static str] =
+        &["code_index", "code_slice", "code_grep", "code_diff"];
+
+    pub const WORKER_TOOLS: &'static [&'static str] = &[
+        "swarm_status",
+        "swarm_post_message",
+        "swarm_read_board",
+        "code_index",
+        "code_slice",
+        "code_grep",
+        "code_diff",
+    ];
+
+    pub const ORCHESTRATOR_TOOLS: &'static [&'static str] = &[
+        "orchestrator_capabilities",
+        "pause_all",
+        "swarm_status",
+        "swarm_add_worker",
+        "swarm_post_message",
+        "swarm_read_board",
+        "swarm_kill_worker",
+        "delegate_task",
+        "task_status",
+        "task_cancel",
+        "task_diff",
+        "task_merge",
+        "thread_list",
+        "thread_read",
+        "thread_send",
+        "thread_fork",
+        "orch_stats",
+        "code_index",
+        "code_slice",
+        "code_grep",
+        "code_diff",
+        "compaction_econ",
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Worker => "worker",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
+
+    pub fn allowed_tools(self) -> &'static [&'static str] {
+        match self {
+            Self::Base => Self::BASE_TOOLS,
+            Self::Worker => Self::WORKER_TOOLS,
+            Self::Orchestrator => Self::ORCHESTRATOR_TOOLS,
+        }
+    }
+
+    pub fn allows_tool(self, name: &str) -> bool {
+        self.allowed_tools().contains(&name)
+    }
+
+    /// Internal t3rs MCP tools pre-approved when approvals are relayed.
+    /// Derived from the same canonical profile table as tool listing and authorization.
+    pub fn preapproved_tools(self, mode: RuntimeMode) -> Vec<&'static str> {
+        match self {
+            Self::Base => Self::BASE_TOOLS.to_vec(),
+            Self::Worker => Self::WORKER_TOOLS.to_vec(),
+            Self::Orchestrator => Self::ORCHESTRATOR_TOOLS
+                .iter()
+                .copied()
+                .filter(|&name| {
+                    name != "pause_all"
+                        && (name != "task_merge" || mode == RuntimeMode::AutoAcceptEdits)
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -631,7 +1039,88 @@ pub struct McpInjectionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cua_binary_path: Option<PathBuf>,
     #[serde(default)]
+    pub computer_use_enabled: bool,
+    #[serde(default)]
     pub tool_profile: McpToolProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    Core,
+    Daily,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: Uuid,
+    pub scope: String,
+    pub kind: MemoryKind,
+    pub mem_key: String,
+    pub content: String,
+    pub confidence: f64,
+    pub access_count: u64,
+    pub last_accessed_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub superseded_by: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryHit {
+    pub entry: MemoryEntry,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanvasFrame {
+    pub thread_id: Uuid,
+    pub frame_id: String,
+    pub revision: u64,
+    pub title: String,
+    pub mime_type: String,
+    pub blob_hash: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationItem {
+    pub seq: i64,
+    pub dedupe_key: String,
+    pub kind: String,
+    pub thread_id: Option<Uuid>,
+    pub title: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedProviderHold {
+    pub provider: ProviderId,
+    pub model: Option<String>,
+    pub until: DateTime<Utc>,
+    pub reason: String,
+    pub failure_class: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePreviewEntry {
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedRunAction {
+    Promote,
+    Hold,
+    Unhold,
+    Withdraw,
 }
 
 #[cfg(test)]
@@ -658,6 +1147,66 @@ mod tests {
             "\"open-code\""
         );
         assert_eq!(ProviderId::OpenCode.as_str(), "opencode");
+        assert_eq!(
+            serde_json::to_string(&ProviderId::Antigravity).unwrap(),
+            "\"antigravity\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProviderId::GeminiWeb).unwrap(),
+            "\"gemini-web\""
+        );
+        assert_eq!(ProviderId::GeminiWeb.as_str(), "gemini-web");
+        assert_eq!(ProviderId::GeminiWeb.display_name(), "Gemini Web");
+        assert_eq!(
+            serde_json::from_str::<ProviderId>("\"gemini-web\"").unwrap(),
+            ProviderId::GeminiWeb
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderId>("\"gemini_web\"").unwrap(),
+            ProviderId::GeminiWeb
+        );
+    }
+
+    #[test]
+    fn unknown_provider_roundtrip_preserves_original_value() {
+        let provider: ProviderId = serde_json::from_str("\"future-provider\"").unwrap();
+        assert_eq!(
+            serde_json::to_string(&provider).unwrap(),
+            "\"future-provider\""
+        );
+    }
+
+    #[test]
+    fn provider_input_accepts_supported_values_and_rejects_unknown_values() {
+        assert_eq!(
+            serde_json::from_str::<ProviderInput>("\"open-code\"")
+                .unwrap()
+                .into_provider_id(),
+            ProviderId::OpenCode
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderInput>("\"antigravity\"")
+                .unwrap()
+                .into_provider_id(),
+            ProviderId::Antigravity
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderInput>("\"gemini-web\"")
+                .unwrap()
+                .into_provider_id(),
+            ProviderId::GeminiWeb
+        );
+        let error = serde_json::from_str::<ProviderInput>("\"future-provider\"")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown provider 'future-provider'"));
+    }
+
+    #[test]
+    fn model_selection_input_rejects_unknown_provider_without_changing_stored_type() {
+        let json = r#"{"provider":"future-provider","model":"future-model"}"#;
+        assert!(serde_json::from_str::<ModelSelectionInput>(json).is_err());
+        assert!(serde_json::from_str::<ModelSelection>(json).is_ok());
     }
 
     #[test]
@@ -734,6 +1283,272 @@ mod tests {
         }]);
         assert_eq!(real_env.tier, UndoTier::NoUndo);
     }
+
+    #[test]
+    fn mcp_tool_profile_tiers_and_preapproved_lists_stay_in_sync() {
+        assert_eq!(McpToolProfile::default(), McpToolProfile::Base);
+        assert_eq!(McpToolProfile::Base.allowed_tools().len(), 4);
+        assert_eq!(McpToolProfile::Worker.allowed_tools().len(), 7);
+        assert_eq!(McpToolProfile::Orchestrator.allowed_tools().len(), 22);
+        assert!(!McpToolProfile::Worker.allows_tool("compaction_econ"));
+        assert!(!McpToolProfile::Base.allows_tool("delegate_task"));
+        assert!(McpToolProfile::Base.allows_tool("code_grep"));
+        assert!(McpToolProfile::Orchestrator.allows_tool("compaction_econ"));
+
+        assert_eq!(
+            serde_json::from_str::<McpToolProfile>("\"full\"").unwrap(),
+            McpToolProfile::Orchestrator
+        );
+        assert_eq!(
+            serde_json::to_string(&McpToolProfile::Orchestrator).unwrap(),
+            "\"orchestrator\""
+        );
+        assert_eq!(
+            McpToolProfile::Base
+                .preapproved_tools(RuntimeMode::ApprovalRequired)
+                .len(),
+            4
+        );
+        assert_eq!(
+            McpToolProfile::Worker
+                .preapproved_tools(RuntimeMode::AutoAcceptEdits)
+                .len(),
+            7
+        );
+        assert_eq!(
+            McpToolProfile::Orchestrator
+                .preapproved_tools(RuntimeMode::ApprovalRequired)
+                .len(),
+            20
+        );
+        assert_eq!(
+            McpToolProfile::Orchestrator
+                .preapproved_tools(RuntimeMode::AutoAcceptEdits)
+                .len(),
+            21
+        );
+    }
+
+    #[test]
+    fn harness_policy_and_kind_defaults_and_serde_roundtrip() {
+        assert_eq!(HarnessPolicy::default(), HarnessPolicy::Auto);
+        assert_eq!(HarnessKind::default(), HarnessKind::Standard);
+        for (policy, wire) in [
+            (HarnessPolicy::Auto, "\"auto\""),
+            (HarnessPolicy::Freehand, "\"freehand\""),
+            (HarnessPolicy::Standard, "\"standard\""),
+        ] {
+            assert_eq!(serde_json::to_string(&policy).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<HarnessPolicy>(wire).unwrap(), policy);
+        }
+        for (kind, wire) in [
+            (HarnessKind::Freehand, "\"freehand\""),
+            (HarnessKind::Standard, "\"standard\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<HarnessKind>(wire).unwrap(), kind);
+        }
+    }
+
+    #[test]
+    fn structured_handoff_validates_and_formats_compactly() {
+        let valid = StructuredHandoff {
+            status: "done".into(),
+            facts: vec!["Added annotations".into(), "Wired cache".into()],
+            evidence: vec!["cargo test -p t3-mcp passed".into()],
+            uncertainties: vec!["None".into()],
+            files: vec!["crates/mcp/src/lib.rs".into()],
+            next_action: "Request review".into(),
+        };
+        valid.validate().unwrap();
+        let compact = valid.format_compact();
+        assert!(compact.contains("status: done"));
+        assert!(compact.contains("facts: Added annotations; Wired cache"));
+        assert!(compact.contains("evidence: cargo test -p t3-mcp passed"));
+        assert!(compact.contains("uncertainties: None"));
+        assert!(compact.contains("files: crates/mcp/src/lib.rs"));
+        assert!(compact.contains("next_action: Request review"));
+
+        let missing_evidence = StructuredHandoff {
+            status: "done".into(),
+            facts: vec![],
+            evidence: vec![],
+            uncertainties: vec![],
+            files: vec![],
+            next_action: "merge".into(),
+        };
+        assert!(missing_evidence.validate().is_err());
+
+        let empty_status = StructuredHandoff {
+            status: "   ".into(),
+            facts: vec!["fact".into()],
+            evidence: vec![],
+            uncertainties: vec![],
+            files: vec![],
+            next_action: "merge".into(),
+        };
+        assert!(empty_status.validate().is_err());
+    }
+
+    #[test]
+    fn swarm_worker_role_defaults_to_worker_and_roundtrips() {
+        assert_eq!(SwarmWorkerRole::default(), SwarmWorkerRole::Worker);
+        assert_eq!(SwarmWorkerRole::Worker.as_str(), "worker");
+        assert_eq!(SwarmWorkerRole::Reviewer.as_str(), "reviewer");
+        let spec: SwarmWorkerSpec =
+            serde_json::from_str(r#"{"name":"coder","brief":"implement"}"#).unwrap();
+        assert_eq!(spec.role, SwarmWorkerRole::Worker);
+        let rev: SwarmWorkerSpec =
+            serde_json::from_str(r#"{"name":"auditor","brief":"review","role":"reviewer"}"#)
+                .unwrap();
+        assert_eq!(rev.role, SwarmWorkerRole::Reviewer);
+    }
+
+    #[test]
+    fn finite_enums_preserve_wire_json_compatibility() {
+        for (role, wire) in [
+            (SwarmRole::Coordinator, "\"coordinator\""),
+            (SwarmRole::Worker, "\"worker\""),
+            (SwarmRole::Reviewer, "\"reviewer\""),
+        ] {
+            assert_eq!(serde_json::to_string(&role).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<SwarmRole>(wire).unwrap(), role);
+            assert_eq!(role.as_str().parse::<SwarmRole>().unwrap(), role);
+        }
+        for (state, wire) in [
+            (SwarmMemberState::Waiting, "\"waiting\""),
+            (SwarmMemberState::Working, "\"working\""),
+            (SwarmMemberState::Killed, "\"killed\""),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<SwarmMemberState>(wire).unwrap(),
+                state
+            );
+            assert_eq!(state.as_str().parse::<SwarmMemberState>().unwrap(), state);
+        }
+        for (kind, wire) in [
+            (PendingRequestKind::ToolApproval, "\"tool_approval\""),
+            (PendingRequestKind::UserQuestion, "\"user_question\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<PendingRequestKind>(wire).unwrap(),
+                kind
+            );
+        }
+        for (method, wire) in [
+            (AuthMethod::LocalOnly, "\"local-only\""),
+            (AuthMethod::Bearer, "\"bearer\""),
+            (AuthMethod::Tailscale, "\"tailscale\""),
+            (AuthMethod::CloudflareAccess, "\"cloudflare-access\""),
+            (AuthMethod::InternalMcp, "\"internal-mcp\""),
+        ] {
+            assert_eq!(serde_json::to_string(&method).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<AuthMethod>(wire).unwrap(), method);
+        }
+        assert_eq!(
+            DiffFileStatus::from_git_status("D"),
+            DiffFileStatus::Deleted
+        );
+        assert_eq!(
+            DiffFileStatus::from_git_status("??"),
+            DiffFileStatus::Untracked
+        );
+        assert_eq!(
+            DiffFileStatus::from_git_status("R100"),
+            DiffFileStatus::Renamed
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmRole {
+    Coordinator,
+    #[default]
+    Worker,
+    Reviewer,
+}
+
+impl SwarmRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
+impl std::fmt::Display for SwarmRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SwarmRole {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "coordinator" => Ok(Self::Coordinator),
+            "worker" => Ok(Self::Worker),
+            "reviewer" => Ok(Self::Reviewer),
+            _ => Err(crate::CoreError::InvalidArgument(format!(
+                "unknown swarm role '{s}'"
+            ))),
+        }
+    }
+}
+
+impl From<SwarmWorkerRole> for SwarmRole {
+    fn from(role: SwarmWorkerRole) -> Self {
+        match role {
+            SwarmWorkerRole::Worker => Self::Worker,
+            SwarmWorkerRole::Reviewer => Self::Reviewer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmMemberState {
+    #[default]
+    Waiting,
+    Working,
+    Killed,
+}
+
+impl SwarmMemberState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Working => "working",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+impl std::fmt::Display for SwarmMemberState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SwarmMemberState {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "waiting" => Ok(Self::Waiting),
+            "working" => Ok(Self::Working),
+            "killed" => Ok(Self::Killed),
+            _ => Err(crate::CoreError::InvalidArgument(format!(
+                "unknown swarm member state '{s}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -744,8 +1559,8 @@ pub struct SwarmMember {
     pub provider: ProviderId,
     pub model: String,
     pub effort: Option<String>,
-    pub state: String,
-    pub role: String,
+    pub state: SwarmMemberState,
+    pub role: SwarmRole,
     pub last_read_seq: i64,
     pub created_at: DateTime<Utc>,
 }
@@ -771,13 +1586,32 @@ pub struct SwarmBoardSnapshot {
     pub head_seq: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmWorkerRole {
+    #[default]
+    Worker,
+    Reviewer,
+}
+
+impl SwarmWorkerRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SwarmWorkerSpec {
     pub name: String,
     pub brief: String,
-    pub provider: Option<ProviderId>,
+    pub provider: Option<ProviderInput>,
     pub model: Option<String>,
     pub effort: Option<String>,
     #[serde(default)]
     pub isolation: IsolationMode,
+    #[serde(default)]
+    pub role: SwarmWorkerRole,
 }

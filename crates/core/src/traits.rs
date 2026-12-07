@@ -1,8 +1,8 @@
 use crate::protocol::StreamEvent;
 use crate::types::{
-    Attachment, ContextHandoff, DbStats, InteractionMode, McpInjectionSpec, ModelSelection,
-    PendingResponse, Project, ProviderHealth, ProviderId, Run, RunStatus, RuntimeMode, SearchHit,
-    Thread, ThreadStatus, TurnItem, TurnItemKind,
+    Attachment, ContextHandoff, DbStats, HarnessKind, InteractionMode, McpInjectionSpec,
+    ModelSelection, PendingResponse, Project, ProviderHealth, ProviderId, Run, RunStatus,
+    RuntimeMode, SearchHit, Thread, ThreadStatus, TurnItem, TurnItemKind,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -17,10 +17,14 @@ pub enum CoreError {
     NotFound(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("provider error: {0}")]
     Provider(String),
+    #[error("provider unavailable: {0}")]
+    ProviderUnavailable(String),
     #[error("git error: {0}")]
     Git(String),
     #[error("auth error: {0}")]
@@ -31,20 +35,71 @@ pub enum CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+/// Structured prompt payload passed to a provider driver for a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptPayload {
+    /// Standard single-block user prompt.
+    Text(String),
+    /// Claude slash invocation paired with optional preceding context kept in
+    /// its own text block so Claude resolves the slash command cleanly.
+    ClaudeSlash {
+        command: String,
+        context: Option<String>,
+    },
+}
+
+impl PromptPayload {
+    pub fn text(prompt: impl Into<String>) -> Self {
+        Self::Text(prompt.into())
+    }
+
+    pub fn claude_slash(command: impl Into<String>, context: Option<String>) -> Self {
+        Self::ClaudeSlash {
+            command: command.into(),
+            context,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::ClaudeSlash { command, .. } => command,
+        }
+    }
+
+    pub fn claude_slash_context(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => None,
+            Self::ClaudeSlash { context, .. } => context.as_deref(),
+        }
+    }
+}
+
+impl From<String> for PromptPayload {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<&str> for PromptPayload {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_owned())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
     pub thread_id: Uuid,
     pub run_id: Uuid,
     pub workspace_dir: PathBuf,
-    pub prompt: String,
-    /// When set, keep the Claude slash invocation in `prompt` as its own text block.
-    pub claude_slash_context: Option<String>,
+    pub prompt: PromptPayload,
     pub model_selection: ModelSelection,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
     pub resume_session_id: Option<String>,
     pub attachments: Vec<Attachment>,
     pub mcp_injection: Option<McpInjectionSpec>,
+    pub harness_kind: HarnessKind,
 }
 
 #[async_trait]
@@ -91,8 +146,20 @@ pub struct NewTurnItem {
     pub searchable_text: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct FinishRunOutcome {
+    pub status: RunStatus,
+    pub provider_session_id: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub duration_ms: u64,
+    pub error_message: Option<String>,
+}
+
 #[async_trait]
-#[allow(clippy::too_many_arguments)]
 pub trait Store: Send + Sync {
     async fn create_project(&self, title: String, workspace_root: PathBuf) -> CoreResult<Project>;
     async fn list_projects(&self) -> CoreResult<Vec<Project>>;
@@ -122,19 +189,7 @@ pub trait Store: Send + Sync {
 
     async fn create_run(&self, run: Run) -> CoreResult<Run>;
     async fn list_runs(&self, thread_id: Uuid) -> CoreResult<Vec<Run>>;
-    async fn finish_run(
-        &self,
-        run_id: Uuid,
-        status: RunStatus,
-        provider_session_id: Option<String>,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        cache_read_tokens: Option<u64>,
-        cache_creation_tokens: Option<u64>,
-        reasoning_tokens: Option<u64>,
-        duration_ms: u64,
-        error_message: Option<String>,
-    ) -> CoreResult<()>;
+    async fn finish_run(&self, run_id: Uuid, outcome: FinishRunOutcome) -> CoreResult<()>;
 
     async fn append_turn_item(&self, item: NewTurnItem) -> CoreResult<TurnItem>;
     async fn list_turn_items(

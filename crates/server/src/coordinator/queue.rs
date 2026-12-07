@@ -45,12 +45,15 @@ impl RunCoordinator {
                             .as_ref()
                             .is_none_or(|model| *model == run.model)
                         && !*run.cancel.borrow()
+                        && !run.compacting.load(Ordering::SeqCst)
                 })
                 .map(|run| (run.id, run.driver.clone()));
             (run.is_some(), steer)
         };
         if let Some((run_id, driver)) = steer
-            && driver.send_steer(run_id, message.prompt.clone()).await?
+            && driver
+                .send_steer(run_id, self.0.secrets.mask(&message.prompt))
+                .await?
         {
             self.append(prompt_item(id, run_id, &message)).await?;
             return Ok(run_id);
@@ -90,7 +93,7 @@ impl RunCoordinator {
         if let Some((hold, _)) = self.0.holds.blocking(selection, None) {
             return Err(CoreError::Provider(format_worker_error(
                 FailureClass::UsageLimit,
-                selection.provider,
+                selection.provider.clone(),
                 &selection.model,
                 Some(&hold.until.to_rfc3339()),
                 &format!("provider is held until its limit resets: {}", hold.reason),
@@ -195,48 +198,12 @@ impl RunCoordinator {
         meta: QueuedMeta,
         busy: bool,
     ) -> CoreResult<Uuid> {
-        let id = Uuid::new_v4();
-        let item = prompt_item(thread.id, id, &message);
-        let selection = message
-            .model_selection
-            .unwrap_or_else(|| thread.model_selection.clone());
+        let params = build_queued_run_params(&self.0.secrets, thread, message, meta);
+        let id = params.run.id;
         let (run, item) = self
             .0
             .store
-            .enqueue_run(
-                Run {
-                    id,
-                    thread_id: thread.id,
-                    ordinal: 0,
-                    provider: selection.provider,
-                    model: selection.model.clone(),
-                    effort: selection.effort.clone(),
-                    status: RunStatus::Queued,
-                    prompt: message.prompt,
-                    provider_session_id: None,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_tokens: None,
-                    cache_creation_tokens: None,
-                    reasoning_tokens: None,
-                    duration_ms: None,
-                    error_message: None,
-                    started_at: Utc::now(),
-                    completed_at: None,
-                },
-                item,
-                QueuedRunInput {
-                    model_selection: selection,
-                    attachment_ids: message.attachment_ids,
-                    notify_parent: meta.notify_parent,
-                    wake_depth: meta.wake_depth,
-                    mode_ceiling: meta.mode_ceiling,
-                    verify_fix_depth: meta.verify_fix_depth,
-                    last_verify_signature: meta.last_verify_signature,
-                    verify_dead_ends: meta.verify_dead_ends,
-                    fallback_attempts: meta.fallback_attempts,
-                },
-            )
+            .enqueue_run(params.run, params.item, params.input)
             .await?;
         self.cancel_quota_timer(thread.id);
         if busy {
@@ -294,7 +261,8 @@ impl RunCoordinator {
         if paused {
             for thread_id in self.0.store.queued_threads().await? {
                 for run in self.0.store.list_queued_runs(thread_id).await? {
-                    if !self.user_run_pending(run.id)
+                    if !run.held
+                        && !self.user_run_pending(run.id)
                         && let Some(announced) = self.0.holds.pause_blocking(run.id)
                         && !announced
                     {
@@ -337,7 +305,7 @@ impl RunCoordinator {
             })
         {
             for run in store.list_queued_runs(thread.id).await? {
-                if self.user_run_pending(run.id) {
+                if !run.held && self.user_run_pending(run.id) {
                     next = store.queued_run(thread.id, run.id).await?;
                     break;
                 }
@@ -369,22 +337,36 @@ impl RunCoordinator {
                 Ok(None) => self.complete_queued_ticket(run_id),
                 Err(error) => {
                     self.complete_queued_ticket(run_id);
-                    let message =
-                        format_run_error(FailureClass::HarnessError, &error.to_string(), None);
+                    let message = format_run_error(
+                        FailureClass::HarnessError,
+                        &self.0.secrets.mask(&error.to_string()),
+                        None,
+                    );
                     store
                         .finish_run(
                             run_id,
-                            RunStatus::Failed,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            0,
-                            Some(message.clone()),
+                            FinishRunOutcome {
+                                status: RunStatus::Failed,
+                                provider_session_id: None,
+                                input_tokens: None,
+                                output_tokens: None,
+                                cache_read_tokens: None,
+                                cache_creation_tokens: None,
+                                reasoning_tokens: None,
+                                duration_ms: 0,
+                                error_message: Some(message.clone()),
+                            },
                         )
                         .await?;
+                    self.notify(
+                        format!("run:{run_id}:run_failed"),
+                        "run_failed",
+                        thread.id,
+                        "run failed",
+                        &message,
+                    )
+                    .await;
+                    self.discard_wake_delivery(thread.id, run_id).await;
                     self.emit(WsServerMessage::RunStatusChanged {
                         thread_id: thread.id,
                         run_id,
@@ -406,11 +388,64 @@ impl RunCoordinator {
         if model.provider == ProviderId::GeminiApp {
             crate::gemini_app::validate_selection(model)?;
         }
+        if model.provider == ProviderId::GeminiWeb {
+            crate::gemini_web::validate_selection(model)?;
+        }
         if model.model.trim().is_empty() {
             return Err(CoreError::InvalidArgument("model is required".into()));
         }
-        self.0.providers.get(model.provider).ok_or_else(|| {
+        self.0.providers.get(model.provider.clone()).ok_or_else(|| {
             CoreError::InvalidArgument(format!("provider {} is disabled", model.provider.as_str()))
         })
+    }
+}
+
+pub(super) fn build_queued_run_params(
+    secrets: &SecretMasker,
+    thread: &Thread,
+    mut message: Message,
+    meta: QueuedMeta,
+) -> t3_store::FollowupRunParams {
+    let id = Uuid::new_v4();
+    message.prompt = secrets.mask(&message.prompt);
+    let item = prompt_item(thread.id, id, &message);
+    let selection = message
+        .model_selection
+        .unwrap_or_else(|| thread.model_selection.clone());
+    t3_store::FollowupRunParams {
+        run: Run {
+            id,
+            thread_id: thread.id,
+            ordinal: 0,
+            provider: selection.provider.clone(),
+            model: selection.model.clone(),
+            effort: selection.effort.clone(),
+            status: RunStatus::Queued,
+            prompt: message.prompt,
+            provider_session_id: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            error_message: None,
+            started_at: Utc::now(),
+            completed_at: None,
+        },
+        item,
+        input: QueuedRunInput {
+            held: false,
+            priority: 0,
+            model_selection: selection,
+            attachment_ids: message.attachment_ids,
+            notify_parent: meta.notify_parent,
+            wake_depth: meta.wake_depth,
+            mode_ceiling: meta.mode_ceiling,
+            verify_fix_depth: meta.verify_fix_depth,
+            last_verify_signature: meta.last_verify_signature,
+            verify_dead_ends: meta.verify_dead_ends,
+            fallback_attempts: meta.fallback_attempts,
+        },
     }
 }

@@ -1,12 +1,12 @@
 use crate::coordinator::RunCoordinator;
-use chrono::Utc;
-use rusqlite::params;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, OnceLock},
 };
-use t3_core::{CoreError, CoreResult, DiffSummary, InteractionMode, Store, Thread};
+use t3_core::{
+    CoreError, CoreResult, DiffSummary, InteractionMode, Store, SwarmMemberState, Thread,
+};
 use t3_git::{GitManager, MergeOutcome};
 use t3_mcp::{TaskMergeResult, WorktreeChange, WorktreeOverlap};
 use uuid::Uuid;
@@ -58,7 +58,20 @@ impl RunCoordinator {
 
     pub async fn diff(&self, id: Uuid, ignore_whitespace: bool) -> CoreResult<DiffSummary> {
         let thread = self.0.store.get_thread(id).await?;
-        GitManager::diff_summary(&self.workspace(&thread).await?, ignore_whitespace).await
+        let workspace = self.workspace(&thread).await?;
+        if !GitManager::has_git_metadata(&workspace).await {
+            return Ok(DiffSummary {
+                workspace_path: workspace,
+                git_managed: false,
+                branch: None,
+                clean: true,
+                total_additions: 0,
+                total_deletions: 0,
+                files: Vec::new(),
+                risk: None,
+            });
+        }
+        GitManager::diff_summary(&workspace, ignore_whitespace).await
     }
 
     pub async fn child_worktree_diff(
@@ -158,20 +171,11 @@ impl RunCoordinator {
                     match (remove_res, branch_res, prune_res) {
                         (Ok(()), Ok(()), Ok(())) => {
                             cleaned_up = true;
-                            let cid = ctx.child.id.to_string();
-                            let now =
-                                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-                            if let Err(error) = self
-                                    .sql(move |db| {
-                                        db.execute(
-                                            "UPDATE threads SET worktree_path = NULL, branch = NULL, updated_at = ?2 WHERE id = ?1",
-                                            params![cid, now],
-                                        )
-                                    })
-                                    .await
-                                {
-                                    tracing::warn!(%error, child_id = %ctx.child.id, "Could not clear merged child worktree metadata");
-                                }
+                            if let Err(error) =
+                                self.0.store.clear_thread_worktree(ctx.child.id).await
+                            {
+                                tracing::warn!(%error, child_id = %ctx.child.id, "Could not clear merged child worktree metadata");
+                            }
                         }
                         (r, b, p) => {
                             let mut errs = Vec::new();
@@ -282,7 +286,7 @@ impl RunCoordinator {
                 board
                     .members
                     .into_iter()
-                    .filter(|member| member.state != "killed")
+                    .filter(|member| member.state != SwarmMemberState::Killed)
                     .map(|member| member.thread_id)
                     .collect::<std::collections::HashSet<_>>()
             })

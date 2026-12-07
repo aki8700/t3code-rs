@@ -1,69 +1,106 @@
-use super::*;
+use super::{
+    ActiveProcess, ActiveRunMap, ControlRequests, Input,
+    lifecycle::{GroupCleanup, RunGuard, already_reaped, configured_idle_timeout, wait_for_exit},
+    startup,
+    stream::{
+        ReadOutcome, StreamReadContext, exit_message, process_error, process_start_time,
+        read_events, read_tail_watching_limit, redact_stderr, write_input,
+    },
+};
+use crate::{parsers::provider_error, retry::TOOL_FAILURE_LOOP_ERROR_CODE};
+use serde_json::json;
+use std::{
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use t3_core::{
+    protocol::StreamEvent,
+    traits::{CoreError, CoreResult},
+    types::{HarnessKind, ProviderId, TurnItemKind},
+};
+#[cfg(unix)]
+use tokio::sync::watch;
+use tokio::{
+    process::Command,
+    sync::{mpsc, oneshot},
+};
+use uuid::Uuid;
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct TurnProcessConfig<'a> {
+    pub(crate) provider: ProviderId,
+    pub(crate) cmd: Command,
+    pub(crate) input: Input,
+    pub(crate) secret: Option<&'a str>,
+    pub(crate) tool_profile: t3_core::McpToolProfile,
+    pub(crate) harness_kind: HarnessKind,
+    pub(crate) idle_timeout: Duration,
+}
+
+impl<'a> TurnProcessConfig<'a> {
+    pub(crate) fn new(
+        provider: ProviderId,
+        cmd: Command,
+        input: Input,
+        secret: Option<&'a str>,
+        tool_profile: t3_core::McpToolProfile,
+    ) -> Self {
+        Self {
+            provider,
+            cmd,
+            input,
+            secret,
+            tool_profile,
+            harness_kind: HarnessKind::Standard,
+            idle_timeout: configured_idle_timeout(),
+        }
+    }
+
+    pub(crate) fn with_harness_kind(mut self, harness_kind: HarnessKind) -> Self {
+        self.harness_kind = harness_kind;
+        self
+    }
+}
+
 pub(crate) async fn run_turn_with_profile(
     active: &ActiveRunMap,
     run_id: Uuid,
-    provider: ProviderId,
-    cmd: Command,
-    input: Input,
-    secret: Option<&str>,
-    tool_profile: t3_core::McpToolProfile,
+    config: TurnProcessConfig<'_>,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> CoreResult<()> {
-    run_turn_inner(
-        active,
-        run_id,
-        provider,
-        cmd,
-        input,
-        secret,
-        tool_profile,
-        tx,
-        configured_idle_timeout(),
-    )
-    .await
+    run_turn_inner(active, run_id, config, tx).await
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(super) async fn run_turn_with_idle_timeout(
     active: &ActiveRunMap,
     run_id: Uuid,
-    provider: ProviderId,
-    cmd: Command,
-    input: Input,
-    secret: Option<&str>,
+    mut config: TurnProcessConfig<'_>,
     tx: mpsc::UnboundedSender<StreamEvent>,
     idle_timeout: Duration,
 ) -> CoreResult<()> {
-    run_turn_inner(
-        active,
-        run_id,
-        provider,
-        cmd,
-        input,
-        secret,
-        t3_core::McpToolProfile::Full,
-        tx,
-        idle_timeout,
-    )
-    .await
+    config.idle_timeout = idle_timeout;
+    run_turn_inner(active, run_id, config, tx).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_turn_inner(
     active: &ActiveRunMap,
     run_id: Uuid,
-    provider: ProviderId,
-    mut cmd: Command,
-    input: Input,
-    secret: Option<&str>,
-    tool_profile: t3_core::McpToolProfile,
+    config: TurnProcessConfig<'_>,
     tx: mpsc::UnboundedSender<StreamEvent>,
-    idle_timeout: Duration,
 ) -> CoreResult<()> {
+    let TurnProcessConfig {
+        provider,
+        mut cmd,
+        input,
+        secret,
+        tool_profile,
+        harness_kind,
+        idle_timeout,
+    } = config;
     cmd.stdin(if matches!(input, Input::None) {
         Stdio::null()
     } else {
@@ -80,7 +117,11 @@ async fn run_turn_inner(
     #[cfg(not(unix))]
     let (stop, stop_rx) = oneshot::channel();
     let already_active = || CoreError::Provider(format!("run {run_id} is already active"));
-    if active.lock().unwrap().contains_key(&run_id) {
+    if active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&run_id)
+    {
         return Err(already_active());
     }
     // The active-run lock is a std mutex, so it is never held while the CLI execs.
@@ -94,8 +135,12 @@ async fn run_turn_inner(
             provider.display_name()
         ))
     })?;
+    #[cfg(unix)]
+    let child_pid = child.id().ok_or_else(|| {
+        CoreError::Provider("spawned CLI process exited before PID could be read".into())
+    })?;
     let (mut child, guard) = {
-        let mut runs = active.lock().unwrap();
+        let mut runs = active.lock().unwrap_or_else(|e| e.into_inner());
         if runs.contains_key(&run_id) {
             #[cfg(unix)]
             GroupCleanup(child.id()).kill();
@@ -103,11 +148,10 @@ async fn run_turn_inner(
         }
         #[cfg(unix)]
         if !startup::has_hook()
-            && let Some(pid) = child.id()
-            && let Some(start_time) = process_start_time(pid)
+            && let Some(start_time) = process_start_time(child_pid)
         {
             let _ = tx.send(StreamEvent::ProcessStarted {
-                process_group_id: pid as i32,
+                process_group_id: child_pid as i32,
                 start_time,
             });
         }
@@ -115,7 +159,7 @@ async fn run_turn_inner(
             run_id,
             ActiveProcess {
                 #[cfg(unix)]
-                pid: child.id().expect("newly spawned child"),
+                pid: child_pid,
                 #[cfg(unix)]
                 released: release_rx,
                 stdin_tx: matches!(input, Input::StreamJson(_)).then_some(steer_tx.clone()),
@@ -137,8 +181,14 @@ async fn run_turn_inner(
         )
     };
 
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::Provider("spawned CLI process missing piped stdout".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| CoreError::Provider("spawned CLI process missing piped stderr".into()))?;
     let stdin = child.stdin.take();
     let (close_tx, close_rx) = oneshot::channel();
     let (reader_stop_tx, reader_stop_rx) = oneshot::channel();
@@ -165,7 +215,7 @@ async fn run_turn_inner(
             }?;
             #[cfg(unix)]
             {
-                let pid = child.id().expect("unreaped child");
+                let pid = child.id().unwrap_or(child_pid);
                 let result = tokio::select! {
                     result = wait_for_exit(pid) => result,
                     Ok(()) = reader_stop_rx => {
@@ -196,19 +246,22 @@ async fn run_turn_inner(
             wait,
             read_events(
                 stdout,
-                provider,
-                secret,
-                &tx,
-                steer_supported.then_some(&steer_tx),
-                &control_requests,
-                close_tx,
-                reader_stop_tx,
-                idle_timeout,
-                tool_profile,
+                StreamReadContext {
+                    provider: provider.clone(),
+                    secret,
+                    tx: &tx,
+                    steer: steer_supported.then_some(&steer_tx),
+                    control_requests: &control_requests,
+                    close_stdin: close_tx,
+                    stop_process: reader_stop_tx,
+                    idle_timeout,
+                    tool_profile,
+                    harness_kind,
+                },
             ),
             read_tail_watching_limit(
                 stderr,
-                provider,
+                provider.clone(),
                 Arc::clone(&stderr_limit),
                 Arc::clone(&stderr_stop)
             ),
@@ -219,7 +272,10 @@ async fn run_turn_inner(
                 status,
                 terminal,
                 stderr,
-                stderr_limit.lock().unwrap().clone(),
+                stderr_limit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
             )
         })
     };
@@ -274,8 +330,8 @@ async fn run_turn_inner(
             reset_at: None,
             error_code: None,
         }
-    } else if matches!(terminal, Some(StreamEvent::RateLimited { .. })) {
-        terminal.expect("rate-limit event")
+    } else if let Some(rate_limited @ StreamEvent::RateLimited { .. }) = terminal {
+        rate_limited
     } else if !status.success() {
         let stderr = redact_stderr(&String::from_utf8_lossy(&stderr), secret);
         let (detail, reset_at, error_code) = match &terminal {

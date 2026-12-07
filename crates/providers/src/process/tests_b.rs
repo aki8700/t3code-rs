@@ -20,50 +20,6 @@ fn failure_notice_uses_steering_or_a_system_notice_fallback() {
 }
 
 #[tokio::test]
-async fn antigravity_passes_prompt_via_print_and_parses_event_stream() {
-    let fixture = Fixture::new(
-        r#"
-last=""
-prev=""
-for arg in "$@"; do
-    prev="$last"
-    last="$arg"
-done
-[ "$prev" = --print ]
-[ "$last" = hello ]
-printf '%s\n' \
-  '{"event":"init","conversation_id":"fake-agy"}' \
-  '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK"}}' \
-  '{"event":"result","result":{"conversation_id":"fake-agy","status":"SUCCESS","response":"OK\n","usage":{"input_tokens":5,"output_tokens":2}}}'
-"#,
-    );
-    let driver = AntigravityDriver::new(fixture.binary());
-    let req = test_request(ProviderId::Antigravity);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    tokio::time::timeout(Duration::from_secs(5), driver.run_turn(req, tx))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(receive(&mut rx).await, Some(StreamEvent::SessionStarted { provider_session_id }) if provider_session_id == "fake-agy")
-    );
-    assert!(
-        matches!(receive(&mut rx).await, Some(StreamEvent::AssistantDelta { text }) if text == "OK")
-    );
-    assert!(matches!(
-        receive(&mut rx).await,
-        Some(StreamEvent::Usage {
-            input_tokens: Some(5),
-            output_tokens: Some(2),
-            ..
-        })
-    ));
-    assert!(
-        matches!(receive(&mut rx).await, Some(StreamEvent::Completed { final_text: Some(t) }) if t == "OK\n")
-    );
-}
-
-#[tokio::test]
 async fn interrupt_escalates_to_kill_for_the_entire_group() {
     check_group_cleanup(true).await;
 }
@@ -218,10 +174,13 @@ printf '"}\n'
     run_turn_with_idle_timeout(
         &ActiveRunMap::default(),
         Uuid::new_v4(),
-        ProviderId::Claude,
-        command(&fixture.binary()),
-        Input::None,
-        None,
+        TurnProcessConfig::new(
+            ProviderId::Claude,
+            command(&fixture.binary()),
+            Input::None,
+            None,
+            t3_core::McpToolProfile::Orchestrator,
+        ),
         tx,
         Duration::from_millis(600),
     )
@@ -244,22 +203,6 @@ exec /bin/sleep 60
     )
     .await;
     assert_completed_after_t3d_stop(&events);
-}
-
-#[tokio::test]
-async fn idle_timeout_still_stops_a_tool_that_never_finishes() {
-    let events = run_agy_fixture(
-            r#"
-printf '%s\n' '{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"run_command"}}'
-exec /bin/sleep 60
-"#,
-            Duration::from_secs(1),
-        )
-        .await;
-    assert!(
-        matches!(events.last(), Some(StreamEvent::Failed { message, .. }) if message.contains("run_command")),
-        "{events:?}"
-    );
 }
 
 #[tokio::test]
@@ -290,10 +233,13 @@ printf '%s\n' '{"type":"result","result":"ok"}'
         run_turn_with_idle_timeout(
             &running,
             run_id,
-            ProviderId::Claude,
-            command(&binary),
-            Input::StreamJson(json!("write a")),
-            None,
+            TurnProcessConfig::new(
+                ProviderId::Claude,
+                command(&binary),
+                Input::StreamJson(json!("write a")),
+                None,
+                t3_core::McpToolProfile::Orchestrator,
+            ),
             tx,
             Duration::from_millis(800),
         )

@@ -4,7 +4,7 @@ impl RunCoordinator {
     pub(super) async fn execute(&self, turn: RunningTurn) -> Option<RunningTurn> {
         let RunningTurn {
             thread,
-            request,
+            mut request,
             original_prompt,
             attachment_ids,
             mut cancellation,
@@ -19,15 +19,29 @@ impl RunCoordinator {
             verify_dead_ends,
             fallback_attempts,
             mcp_token,
+            harness_kind,
             swarm,
-            started_at: run_started_at,
             workspace_dir,
             verify_command,
+            compacting,
+            pre_turn_compact,
         } = turn;
         let started = Instant::now();
         let thread_id = thread.id;
         let run_id = request.run_id;
         let current_selection = request.model_selection.clone();
+        if let Some(plan) = pre_turn_compact {
+            self.run_pre_turn_auto_compact(
+                &thread,
+                &mut request,
+                plan,
+                &driver,
+                &workspace_dir,
+                &mut cancellation,
+            )
+            .await;
+            compacting.store(false, Ordering::SeqCst);
+        }
         let codex_usage_before = if request.model_selection.provider == ProviderId::Codex {
             if let Some(session_id) = request.resume_session_id.clone() {
                 let home = self
@@ -52,7 +66,10 @@ impl RunCoordinator {
         // Capture pre-run Git tree snapshot outside the global `active` lock (Astra B1)
         // so slow git subprocesses never block unrelated threads.
         let writes_workspace = thread.interaction_mode != InteractionMode::Plan
-            && current_selection.provider != ProviderId::GeminiApp;
+            && !matches!(
+                current_selection.provider,
+                ProviderId::GeminiApp | ProviderId::GeminiWeb
+            );
         let pre_tree = if writes_workspace {
             match GitManager::snapshot_tree(&workspace_dir).await {
                 Ok(Some(tree)) => match self
@@ -78,7 +95,8 @@ impl RunCoordinator {
         };
 
         let mut outcome = Outcome {
-            provider: request.model_selection.provider,
+            first_token_since: Some(Instant::now()),
+            provider: request.model_selection.provider.clone(),
             model: request.model_selection.model.clone(),
             session: request.resume_session_id.clone(),
             input: None,
@@ -157,21 +175,15 @@ impl RunCoordinator {
             tracing::warn!(%error, %run_id, "Could not clear finished provider process tracking");
         }
 
-        struct VerifyFailure {
-            command: String,
-            exit_code: Option<i32>,
-            timed_out: bool,
-            tail: String,
-            summary: String,
-            signature: String,
-        }
-        let mut verify_failure: Option<VerifyFailure> = None;
+        let mut verify_failure: Option<settle::VerifyFailure> = None;
         let mut verify_cancelled = false;
         let mut verify_failed_error: Option<String> = None;
+        let mut gate_audit_findings = Vec::new();
         if !*cancellation.borrow()
             && result.is_ok()
             && matches!(outcome.terminal, Some((RunStatus::Completed, _)))
             && writes_workspace
+            && should_run_verify_loop(harness_kind)
             && let Some(cmd) = verify_command
                 .as_deref()
                 .map(str::trim)
@@ -183,6 +195,15 @@ impl RunCoordinator {
                 .flatten();
             let tree_changed = pre_tree.is_some() && post_tree != pre_tree;
             if outcome.had_file_changes || verify_fix_depth > 0 || tree_changed {
+                let diff = match (pre_tree.as_deref(), post_tree.as_deref()) {
+                    (Some(pre), Some(post)) => {
+                        GitManager::diff_trees(&workspace_dir, pre, post, false).await
+                    }
+                    _ => GitManager::diff_summary(&workspace_dir, false).await,
+                };
+                if let Ok(diff) = diff {
+                    gate_audit_findings = crate::verify::audit_gate_integrity(&diff.files);
+                }
                 match crate::shell::run_shell_cancellable(
                     &workspace_dir,
                     crate::shell::ShellExecRequest {
@@ -241,7 +262,11 @@ impl RunCoordinator {
                         if out.cancelled {
                             verify_cancelled = true;
                         } else if out.timed_out || out.exit_code != Some(0) {
-                            let tail = redact_and_tail(&combined, 4_000);
+                            let redacted = redact_secrets(&combined);
+                            let tail = crate::verify::extract_diagnostic_excerpt(
+                                &redacted,
+                                crate::verify::VERIFY_LOG_MAX_CHARS,
+                            );
                             let signature = crate::verify::outcome_signature(
                                 out.exit_code,
                                 out.timed_out,
@@ -253,7 +278,7 @@ impl RunCoordinator {
                                 out.timed_out,
                                 &tail,
                             );
-                            verify_failure = Some(VerifyFailure {
+                            verify_failure = Some(settle::VerifyFailure {
                                 command: out.command.clone(),
                                 exit_code: out.exit_code,
                                 timed_out: out.timed_out,
@@ -291,7 +316,7 @@ impl RunCoordinator {
                 may_notify = !self
                     .0
                     .store
-                    .worker_posted_for_run(turn.board_id, name, run_id, run_started_at)
+                    .worker_posted_for_run(turn.board_id, name, run_id)
                     .await
                     .unwrap_or(false);
             }
@@ -312,10 +337,13 @@ impl RunCoordinator {
             None
         };
         let mut board_guard = match board_id {
-            Some(id) => Some(self.0.board_locks.get(id).write_owned().await),
+            Some(id) => Some(self.lock_board_by_id(id).await),
             None => None,
         };
-        let guard = self.lock_thread(thread_id).await;
+        let guard = match &board_guard {
+            Some(board) => board.lock_thread(thread_id).await,
+            None => self.lock_thread(thread_id).await,
+        };
         let cancelled = *cancellation.borrow() || verify_cancelled;
         let shutting_down_run = cancelled
             && self
@@ -324,9 +352,8 @@ impl RunCoordinator {
                 .is_some_and(|r| !r.stop_requested);
         // Persist a provider-reported terminal limit even if shutdown races finalization.
         // Other in-flight turns keep their session and inputs for crash recovery.
-        let terminal_limit = matches!(outcome.terminal, Some((RunStatus::RateLimited, _)))
-            || (matches!(outcome.terminal, Some((RunStatus::Failed, _)))
-                && outcome.failure_class == Some(FailureClass::UsageLimit));
+        let terminal_limit =
+            settle::is_terminal_limit(outcome.terminal.as_ref(), outcome.failure_class);
         if shutting_down_run && !terminal_limit {
             if let Err(error) = self.flush_output(thread_id, run_id, &mut outcome).await {
                 tracing::error!(%error, %run_id, "Could not keep the interrupted output");
@@ -340,199 +367,52 @@ impl RunCoordinator {
             }
             return None;
         }
-        let mut error_class = None;
-        let (mut status, mut error) = if cancelled && !shutting_down_run {
-            (RunStatus::Cancelled, Some("Interrupted".into()))
-        } else if let Err(error) = result
-            && !shutting_down_run
-        {
-            let message = error.to_string();
-            error_class = Some(classify_harness_failure(
-                current_selection.provider,
-                &message,
-                None,
-            ));
-            (RunStatus::Failed, Some(message))
+        let fallback_candidate = if outcome.hard_rate_limited && !outcome.had_side_effects {
+            self.pick_fallback_model(&current_selection, fallback_attempts)
         } else {
-            match outcome.terminal.take() {
-                Some(terminal) => {
-                    error_class = outcome.failure_class;
-                    terminal
-                }
-                None => {
-                    error_class = Some(FailureClass::HarnessError);
-                    (
-                        RunStatus::Failed,
-                        Some("provider ended without a completion event".into()),
-                    )
-                }
-            }
+            None
         };
-
-        let mut scheduled_auto_followup: Option<(Message, QueuedMeta)> = None;
-        let mut verify_passed = true;
-        if status == RunStatus::Completed
-            && let Some(failure) = verify_failure
-        {
-            verify_passed = false;
-            let max_fixes = self.0.settings.get().verify_max_auto_fixes.min(10) as u8;
-            let repeated = crate::verify::is_repeated_outcome(
-                &failure.signature,
-                last_verify_signature.as_deref(),
-                &verify_dead_ends,
-            );
-            if verify_fix_depth < max_fixes && !repeated {
-                let next_depth = verify_fix_depth + 1;
-                let fix_prompt = crate::verify::build_fix_prompt(
-                    &failure.command,
-                    failure.exit_code,
-                    failure.timed_out,
-                    &failure.summary,
-                    &failure.tail,
-                    next_depth,
-                    max_fixes,
-                    &verify_dead_ends,
-                );
-                let next_dead_ends = crate::verify::record_dead_end(
-                    verify_dead_ends,
-                    next_depth,
-                    failure.signature.clone(),
-                    failure.exit_code,
-                    failure.timed_out,
-                    failure.summary.clone(),
-                );
-                let notice = format!(
-                    "verify_command が失敗したため自動修正を試行します ({next_depth}/{max_fixes})"
-                );
-                let _ = self
-                    .append(NewTurnItem {
-                        thread_id,
-                        run_id,
-                        kind: TurnItemKind::SystemNotice,
-                        summary: Some(notice.clone()),
-                        payload: json!({
-                            "message": notice,
-                            "verify_fix_depth": next_depth,
-                            "verify_max_auto_fixes": max_fixes,
-                            "saw": failure.summary,
-                            "dead_ends_count": next_dead_ends.len(),
-                        }),
-                        searchable_text: None,
-                    })
-                    .await;
-                scheduled_auto_followup = Some((
-                    Message {
-                        prompt: fix_prompt,
-                        behavior: None,
-                        attachment_ids: Vec::new(),
-                        model_selection: Some(current_selection.clone()),
-                        auto_wake: false,
-                        mode_ceiling: None,
-                    },
-                    QueuedMeta {
-                        notify_parent,
-                        wake_depth,
-                        mode_ceiling: Some(
-                            mode_ceiling.unwrap_or((thread.runtime_mode, thread.interaction_mode)),
-                        ),
-                        verify_fix_depth: next_depth,
-                        last_verify_signature: Some(failure.signature),
-                        verify_dead_ends: next_dead_ends,
-                        fallback_attempts,
-                    },
-                ));
-            } else {
-                let (reason, notice, err_msg) = if repeated {
-                    (
-                        "same_result_twice",
-                        format!(
-                            "verify_command が同じ失敗を繰り返したため自動修正を打ち切りエスカレーションします（{}）",
-                            failure.summary
-                        ),
-                        format!(
-                            "verify_command repeated the same failure (escalated): {}",
-                            failure.summary
-                        ),
-                    )
-                } else {
-                    (
-                        "max_attempts_reached",
-                        format!(
-                            "verify_command が自動修正上限（{max_fixes} 回）に達したためエスカレーションします（{}）",
-                            failure.summary
-                        ),
-                        verify_failed_error.unwrap_or_else(|| "verify_command failed".into()),
-                    )
-                };
-                if max_fixes > 0 {
-                    let _ = self
-                        .append(NewTurnItem {
-                            thread_id,
-                            run_id,
-                            kind: TurnItemKind::SystemNotice,
-                            summary: Some(notice.clone()),
-                            payload: json!({
-                                "message": notice,
-                                "reason": reason,
-                                "verify_fix_depth": verify_fix_depth,
-                                "verify_max_auto_fixes": max_fixes,
-                                "saw": failure.summary,
-                                "dead_ends": verify_dead_ends,
-                            }),
-                            searchable_text: None,
-                        })
-                        .await;
-                }
-                status = RunStatus::Failed;
-                error = Some(err_msg);
-                error_class = Some(FailureClass::HarnessError);
-            }
-        } else if status == RunStatus::RateLimited
-            && outcome.hard_rate_limited
-            && !outcome.had_side_effects
-            && let Some((fallback_model, next_fallback_idx)) =
-                self.pick_fallback_model(&current_selection, fallback_attempts)
-        {
-            let notice = format!(
-                "クォータ上限を検知したためフォールバックモデル {}/{} へ自動切替します",
-                fallback_model.provider.as_str(),
-                fallback_model.model
-            );
+        let decision = settle::decide_terminal(settle::SettleInput {
+            cancelled,
+            shutting_down_run,
+            result_error: result.err().map(|error| error.to_string()),
+            outcome_terminal: outcome.terminal.take(),
+            outcome_failure_class: outcome.failure_class,
+            outcome_hard_rate_limited: outcome.hard_rate_limited,
+            outcome_had_side_effects: outcome.had_side_effects,
+            current_selection: &current_selection,
+            thread_modes: (thread.runtime_mode, thread.interaction_mode),
+            mode_ceiling,
+            original_prompt,
+            attachment_ids: &attachment_ids,
+            notify_parent,
+            wake_depth,
+            verify_fix_depth,
+            last_verify_signature,
+            verify_dead_ends,
+            verify_max_auto_fixes: self.0.settings.get().verify_max_auto_fixes.min(10) as u8,
+            verify_failure,
+            verify_failed_error,
+            gate_audit_findings,
+            fallback_attempts,
+            fallback_candidate,
+        });
+        let mut status = decision.status;
+        let mut error = decision.error;
+        let mut error_class = decision.error_class;
+        let verify_passed = decision.verify_passed;
+        let scheduled_auto_followup = decision.scheduled_auto_followup;
+        for notice in decision.notices {
             let _ = self
                 .append(NewTurnItem {
                     thread_id,
                     run_id,
                     kind: TurnItemKind::SystemNotice,
-                    summary: Some(notice.clone()),
-                    payload: json!({
-                        "message": notice,
-                        "fallback_provider": fallback_model.provider,
-                        "fallback_model": fallback_model.model,
-                    }),
+                    summary: Some(notice.summary),
+                    payload: notice.payload,
                     searchable_text: None,
                 })
                 .await;
-            scheduled_auto_followup = Some((
-                Message {
-                    prompt: original_prompt,
-                    behavior: None,
-                    attachment_ids: attachment_ids.clone(),
-                    model_selection: Some(fallback_model),
-                    auto_wake: false,
-                    mode_ceiling: None,
-                },
-                QueuedMeta {
-                    notify_parent,
-                    wake_depth,
-                    mode_ceiling: Some(
-                        mode_ceiling.unwrap_or((thread.runtime_mode, thread.interaction_mode)),
-                    ),
-                    verify_fix_depth,
-                    last_verify_signature,
-                    verify_dead_ends,
-                    fallback_attempts: next_fallback_idx,
-                },
-            ));
         }
 
         if let Err(failure) = self.flush_output(thread_id, run_id, &mut outcome).await {
@@ -543,7 +423,9 @@ impl RunCoordinator {
         if status == RunStatus::Completed
             && verify_passed
             && !actions.is_empty()
-            && let Err(failure) = self.apply_swarm_actions(&guard, thread_id, actions).await
+            && let Err(failure) = self
+                .apply_swarm_actions(&guard, thread_id, run_id, actions)
+                .await
         {
             status = RunStatus::Failed;
             error = Some(failure.to_string());
@@ -552,17 +434,22 @@ impl RunCoordinator {
         if !may_notify {
             drop(board_guard.take());
         }
+        let explicit_reset = outcome
+            .reset_at
+            .as_deref()
+            .and_then(crate::provider_hold::parse_reset_at);
         let mut swarm_reset = None;
         if matches!(status, RunStatus::Failed | RunStatus::RateLimited)
             && let Some(message) = error.as_deref()
         {
             let class = error_class.unwrap_or_else(|| {
                 if status == RunStatus::RateLimited {
-                    classify_rate_limit(outcome.provider, message, None)
+                    classify_rate_limit(outcome.provider.clone(), message, None)
                 } else {
-                    classify_provider_failure(outcome.provider, message, None)
+                    classify_provider_failure(outcome.provider.clone(), message, None)
                 }
             });
+            error_class = Some(class);
             if (status == RunStatus::RateLimited || class == FailureClass::UsageLimit)
                 && (swarm.is_some() || thread.relationship.as_deref() == Some("swarm-worker"))
             {
@@ -606,15 +493,15 @@ impl RunCoordinator {
                 outcome.reset_at.as_deref(),
             ));
         }
-        // Codex and Antigravity report the resumed session's running total, not this run's share.
-        let reported = crate::database::RunTokens {
+        error = error.map(|message| self.0.secrets.mask(&message));
+        let reported = crate::coordinator::RunTokens {
             input: outcome.input,
             output: outcome.output,
             cache_read: outcome.cache_read,
             cache_creation: outcome.cache_creation,
             reasoning: outcome.reasoning_tokens,
         };
-        let tokens = match (outcome.provider, outcome.session.clone()) {
+        let tokens = match (outcome.provider.clone(), outcome.session.clone()) {
             (ProviderId::Codex, Some(session_id)) => {
                 let home = self
                     .0
@@ -631,31 +518,13 @@ impl RunCoordinator {
                 .await
                 .ok()
                 .flatten()
-                .map_or(reported, |usage| crate::database::RunTokens {
+                .map_or(reported, |usage| crate::coordinator::RunTokens {
                     input: Some(usage.input_tokens),
                     output: Some(usage.output_tokens),
                     cache_read: Some(usage.cache_read_tokens),
                     cache_creation: Some(usage.cache_creation_tokens),
                     reasoning: Some(usage.reasoning_tokens),
                 })
-            }
-            (ProviderId::Antigravity, Some(session_id))
-                if reported != crate::database::RunTokens::default() =>
-            {
-                match crate::database::session_tokens_except(
-                    &self.0.cfg,
-                    outcome.provider,
-                    session_id,
-                    run_id,
-                )
-                .await
-                {
-                    Ok(stored) => reported.since(stored),
-                    Err(error) => {
-                        tracing::warn!(%run_id, %error, "Keeping the session total as run usage");
-                        reported
-                    }
-                }
             }
             _ => reported,
         };
@@ -664,72 +533,136 @@ impl RunCoordinator {
         outcome.cache_read = tokens.cache_read;
         outcome.cache_creation = tokens.cache_creation;
         outcome.reasoning_tokens = tokens.reasoning;
-        let thread_status = match status {
-            RunStatus::Completed => ThreadStatus::Completed,
-            RunStatus::Cancelled => ThreadStatus::Interrupted,
-            RunStatus::RateLimited => ThreadStatus::RateLimited,
-            _ => ThreadStatus::Failed,
-        };
+        let thread_status = settle::thread_status_for_run(status);
         let store = &self.0.store;
-        if let Err(error) = store
-            .finish_run(
-                run_id,
-                status,
-                outcome.session.clone(),
-                outcome.input,
-                outcome.output,
-                outcome.cache_read,
-                outcome.cache_creation,
-                outcome.reasoning_tokens,
-                started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                error.clone(),
-            )
-            .await
-        {
-            tracing::error!(%error, %run_id, "Could not persist run completion");
+        let finish_params = t3_store::FinishRunParams {
+            run_id,
+            thread_id,
+            status,
+            thread_status,
+            provider_session_id: outcome.session.clone(),
+            input_tokens: outcome.input,
+            output_tokens: outcome.output,
+            cache_read_tokens: outcome.cache_read,
+            cache_creation_tokens: outcome.cache_creation,
+            reasoning_tokens: outcome.reasoning_tokens,
+            duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            error_message: error.clone(),
+        };
+        let followup_params = scheduled_auto_followup.map(|(followup_msg, followup_meta)| {
+            queue::build_queued_run_params(&self.0.secrets, &thread, followup_msg, followup_meta)
+        });
+        const FINISH_PERSIST_ATTEMPTS: usize = 2;
+        const FINISH_PERSIST_RETRY_DELAY: std::time::Duration =
+            std::time::Duration::from_millis(50);
+        let mut persisted = None;
+        let mut persist_error = None;
+        for attempt in 1..=FINISH_PERSIST_ATTEMPTS {
+            match store
+                .finish_run_and_thread(finish_params.clone(), followup_params.clone())
+                .await
+            {
+                Ok(outcome) => {
+                    persisted = Some(outcome);
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        %thread_id,
+                        %run_id,
+                        attempt,
+                        max_attempts = FINISH_PERSIST_ATTEMPTS,
+                        "Could not persist run completion"
+                    );
+                    persist_error = Some(err);
+                    if attempt < FINISH_PERSIST_ATTEMPTS {
+                        tokio::time::sleep(FINISH_PERSIST_RETRY_DELAY).await;
+                    }
+                }
+            }
         }
+        let Some(persisted) = persisted else {
+            let err = persist_error
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown storage error".into());
+            tracing::error!(
+                error = %err,
+                %thread_id,
+                %run_id,
+                attempts = FINISH_PERSIST_ATTEMPTS,
+                "Exhausted retries persisting run completion; keeping run active to match database state"
+            );
+            drop(board_guard);
+            self.emit(WsServerMessage::Error {
+                message: format!(
+                    "Could not persist completion for run {run_id} after {FINISH_PERSIST_ATTEMPTS} attempts: {err}"
+                ),
+            });
+            drop(done);
+            drop(chained_dones);
+            return None;
+        };
         self.settle_live_state(thread_id, run_id, outcome.session)
             .await;
         // Before any wake below (parent, coordinator) so a woken run on this provider is held.
-        if let Some(until) = outcome.limited_until.filter(|until| *until > Utc::now())
-            && (status == RunStatus::RateLimited
-                || (status == RunStatus::Failed
-                    && outcome.failure_class == Some(FailureClass::UsageLimit)))
-        {
-            let reason = error.clone().unwrap_or_default();
-            self.hold_provider(ProviderHold {
-                provider: outcome.provider,
-                model: model_scoped(&outcome.model, &reason).then(|| outcome.model.clone()),
-                until,
-                reason,
-            });
-        } else if status == RunStatus::Completed {
+        if status == RunStatus::Completed {
             self.0.holds.record_success(&thread.model_selection);
-        } else if status == RunStatus::Failed && outcome.provider != ProviderId::Mock {
+        } else if matches!(status, RunStatus::Failed | RunStatus::RateLimited) {
+            let now = Utc::now();
             let reason = error.as_deref().unwrap_or("run failed");
-            if let Some(hold) =
+            let class = error_class
+                .or(outcome.failure_class)
+                .unwrap_or(FailureClass::Unknown);
+            let hold = if let Some(until) = explicit_reset.filter(|until| *until > now) {
+                Some(ProviderHold {
+                    provider: outcome.provider.clone(),
+                    model: limit_model(&outcome.provider, &outcome.model, reason),
+                    until,
+                    reason: reason.into(),
+                })
+            } else {
                 self.0
                     .holds
-                    .record_failure(&thread.model_selection, reason, Utc::now())
-            {
-                self.hold_provider(hold);
+                    .record_failure(&thread.model_selection, class, reason, now)
+            };
+            if let Some(hold) = hold {
+                self.persist_provider_hold(hold, class).await;
             }
+        }
+        let notification_kind = match status {
+            RunStatus::Completed => Some("run_completed"),
+            RunStatus::Failed => Some("run_failed"),
+            RunStatus::RateLimited => Some("run_rate_limited"),
+            _ => None,
+        };
+        if let Some(kind) = notification_kind {
+            self.notify(
+                format!("run:{run_id}:{kind}"),
+                kind,
+                thread_id,
+                &kind.replace('_', " "),
+                error.as_deref().unwrap_or("Run completed"),
+            )
+            .await;
         }
         let mut enqueued_followup = false;
         let mut followup_run_id = None;
-        if let Some((followup_msg, followup_meta)) = scheduled_auto_followup {
-            match self
-                .enqueue_with_meta(&thread, followup_msg, followup_meta, true)
-                .await
-            {
-                Ok(id) => {
-                    enqueued_followup = true;
-                    followup_run_id = Some(id);
-                }
-                Err(error) => {
-                    tracing::error!(%error, %thread_id, "Could not enqueue automatic follow-up run");
-                }
-            }
+        if let Some((followup_run, followup_item)) = persisted.followup {
+            self.cancel_quota_timer(thread_id);
+            self.emit(WsServerMessage::RunStatusChanged {
+                thread_id,
+                run_id: followup_run.id,
+                status: RunStatus::Queued,
+                followup: false,
+                error: None,
+            });
+            self.emit(WsServerMessage::TurnItemAdded {
+                thread_id,
+                item: followup_item,
+            });
+            enqueued_followup = true;
+            followup_run_id = Some(followup_run.id);
         }
         let accepting_runs = !self.0.shutting_down.load(Ordering::SeqCst);
         let defer_completion = enqueued_followup && accepting_runs;
@@ -739,17 +672,11 @@ impl RunCoordinator {
             dones.extend(chained_dones.iter().cloned());
             self.defer_dones_for_queued_run(followup_id, dones);
         }
-        let followup = match store.list_queued_runs(thread_id).await {
-            Ok(queued) => defer_completion || !queued.is_empty(),
-            Err(error) => {
-                tracing::warn!(%error, %thread_id, "Could not check for queued follow-up runs");
-                defer_completion
-            }
-        };
+        let followup = defer_completion || persisted.has_queued_runs;
         if notify_parent && !defer_completion {
-            let child_error = error
-                .as_deref()
-                .map(|error| format_delegated_error(outcome.provider, &outcome.model, error));
+            let child_error = error.as_deref().map(|error| {
+                format_delegated_error(outcome.provider.clone(), &outcome.model, error)
+            });
             if let Err(error) = self
                 .record_child_completion(&thread, thread_status, child_error.as_deref())
                 .await
@@ -757,15 +684,12 @@ impl RunCoordinator {
                 tracing::error!(%error, %run_id, "Could not record delegated task completion");
             }
         }
-        if let Err(error) = store.update_thread_status(thread_id, thread_status).await {
-            tracing::error!(%error, %run_id, "Could not persist thread status");
-        }
         if let Err(error) = self.settle_wake(&guard, thread_id, run_id, status).await {
             tracing::error!(%error, %run_id, "Could not acknowledge swarm wake posts");
         }
         if !defer_completion
             && (swarm.is_some() || thread.relationship.as_deref() == Some("swarm-worker"))
-            && let Err(error) = self.swarm_state(thread_id, "waiting").await
+            && let Err(error) = self.swarm_state(thread_id, SwarmMemberState::Waiting).await
         {
             tracing::error!(%error, %run_id, "Could not persist swarm member state");
         }
@@ -774,14 +698,7 @@ impl RunCoordinator {
             && !(thread.model_selection.provider == ProviderId::Mock
                 && status == RunStatus::Completed)
             && let Err(error) = self
-                .notify_worker_ended_silently(
-                    &guard,
-                    thread_id,
-                    run_id,
-                    run_started_at,
-                    status,
-                    error.as_deref(),
-                )
+                .notify_worker_ended_silently(&guard, thread_id, run_id, status, error.as_deref())
                 .await
         {
             tracing::error!(%error, %run_id, "Could not notify coordinator of silent worker exit");
@@ -792,7 +709,7 @@ impl RunCoordinator {
                     if let Some(member) = board
                         .members
                         .iter()
-                        .find(|m| m.thread_id == thread_id && m.state != "killed")
+                        .find(|m| m.thread_id == thread_id && m.state != SwarmMemberState::Killed)
                     {
                         if let Err(error) = self
                             .ensure_quota_notice(
@@ -884,6 +801,229 @@ impl RunCoordinator {
                     message: error.to_string(),
                 });
                 None
+            }
+        }
+    }
+
+    async fn run_pre_turn_auto_compact(
+        &self,
+        thread: &Thread,
+        request: &mut TurnRequest,
+        plan: AutoCompactPlan,
+        driver: &Arc<dyn ProviderDriver>,
+        workspace_dir: &std::path::Path,
+        cancellation: &mut watch::Receiver<bool>,
+    ) {
+        let thread_id = thread.id;
+        let run_id = request.run_id;
+        let start_notice = format!(
+            "コンテキスト使用率が {:.0}% ({}/{}) に達したため自動圧縮を開始します",
+            plan.utilization_pct, plan.used_tokens, plan.context_window
+        );
+        let _ = self
+            .append(NewTurnItem {
+                thread_id,
+                run_id,
+                kind: TurnItemKind::SystemNotice,
+                summary: Some(start_notice.clone()),
+                payload: json!({
+                    "type": "auto_compact",
+                    "phase": "started",
+                    "provider": request.model_selection.provider,
+                    "utilization_pct": plan.utilization_pct,
+                    "used_tokens": plan.used_tokens,
+                    "context_window": plan.context_window,
+                    "message": start_notice,
+                }),
+                searchable_text: None,
+            })
+            .await;
+
+        let outcome = if *cancellation.borrow() {
+            Err(CoreError::Provider("自動圧縮がキャンセルされました".into()))
+        } else {
+            match plan.route {
+                crate::compact::CompactionRoute::CodexInPlace => {
+                    let work = crate::compact::compact_codex_session(
+                        &self.0.cfg.providers.codex_bin,
+                        &plan.session_id,
+                        workspace_dir,
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = async { let _ = cancellation.wait_for(|c| *c).await; } => {
+                            Err(CoreError::Provider("自動圧縮がキャンセルされました".into()))
+                        }
+                        res = work => res,
+                    }
+                }
+                crate::compact::CompactionRoute::ClaudeSlashCompact
+                | crate::compact::CompactionRoute::AntigravitySlashCompact => {
+                    let compact_run_id = Uuid::new_v4();
+                    let compact_req = TurnRequest {
+                        thread_id,
+                        run_id: compact_run_id,
+                        workspace_dir: workspace_dir.to_path_buf(),
+                        prompt: PromptPayload::text("/compact"),
+                        model_selection: request.model_selection.clone(),
+                        runtime_mode: request.runtime_mode,
+                        interaction_mode: request.interaction_mode,
+                        resume_session_id: Some(plan.session_id.clone()),
+                        attachments: Vec::new(),
+                        mcp_injection: None,
+                        harness_kind: request.harness_kind,
+                    };
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let worker = driver.run_turn(compact_req, tx);
+                    tokio::pin!(worker);
+                    let mut new_session_id: Option<String> = None;
+                    let mut completed = false;
+                    let mut failed_msg: Option<String> = None;
+                    let run_res = loop {
+                        tokio::select! {
+                            biased;
+                            _ = async { let _ = cancellation.wait_for(|c| *c).await; } => {
+                                let _ = driver.interrupt(compact_run_id).await;
+                                break Err(CoreError::Provider("自動圧縮がキャンセルされました".into()));
+                            }
+                            Some(ev) = rx.recv() => {
+                                match ev {
+                                    StreamEvent::SessionStarted { provider_session_id } => {
+                                        new_session_id = Some(provider_session_id);
+                                    }
+                                    StreamEvent::Completed { .. } => {
+                                        completed = true;
+                                    }
+                                    StreamEvent::Failed { message, .. } => {
+                                        failed_msg = Some(message);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            res = &mut worker => break res,
+                        }
+                    };
+                    while let Ok(ev) = rx.try_recv() {
+                        match ev {
+                            StreamEvent::SessionStarted {
+                                provider_session_id,
+                            } => {
+                                new_session_id = Some(provider_session_id);
+                            }
+                            StreamEvent::Completed { .. } => {
+                                completed = true;
+                            }
+                            StreamEvent::Failed { message, .. } => {
+                                failed_msg = Some(message);
+                            }
+                            _ => {}
+                        }
+                    }
+                    match run_res {
+                        Ok(()) if completed && failed_msg.is_none() => {
+                            if let Some(updated_sid) = new_session_id {
+                                let _ = self
+                                    .0
+                                    .store
+                                    .update_thread_session_id(thread_id, updated_sid.clone())
+                                    .await;
+                                request.resume_session_id = Some(updated_sid);
+                            }
+                            Ok(())
+                        }
+                        Ok(()) => {
+                            let label = if plan.route
+                                == crate::compact::CompactionRoute::AntigravitySlashCompact
+                            {
+                                "Antigravity /compact が完了しませんでした"
+                            } else {
+                                "Claude /compact が完了しませんでした"
+                            };
+                            Err(CoreError::Provider(
+                                failed_msg.unwrap_or_else(|| label.into()),
+                            ))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                crate::compact::CompactionRoute::OpenCodeFork => {
+                    match self.handoff_summary(thread).await {
+                        Ok(summary) => {
+                            let handoff = ContextHandoff {
+                                id: Uuid::new_v4(),
+                                source_thread_id: thread_id,
+                                target_thread_id: thread_id,
+                                from_model: request.model_selection.clone(),
+                                to_model: request.model_selection.clone(),
+                                summary: summary.clone(),
+                                created_at: Utc::now(),
+                            };
+                            let _ = self.0.store.record_handoff(handoff.clone()).await;
+                            let _ = self
+                                .append(NewTurnItem {
+                                    thread_id,
+                                    run_id,
+                                    kind: TurnItemKind::Handoff,
+                                    summary: Some(compact(&summary, 240)),
+                                    payload: json!(handoff),
+                                    searchable_text: Some(summary.clone()),
+                                })
+                                .await;
+                            request.resume_session_id = None;
+                            request.prompt = PromptPayload::text(format!(
+                                "Context from the previous run:\n{summary}\n\nCurrent request:\n{}",
+                                request.prompt.as_str()
+                            ));
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                crate::compact::CompactionRoute::Unsupported => Ok(()),
+            }
+        };
+
+        match outcome {
+            Ok(()) => {
+                self.clear_live_context(thread_id).await;
+                let done_notice = "自動圧縮が完了しました".to_owned();
+                let _ = self
+                    .append(NewTurnItem {
+                        thread_id,
+                        run_id,
+                        kind: TurnItemKind::SystemNotice,
+                        summary: Some(done_notice.clone()),
+                        payload: json!({
+                            "type": "auto_compact",
+                            "phase": "completed",
+                            "provider": request.model_selection.provider,
+                            "message": done_notice,
+                        }),
+                        searchable_text: None,
+                    })
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, %thread_id, %run_id, "Pre-turn auto-compaction failed; falling back to original session");
+                let fail_notice =
+                    format!("自動圧縮に失敗したため元のセッションで続行します: {error}");
+                let _ = self
+                    .append(NewTurnItem {
+                        thread_id,
+                        run_id,
+                        kind: TurnItemKind::SystemNotice,
+                        summary: Some(fail_notice.clone()),
+                        payload: json!({
+                            "type": "auto_compact",
+                            "phase": "failed",
+                            "level": "warning",
+                            "provider": request.model_selection.provider,
+                            "error": error.to_string(),
+                            "message": fail_notice,
+                        }),
+                        searchable_text: None,
+                    })
+                    .await;
             }
         }
     }

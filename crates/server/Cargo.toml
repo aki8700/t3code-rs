@@ -11,13 +11,13 @@ base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 getrandom = "0.4"
 http.workspace = true
 jsonwebtoken.workspace = true
-libc.workspace = true
+libc = "0.2"
 reqwest.workspace = true
-rusqlite.workspace = true
 rust-embed = { workspace = true, features = ["debug-embed"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -28,12 +28,18 @@ t3-maki.workspace = true
 t3-mcp.workspace = true
 t3-providers.workspace = true
 t3-store.workspace = true
+tempfile = "3"
 tokio.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 tower-http = { workspace = true, features = ["set-header"] }
 tracing.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

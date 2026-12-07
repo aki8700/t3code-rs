@@ -38,6 +38,18 @@ CREATE TABLE IF NOT EXISTS gemini_app_sessions (
     effort TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS gemini_web_sessions (
+    thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    conversation_url TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    task_space_id INTEGER,
+    page_label TEXT,
+    last_model_turns INTEGER NOT NULL DEFAULT 0,
+    executed_tool_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY NOT NULL,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -61,6 +73,11 @@ CREATE TABLE IF NOT EXISTS runs (
     UNIQUE (id, thread_id)
 );
 CREATE INDEX IF NOT EXISTS runs_thread_ordinal ON runs(thread_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS provider_hold_releases (
+    provider TEXT PRIMARY KEY NOT NULL,
+    released_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS run_orphan_processes (
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -169,6 +186,8 @@ CREATE TABLE IF NOT EXISTS swarm_members (
     state TEXT NOT NULL,
     role TEXT NOT NULL,
     last_read_seq INTEGER NOT NULL DEFAULT 0,
+    last_sent_roster_session_id TEXT,
+    last_sent_roster_hash TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (board_id, name)
 );
@@ -209,4 +228,66 @@ CREATE TABLE IF NOT EXISTS thread_context (
     cache_read_tokens INTEGER NOT NULL,
     cache_write_tokens INTEGER NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS thread_mcp_settings (
+    thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    mcp_tool_profile TEXT NOT NULL DEFAULT '"base"',
+    computer_use_enabled INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_entries (
+    rowid INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    mem_key TEXT NOT NULL,
+    content TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    access_count INTEGER NOT NULL,
+    last_accessed_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    superseded_by TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS memory_entries_active_key
+    ON memory_entries(scope, mem_key) WHERE superseded_by IS NULL;
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_memory USING fts5(
+    mem_key, content, tokenize = 'trigram'
+);
+
+CREATE TABLE IF NOT EXISTS canvas_frames (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    frame_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    blob_hash TEXT NOT NULL REFERENCES blob_store(hash),
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    w REAL NOT NULL,
+    h REAL NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, frame_id)
+);
+CREATE INDEX IF NOT EXISTS canvas_frames_blob ON canvas_frames(blob_hash);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    thread_id TEXT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS provider_holds (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    until_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    failure_class TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider, model)
 );
