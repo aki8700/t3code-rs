@@ -7,20 +7,24 @@ use t3_core::{CoreError, CoreResult, ModelSelection, ProviderId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeminiWebModel {
     Auto,
-    Fast,
-    Thinking,
-    Pro,
+    Hydrogen,
+    Neon,
+    Carbon,
 }
 
 impl GeminiWebModel {
     pub fn parse(raw: &str) -> CoreResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" | "自動モード" | "自動" => Ok(Self::Auto),
-            "fast" | "flash" | "高速" => Ok(Self::Fast),
-            "thinking" | "思考" | "思考モード" => Ok(Self::Thinking),
-            "pro" => Ok(Self::Pro),
+            "hydrogen" | "4 hydrogen" | "gemini 4 hydrogen" | "fast" | "flash" | "高速" => {
+                Ok(Self::Hydrogen)
+            }
+            "neon" | "4 neon" | "gemini 4 neon" | "thinking" | "思考" | "思考モード" => {
+                Ok(Self::Neon)
+            }
+            "carbon" | "4 carbon" | "gemini 4 carbon" | "pro" => Ok(Self::Carbon),
             other => Err(CoreError::InvalidArgument(format!(
-                "unsupported Gemini Web model '{other}'; expected one of: auto, fast, thinking, pro"
+                "unsupported Gemini Web model '{other}'; expected one of: auto, hydrogen, neon, carbon"
             ))),
         }
     }
@@ -28,9 +32,9 @@ impl GeminiWebModel {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Fast => "fast",
-            Self::Thinking => "thinking",
-            Self::Pro => "pro",
+            Self::Hydrogen => "hydrogen",
+            Self::Neon => "neon",
+            Self::Carbon => "carbon",
         }
     }
 
@@ -38,22 +42,72 @@ impl GeminiWebModel {
     pub const fn menu_matchers(self) -> &'static [&'static str] {
         match self {
             Self::Auto => &["自動モード", "Auto"],
-            Self::Fast => &["高速", "Fast", "Flash"],
-            Self::Thinking => &["思考", "Thinking"],
-            Self::Pro => &["Pro"],
+            Self::Hydrogen => &["Hydrogen", "高速", "Fast", "Flash"],
+            Self::Neon => &["Neon", "思考", "Thinking"],
+            Self::Carbon => &["Carbon", "Pro"],
+        }
+    }
+}
+
+/// Supported Gemini Web thinking levels (`思考レベル` submenu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiWebEffort {
+    Low,
+    Standard,
+    High,
+}
+
+impl GeminiWebEffort {
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "低" => Ok(Self::Low),
+            "standard" | "medium" | "標準" => Ok(Self::Standard),
+            "high" | "高" => Ok(Self::High),
+            other => Err(CoreError::InvalidArgument(format!(
+                "unsupported Gemini Web effort '{other}'; expected one of: low, standard, high"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Standard => "standard",
+            Self::High => "high",
+        }
+    }
+
+    /// First-line labels (Japanese & English) used to match the thinking-level submenu item.
+    pub const fn menu_matchers(self) -> &'static [&'static str] {
+        match self {
+            Self::Low => &["低", "Low"],
+            Self::Standard => &["標準", "Standard", "Medium"],
+            Self::High => &["高", "High"],
         }
     }
 }
 
 /// Validates a `ModelSelection` targeting `ProviderId::GeminiWeb`.
-pub fn validate_selection(selection: &ModelSelection) -> CoreResult<GeminiWebModel> {
+pub fn validate_selection(
+    selection: &ModelSelection,
+) -> CoreResult<(GeminiWebModel, Option<GeminiWebEffort>)> {
     if selection.provider != ProviderId::GeminiWeb {
         return Err(CoreError::InvalidArgument(format!(
             "expected provider gemini-web, got {}",
             selection.provider.as_str()
         )));
     }
-    GeminiWebModel::parse(&selection.model)
+    let model = GeminiWebModel::parse(&selection.model)?;
+    let effort = match selection
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(GeminiWebEffort::parse(raw)?),
+        None => None,
+    };
+    Ok((model, effort))
 }
 
 /// Lifecycle stage of a Gemini Web turn, surfaced in structured block/DOM errors.
@@ -491,5 +545,49 @@ mod tests {
             evaluate_reconciliation(&probe_unsent, "テスト質問", 0, 0),
             ReconcileVerdict::NotSubmitted
         );
+    }
+
+    #[test]
+    fn parses_gemini_4_models_aliases_and_effort_levels() {
+        assert_eq!(
+            GeminiWebModel::parse("hydrogen").unwrap(),
+            GeminiWebModel::Hydrogen
+        );
+        assert_eq!(
+            GeminiWebModel::parse("fast").unwrap(),
+            GeminiWebModel::Hydrogen
+        );
+        assert_eq!(GeminiWebModel::parse("neon").unwrap(), GeminiWebModel::Neon);
+        assert_eq!(
+            GeminiWebModel::parse("thinking").unwrap(),
+            GeminiWebModel::Neon
+        );
+        assert_eq!(
+            GeminiWebModel::parse("carbon").unwrap(),
+            GeminiWebModel::Carbon
+        );
+        assert_eq!(
+            GeminiWebModel::parse("pro").unwrap(),
+            GeminiWebModel::Carbon
+        );
+
+        let sel = ModelSelection {
+            provider: ProviderId::GeminiWeb,
+            model: "neon".into(),
+            effort: Some("standard".into()),
+            agent: None,
+        };
+        assert_eq!(
+            validate_selection(&sel).unwrap(),
+            (GeminiWebModel::Neon, Some(GeminiWebEffort::Standard))
+        );
+
+        let bad_effort = ModelSelection {
+            provider: ProviderId::GeminiWeb,
+            model: "hydrogen".into(),
+            effort: Some("turbo".into()),
+            agent: None,
+        };
+        assert!(validate_selection(&bad_effort).is_err());
     }
 }

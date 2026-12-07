@@ -82,9 +82,9 @@ pub(crate) fn default_models(provider: ProviderId) -> Vec<ModelSpec> {
         ],
         GeminiWeb => &[
             ("auto", Tier1Fast),
-            ("fast", Tier1Fast),
-            ("thinking", Tier2Review),
-            ("pro", Tier3Arch),
+            ("hydrogen", Tier1Fast),
+            ("neon", Tier2Review),
+            ("carbon", Tier3Arch),
         ],
         Antigravity => &[
             ("gemini-4-hydrogen-medium", Tier1Fast),
@@ -162,14 +162,14 @@ fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
         ProviderId::OpenCode => (&["low", "medium", "high", "max"], None, id),
         ProviderId::GeminiApp => (&["low", "standard", "high", "app"], None, id),
         ProviderId::GeminiWeb => {
-            let label = match id {
-                "auto" => "Auto",
-                "fast" => "Fast",
-                "thinking" => "Thinking",
-                "pro" => "Pro",
-                _ => id,
+            let (label, default_effort) = match id {
+                "auto" => ("Auto", Some("standard")),
+                "hydrogen" => ("Gemini 4 Hydrogen", Some("standard")),
+                "neon" => ("Gemini 4 Neon", Some("high")),
+                "carbon" => ("Gemini 4 Carbon", Some("standard")),
+                _ => (id, None),
             };
-            (&[], None, label)
+            (&["low", "standard", "high"], default_effort, label)
         }
         ProviderId::Antigravity => antigravity_variant(id).map_or((&[], None, id), |variant| {
             (variant.effort_levels, variant.default_effort, variant.label)

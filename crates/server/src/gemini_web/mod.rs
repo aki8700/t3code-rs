@@ -7,7 +7,7 @@ pub mod tools;
 pub use self::state::validate_selection;
 use self::{
     state::{
-        BlockedReason, GeminiWebModel, PageProbe, ReconcileVerdict, TurnStage,
+        BlockedReason, GeminiWebEffort, GeminiWebModel, PageProbe, ReconcileVerdict, TurnStage,
         canonical_conversation_url, check_probe_ready, compute_text_delta, evaluate_reconciliation,
         parse_conversation_id,
     },
@@ -178,7 +178,7 @@ impl ProviderDriver for Driver {
                 "Gemini Web はテキストのみ受け付けます".into(),
             ));
         }
-        let model = validate_selection(&req.model_selection)?;
+        let (model, effort) = validate_selection(&req.model_selection)?;
         let raw_prompt = req.prompt.as_str();
         if raw_prompt.trim().is_empty() {
             return Err(CoreError::InvalidArgument(
@@ -296,6 +296,7 @@ impl ProviderDriver for Driver {
                 &page_label,
                 &current_url,
                 model,
+                (round == 0).then_some(effort).flatten(),
                 &next_prompt,
                 baseline_user_turns,
                 baseline_model_turns,
@@ -534,6 +535,7 @@ async fn submit_or_reconcile(
     page_label: &str,
     expected_url: &str,
     model: GeminiWebModel,
+    effort: Option<GeminiWebEffort>,
     prompt: &str,
     baseline_user_turns: usize,
     baseline_model_turns: usize,
@@ -544,6 +546,7 @@ async fn submit_or_reconcile(
         page_label,
         expected_url,
         model,
+        effort,
         prompt,
     )
     .await

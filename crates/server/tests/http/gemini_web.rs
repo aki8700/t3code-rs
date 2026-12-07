@@ -53,6 +53,7 @@ async fn gemini_web_send_persist_restart_and_resume_same_conversation() {
     let (ego_bin, state_file) = write_ego_fixture(
         &tmp.0,
         json!({
+            "emit_to_stderr": true,
             "next_conversation_url": "https://gemini.google.com/app/conv_abc123",
             "turn_answers": [
                 "First Gemini Web answer",
@@ -86,7 +87,16 @@ async fn gemini_web_send_persist_restart_and_resume_same_conversation() {
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert_eq!(model_ids, vec!["auto", "fast", "thinking", "pro"]);
+    assert_eq!(model_ids, vec!["auto", "hydrogen", "neon", "carbon"]);
+    for model in gweb["models"].as_array().unwrap() {
+        let efforts: Vec<&str> = model["effort_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, vec!["low", "standard", "high"]);
+    }
 
     let thread_id = create_parent(&app1, &tmp.0).await;
 
@@ -96,7 +106,7 @@ async fn gemini_web_send_persist_restart_and_resume_same_conversation() {
         &format!("/api/threads/{thread_id}/messages"),
         Some(json!({
             "prompt": "Turn one question",
-            "model_selection": { "provider": "gemini-web", "model": "auto" }
+            "model_selection": { "provider": "gemini-web", "model": "hydrogen", "effort": "high" }
         })),
     )
     .await;
@@ -162,6 +172,15 @@ async fn gemini_web_send_persist_restart_and_resume_same_conversation() {
         open_calls[1]["target_url"],
         "https://gemini.google.com/app/conv_abc123"
     );
+    let submit_calls: Vec<&Value> = fixture_state["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["op"] == "submit")
+        .collect();
+    assert_eq!(submit_calls.len(), 2);
+    assert_eq!(submit_calls[0]["model"], "hydrogen");
+    assert_eq!(submit_calls[0]["effort"], "high");
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
 //! Ego Lite (`ego-browser`) subprocess bridge for Gemini Web.
 
 use super::state::{
-    BlockedReason, GeminiWebModel, PageProbe, TurnStage, canonical_conversation_url,
-    classify_ego_error,
+    BlockedReason, GeminiWebEffort, GeminiWebModel, PageProbe, TurnStage,
+    canonical_conversation_url, classify_ego_error,
 };
 use serde::{Deserialize, Serialize};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -82,6 +82,8 @@ struct SubmitInput<'a> {
     expected_url: &'a str,
     model: &'a str,
     menu_matchers: &'a [&'a str],
+    effort: Option<&'a str>,
+    effort_matchers: &'a [&'a str],
     prompt: &'a str,
 }
 
@@ -112,8 +114,9 @@ function extractProbe() {
     .find(el => visible(el) && /usage limit|reached your limit|利用上限|上限に達しました|try again later|しばらくしてから/i.test(el.innerText || ''));
   const stopBtn = [...document.querySelectorAll('button[aria-label]')]
     .find(b => visible(b) && /回答を停止|生成を停止|停止|Stop response|Stop generating|Stop/i.test(b.getAttribute('aria-label') || ''));
-  const modeBtn = [...document.querySelectorAll('button')]
-    .find(b => visible(b) && /モード選択|mode|model/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
+  const modeBtn = document.querySelector('button[data-test-id="bard-mode-menu-button"]')
+    || [...document.querySelectorAll('button')]
+      .find(b => visible(b) && /モード選択|mode|model/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
   const userNodes = [...document.querySelectorAll('user-query, [data-message-author-role="user"]')];
   const lastUserText = userNodes.length ? (userNodes[userNodes.length - 1].innerText || '').trim() : '';
   const modelNodes = [...document.querySelectorAll('model-response')];
@@ -215,21 +218,27 @@ console.log({marker} + JSON.stringify({{ task_space_id: task.spaceId, page_label
     run_ego_rpc(bin, TurnStage::Opening, &script).await
 }
 
-/// Selects the requested Gemini Web model (when needed) and submits `prompt`.
+/// Selects the requested Gemini Web model/effort (when needed) and submits `prompt`.
+#[allow(clippy::too_many_arguments)]
 pub async fn select_model_and_submit(
     bin: &Path,
     task_space_id: i64,
     page_label: &str,
     expected_url: &str,
     model: GeminiWebModel,
+    effort: Option<GeminiWebEffort>,
     prompt: &str,
 ) -> Result<SubmitResponse, BlockedReason> {
+    let effort_str = effort.map(GeminiWebEffort::as_str);
+    let effort_matchers = effort.map_or(&[][..], GeminiWebEffort::menu_matchers);
     let input = serde_json::to_string(&SubmitInput {
         task_space_id,
         page_label,
         expected_url,
         model: model.as_str(),
         menu_matchers: model.menu_matchers(),
+        effort: effort_str,
+        effort_matchers,
         prompt,
     })
     .map_err(|e| BlockedReason::BrowserUnavailable {
@@ -246,37 +255,114 @@ if (!urlsCompatible(INPUT.expected_url, curUrl)) {{
   throw new Error("conversation URL mismatch before submit: " + curUrl);
 }}
 
-if (INPUT.model !== "auto") {{
-  const modeMatch = await page.evaluate((matchers) => {{
+const findAndClickModeButton = async () => {{
+  const state = await page.evaluate((matchers) => {{
     const visible = (el) => !!el && el.getClientRects().length > 0;
-    const btn = [...document.querySelectorAll('button')]
-      .find(b => visible(b) && /モード選択|mode|model/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
+    const btn = document.querySelector('button[data-test-id="bard-mode-menu-button"]')
+      || [...document.querySelectorAll('button')]
+        .find(b => visible(b) && /モード選択|mode|model/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
     if (!btn) return {{ found: false, already: false }};
     const label = ((btn.innerText || '') + ' ' + (btn.getAttribute('aria-label') || '')).toLowerCase();
     const already = matchers.some(m => label.includes(m.toLowerCase()));
-    if (!already) btn.click();
     return {{ found: true, already }};
   }}, INPUT.menu_matchers);
-  if (modeMatch.found && !modeMatch.already) {{
-    await page.waitForTimeout(350);
-    const clicked = await page.evaluate((matchers) => {{
-      const visible = (el) => !!el && el.getClientRects().length > 0;
-      const items = [...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button')]
-        .filter(el => visible(el) && el.closest('[role="menu"], .mat-mdc-menu-panel, .cdk-overlay-pane'));
-      const target = items.find(el => {{
-        const txt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-        return matchers.some(m => txt.includes(m.toLowerCase()));
-      }});
-      if (!target) return false;
-      target.click();
+  return state;
+}};
+
+const openModeMenu = async () => {{
+  const opened = await page.evaluate(() => {{
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    if (document.querySelector('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"]')) {{
       return true;
-    }}, INPUT.menu_matchers);
-    if (!clicked) {{
-      throw new Error("mode option not found for " + INPUT.model);
     }}
-    await page.waitForTimeout(250);
+    const btn = document.querySelector('button[data-test-id="bard-mode-menu-button"]')
+      || [...document.querySelectorAll('button')]
+        .find(b => visible(b) && /モード選択|mode|model/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
+    if (!btn) return false;
+    btn.click();
+    return true;
+  }});
+  if (opened) await page.waitForTimeout(350);
+  return opened;
+}};
+
+const closeMenuIfOpen = async () => {{
+  const hasOverlay = await page.evaluate(() => {{
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    return [...document.querySelectorAll('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], [role="menu"]')].some(visible);
+  }});
+  if (hasOverlay) {{
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+  }}
+}};
+
+const modeState = await findAndClickModeButton();
+if (modeState.found && !modeState.already) {{
+  await openModeMenu();
+  const picked = await page.evaluate((matchers) => {{
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const items = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"], gem-menu-item, .mat-mdc-menu-item, button')]
+      .filter(el => visible(el) && el.closest('[role="menu"], .mat-mdc-menu-panel, .cdk-overlay-pane'));
+    const target = items.find(el => {{
+      const txt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+      return matchers.some(m => txt.includes(m.toLowerCase()));
+    }});
+    if (!target) return {{ ok: false, selected: false }};
+    const selected = target.getAttribute('aria-checked') === 'true' || target.classList.contains('selected');
+    if (!selected) target.click();
+    return {{ ok: true, selected }};
+  }}, INPUT.menu_matchers);
+  if (!picked.ok) {{
+    await closeMenuIfOpen();
+    throw new Error("mode option not found for " + INPUT.model);
+  }}
+  await page.waitForTimeout(250);
+}}
+
+if (INPUT.effort) {{
+  const opened = await openModeMenu();
+  if (opened) {{
+    const thinkTrigger = await page.evaluate(() => {{
+      const visible = (el) => !!el && el.getClientRects().length > 0;
+      const el = document.querySelector('.cdk-overlay-pane gem-menu-item[value="thinking_level"]')
+        || [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], [role="menu"] [role="menuitem"]')]
+          .find(item => visible(item) && /思考レベル|Thinking level/i.test(item.innerText || ''));
+      if (!el || !visible(el)) return {{ found: false, disabled: false }};
+      const disabled = el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled') || el.classList.contains('disabled');
+      if (!disabled) el.click();
+      return {{ found: true, disabled }};
+    }});
+    if (!thinkTrigger.found || thinkTrigger.disabled) {{
+      await closeMenuIfOpen();
+      if (INPUT.model !== "auto") {{
+        throw new Error("thinking level menu unavailable for " + INPUT.model);
+      }}
+    }} else {{
+      await page.waitForTimeout(350);
+      const effortPicked = await page.evaluate((matchers) => {{
+        const visible = (el) => !!el && el.getClientRects().length > 0;
+        const lowered = matchers.map(m => m.toLowerCase());
+        const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane gem-menu-item')]
+          .filter(visible);
+        const target = items.find(el => {{
+          const firstLine = (el.innerText || '').trim().split('\n')[0].trim().toLowerCase();
+          return lowered.includes(firstLine);
+        }});
+        if (!target) return {{ ok: false }};
+        const selected = target.getAttribute('aria-checked') === 'true' || target.classList.contains('selected');
+        if (!selected) target.click();
+        return {{ ok: true }};
+      }}, INPUT.effort_matchers);
+      if (!effortPicked.ok) {{
+        await closeMenuIfOpen();
+        throw new Error("thinking level option not found for " + INPUT.effort);
+      }}
+      await page.waitForTimeout(250);
+    }}
   }}
 }}
+await closeMenuIfOpen();
 
 const editorSelector = 'rich-textarea .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"]';
 await page.waitForSelector(editorSelector, {{ state: "visible", timeout: 8000 }});
@@ -286,19 +372,41 @@ try {{
   await page.focus(editorSelector);
   await page.keyboard.insertText(INPUT.prompt);
 }}
-await page.waitForTimeout(150);
+const editorFilled = await page.evaluate((sel) => {{
+  const el = document.querySelector(sel);
+  return !!el && (el.innerText || '').trim().length > 0;
+}}, editorSelector);
+if (!editorFilled) {{
+  await page.focus(editorSelector);
+  await page.keyboard.insertText(INPUT.prompt);
+}}
 
-const sendSel = await page.evaluate(() => {{
-  const visible = (el) => !!el && el.getClientRects().length > 0;
-  const btn = [...document.querySelectorAll('button[aria-label]')]
-    .find(b => visible(b) && !b.disabled && /プロンプトを送信|送信|Send message|Send/i.test(b.getAttribute('aria-label') || ''));
-  if (!btn) return null;
-  return btn.getAttribute('aria-label');
-}});
-if (!sendSel) {{
+let sendTarget = null;
+for (let attempt = 0; attempt < 16; attempt++) {{
+  sendTarget = await page.evaluate(() => {{
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    const byClass = document.querySelector('button.send-button:not([disabled])');
+    if (byClass && visible(byClass)) {{
+      return {{ kind: 'class', aria: byClass.getAttribute('aria-label') || null }};
+    }}
+    const btn = [...document.querySelectorAll('button[aria-label]')]
+      .find(b => visible(b) && !b.disabled && /プロンプトを送信|送信|Send message|Send/i.test(b.getAttribute('aria-label') || ''));
+    if (btn) {{
+      return {{ kind: 'aria', aria: btn.getAttribute('aria-label') }};
+    }}
+    return null;
+  }});
+  if (sendTarget) break;
+  await page.waitForTimeout(150);
+}}
+if (!sendTarget) {{
   throw new Error("send button not found or disabled");
 }}
-await page.click(`button[aria-label="${{sendSel.replace(/"/g, '\\"')}}"]`, {{ label: "Send prompt to Gemini Web" }});
+if (sendTarget.aria) {{
+  await page.click(`button[aria-label="${{sendTarget.aria.replace(/"/g, '\\"')}}"]`, {{ label: "Send prompt to Gemini Web" }});
+}} else {{
+  await page.click('button.send-button:not([disabled])', {{ label: "Send prompt to Gemini Web" }});
+}}
 await page.waitForTimeout(600);
 const probe = await page.evaluate(extractProbe);
 console.log({marker} + JSON.stringify({{
@@ -431,6 +539,14 @@ if (INPUT.expected_conversation_url && !urlsCompatible(INPUT.expected_conversati
     run_ego_rpc(bin, TurnStage::Stopped, &script).await
 }
 
+fn extract_rpc_marker_line<'a>(stdout: &'a str, stderr: &'a str) -> Option<&'a str> {
+    stdout
+        .lines()
+        .rev()
+        .chain(stderr.lines().rev())
+        .find_map(|line| line.strip_prefix(RPC_MARKER))
+}
+
 async fn run_ego_rpc<T: for<'de> Deserialize<'de>>(
     bin: &Path,
     stage: TurnStage,
@@ -478,15 +594,13 @@ async fn run_ego_rpc<T: for<'de> Deserialize<'de>>(
         return Err(classify_ego_error(stage, combined));
     }
 
-    let json_line = stdout
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(RPC_MARKER))
-        .ok_or_else(|| BlockedReason::DomChanged {
+    let json_line =
+        extract_rpc_marker_line(&stdout, &stderr).ok_or_else(|| BlockedReason::DomChanged {
             stage,
             detail: format!(
-                "missing RPC output marker from ego-browser (stdout={})",
-                stdout.chars().take(160).collect::<String>()
+                "missing RPC output marker from ego-browser (stdout={:?}, stderr={:?})",
+                stdout.chars().take(120).collect::<String>(),
+                stderr.chars().take(120).collect::<String>(),
             ),
         })?;
 
@@ -494,4 +608,30 @@ async fn run_ego_rpc<T: for<'de> Deserialize<'de>>(
         stage,
         detail: format!("invalid JSON from ego-browser: {e}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_rpc_marker_from_stdout_or_stderr() {
+        let payload = r#"{"url":"https://gemini.google.com/app"}"#;
+        let line = format!("{RPC_MARKER}{payload}");
+        assert_eq!(extract_rpc_marker_line(&line, ""), Some(payload));
+        assert_eq!(extract_rpc_marker_line("", &line), Some(payload));
+        assert_eq!(extract_rpc_marker_line("noise", "other"), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Ego Lite (ego-browser) binary"]
+    async fn live_ego_browser_open_and_probe_smoke() {
+        let bin = Path::new("/Users/apple/.local/bin/ego-browser");
+        let probe = open_and_probe(bin, "https://gemini.google.com/app", None, None)
+            .await
+            .expect("live open_and_probe should succeed");
+        assert!(probe.url.contains("gemini.google.com/app"));
+        assert!(probe.has_editor);
+        println!("LIVE_PROBE: {probe:?}");
+    }
 }

@@ -20,6 +20,16 @@ def save_state(state):
         json.dump(state, f)
 
 
+def emit_marker(state, payload):
+    line = MARKER + json.dumps(payload) + "\n"
+    if state.get("emit_to_stderr"):
+        sys.stderr.write(line)
+        sys.stderr.flush()
+    else:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
 def parse_input(script):
     m = re.search(r"const INPUT = (\{.*?\});", script, re.S)
     if not m:
@@ -80,7 +90,7 @@ def main():
             "current_mode": state.get("current_mode", "自動モード"),
             "dom_issue": state.get("dom_issue"),
         }
-        print(MARKER + json.dumps(out))
+        emit_marker(state, out)
         return
 
     # 2. stop_generation
@@ -90,22 +100,27 @@ def main():
         state["calls"].append({"op": "stop", "expected_url": exp, "current_url": cur})
         if exp and not urls_compatible(exp, cur):
             save_state(state)
-            print(MARKER + json.dumps({"stopped": False, "reason": "conversation_mismatch", "url": cur}))
+            emit_marker(state, {"stopped": False, "reason": "conversation_mismatch", "url": cur})
             return
         if not state.get("responding", False):
             save_state(state)
-            print(MARKER + json.dumps({"stopped": False, "reason": "not_responding", "url": cur}))
+            emit_marker(state, {"stopped": False, "reason": "not_responding", "url": cur})
             return
         state["responding"] = False
         state["stopped_clicked"] = True
         save_state(state)
-        print(MARKER + json.dumps({"stopped": True, "reason": None, "url": cur}))
+        emit_marker(state, {"stopped": True, "reason": None, "url": cur})
         return
 
     # 3. select_model_and_submit
     if "prompt" in inp:
         prompt = inp["prompt"]
-        state["calls"].append({"op": "submit", "model": inp["model"], "prompt": prompt})
+        state["calls"].append({
+            "op": "submit",
+            "model": inp["model"],
+            "effort": inp.get("effort"),
+            "prompt": prompt,
+        })
         state["submit_count"] = state.get("submit_count", 0) + 1
 
         if state.get("submit_error_after_deliver"):
@@ -147,7 +162,7 @@ def main():
             state["poll_countdown"] = 1
 
         save_state(state)
-        print(MARKER + json.dumps({
+        emit_marker(state, {
             "url": state["current_url"],
             "submitted": True,
             "user_turns": state["user_turns"],
@@ -155,7 +170,7 @@ def main():
             "responding": state["responding"],
             "latest_model_text": state.get("latest_model_text", ""),
             "dom_issue": None,
-        }))
+        })
         return
 
     # 4. poll_response / reconcile_submission
@@ -184,7 +199,7 @@ def main():
                 state["switch_url_on_next_poll"] = state.pop("switch_url_after_tool_answer")
 
     save_state(state)
-    print(MARKER + json.dumps({
+    emit_marker(state, {
         "task_space_id": state.get("task_space_id", 42),
         "page_label": state.get("page_label", "p1"),
         "url": state.get("current_url", ""),
@@ -198,7 +213,7 @@ def main():
         "latest_model_text": state.get("latest_model_text", ""),
         "current_mode": state.get("current_mode", "自動モード"),
         "dom_issue": state.get("dom_issue"),
-    }))
+    })
 
 
 if __name__ == "__main__":
