@@ -534,7 +534,7 @@ async fn resolve_commit(repo_root: &Path, rev: &str) -> CoreResult<String> {
     Ok(String::from_utf8_lossy(&commit).trim().to_owned())
 }
 
-async fn resolve_tree(repo_root: &Path, rev: &str) -> CoreResult<String> {
+pub(super) async fn resolve_tree(repo_root: &Path, rev: &str) -> CoreResult<String> {
     if rev.trim().is_empty() {
         return Err(git_error("git tree ref must not be empty"));
     }

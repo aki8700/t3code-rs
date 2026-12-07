@@ -55,7 +55,7 @@ use command::{
 };
 #[cfg(test)]
 use diff::{numstat, status_entries};
-pub use history::GitManager;
+pub use history::{GitManager, RestorePreviewEntry, preview_restore_tree, restore_tree_paths};
 use worktree::{validate_branch, worktree_repo};
 
 fn validate_relative_path(path: &str) -> CoreResult<()> {

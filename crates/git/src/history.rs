@@ -1,4 +1,11 @@
 use super::*;
+use crate::diff::resolve_tree;
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RestorePreviewEntry {
+    pub path: String,
+    pub status: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct GitManager {
@@ -57,17 +64,20 @@ impl GitManager {
         if !Self::is_git_repo(dir).await {
             return Ok(None);
         }
-        let root_output = git_output(dir, &["rev-parse", "--show-toplevel"]).await?;
-        let root = git_path(root_output.strip_suffix(b"\n").unwrap_or(&root_output));
-        let filters = disabled_filters(&root).await?;
+        let root = repository_root(dir).await?;
+        Self::snapshot_worktree(&root, &[]).await.map(Some)
+    }
+
+    async fn snapshot_worktree(root: &Path, include: &[&str]) -> CoreResult<String> {
+        let filters = disabled_filters(root).await?;
         let index = std::env::temp_dir().join(format!("t3-git-index-{}", Uuid::new_v4()));
         let result = async {
-            let head = git(&root)
+            let head = git(root)
                 .args(["rev-parse", "--verify", "--quiet", "HEAD"])
                 .output()
                 .await
                 .map_err(git_error)?;
-            let mut command = git(&root);
+            let mut command = git(root);
             command.env("GIT_INDEX_FILE", &index);
             if head.status.success() {
                 command.args(["read-tree", "HEAD"]);
@@ -78,12 +88,20 @@ impl GitManager {
             }
             checked_output(command, false).await?;
 
-            let mut add = git_with_filters(&root, &filters);
+            let mut add = git_with_filters(root, &filters);
             add.env("GIT_INDEX_FILE", &index)
                 .args(["--literal-pathspecs", "add", "-A", "--", "."]);
             checked_output(add, false).await?;
 
-            let mut write = git(&root);
+            if !include.is_empty() {
+                let mut add = git_with_filters(root, &filters);
+                add.env("GIT_INDEX_FILE", &index)
+                    .args(["--literal-pathspecs", "add", "-f", "--"])
+                    .args(include);
+                checked_output(add, false).await?;
+            }
+
+            let mut write = git(root);
             write.env("GIT_INDEX_FILE", &index).arg("write-tree");
             let tree = checked_output(write, false).await?;
             Ok(String::from_utf8_lossy(&tree).trim().to_owned())
@@ -91,23 +109,12 @@ impl GitManager {
         .await;
         let _ = tokio::fs::remove_file(&index).await;
         let _ = tokio::fs::remove_file(index.with_extension("lock")).await;
-        result.map(Some)
+        result
     }
 
     pub async fn restore_tree(dir: &Path, tree_sha: &str) -> CoreResult<()> {
-        let root_output = git_output(dir, &["rev-parse", "--show-toplevel"]).await?;
-        let root = git_path(root_output.strip_suffix(b"\n").unwrap_or(&root_output));
-        let verified = git_output(
-            &root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{tree_sha}^{{tree}}"),
-            ],
-        )
-        .await?;
-        let tree = String::from_utf8_lossy(&verified).trim().to_owned();
+        let root = repository_root(dir).await?;
+        let tree = resolve_tree(&root, tree_sha).await?;
         let filters = disabled_filters(&root).await?;
         let index = std::env::temp_dir().join(format!("t3-git-index-{}", Uuid::new_v4()));
         let result = async {
@@ -129,6 +136,22 @@ impl GitManager {
         let _ = tokio::fs::remove_file(&index).await;
         let _ = tokio::fs::remove_file(index.with_extension("lock")).await;
         result
+    }
+
+    pub async fn preview_restore_tree(
+        repo_root: &Path,
+        checkpoint_tree: &str,
+        paths: Option<&[String]>,
+    ) -> CoreResult<Vec<RestorePreviewEntry>> {
+        preview_restore_tree(repo_root, checkpoint_tree, paths).await
+    }
+
+    pub async fn restore_tree_paths(
+        repo_root: &Path,
+        checkpoint_tree: &str,
+        paths: &[String],
+    ) -> CoreResult<Vec<RestorePreviewEntry>> {
+        restore_tree_paths(repo_root, checkpoint_tree, paths).await
     }
 
     pub async fn stage_file(dir: &Path, rel_path: &str) -> CoreResult<()> {
@@ -311,4 +334,165 @@ impl GitManager {
         checked_output(command, false).await?;
         Ok(())
     }
+}
+
+async fn repository_root(dir: &Path) -> CoreResult<PathBuf> {
+    let root = git_output(dir, &["rev-parse", "--show-toplevel"]).await?;
+    Ok(git_path(root.strip_suffix(b"\n").unwrap_or(&root)))
+}
+
+/// Report file changes from the current worktree to the checkpoint.
+pub async fn preview_restore_tree(
+    repo_root: &Path,
+    checkpoint_tree: &str,
+    paths: Option<&[String]>,
+) -> CoreResult<Vec<RestorePreviewEntry>> {
+    Ok(restore_plan(repo_root, checkpoint_tree, paths)
+        .await?
+        .entries)
+}
+
+/// Restore only the listed files and preserve staged changes.
+pub async fn restore_tree_paths(
+    repo_root: &Path,
+    checkpoint_tree: &str,
+    paths: &[String],
+) -> CoreResult<Vec<RestorePreviewEntry>> {
+    let plan = restore_plan(repo_root, checkpoint_tree, Some(paths)).await?;
+    if plan.entries.is_empty() {
+        return Ok(plan.entries);
+    }
+
+    let filters = disabled_filters(&plan.root).await?;
+    let index = std::env::temp_dir().join(format!("t3-git-index-{}", Uuid::new_v4()));
+    let result = async {
+        let mut read = git(&plan.root);
+        read.env("GIT_INDEX_FILE", &index)
+            .args(["read-tree", &plan.current]);
+        checked_output(read, false).await?;
+        let mut restore = git_with_filters(&plan.root, &filters);
+        restore
+            .env("GIT_INDEX_FILE", &index)
+            .args([
+                "--literal-pathspecs",
+                "restore",
+                "--worktree",
+                "--ignore-skip-worktree-bits",
+            ])
+            .arg(format!("--source={}", plan.checkpoint))
+            .arg("--")
+            .args(plan.entries.iter().map(|entry| &entry.path));
+        checked_output(restore, false).await
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&index).await;
+    let _ = tokio::fs::remove_file(index.with_extension("lock")).await;
+    result?;
+    Ok(plan.entries)
+}
+
+struct RestorePlan {
+    root: PathBuf,
+    current: String,
+    checkpoint: String,
+    entries: Vec<RestorePreviewEntry>,
+}
+
+async fn restore_plan(
+    dir: &Path,
+    checkpoint_tree: &str,
+    paths: Option<&[String]>,
+) -> CoreResult<RestorePlan> {
+    let root = repository_root(dir).await?;
+    let checkpoint = resolve_tree(&root, checkpoint_tree).await?;
+    let mut selected = std::collections::BTreeSet::new();
+    let mut include = Vec::new();
+    for path in paths.into_iter().flatten() {
+        validate_relative_path(path)?;
+        if path.split('/').any(|part| part.is_empty() || part == ".") {
+            return Err(git_error(
+                "restore paths must use canonical relative spelling",
+            ));
+        }
+        if selected.insert(path.as_str()) && validate_restore_target(&root, Path::new(path)).await?
+        {
+            include.push(path.as_str());
+        }
+    }
+
+    let current = GitManager::snapshot_worktree(&root, &include).await?;
+    let mut command = git(&root);
+    command.args([
+        "--literal-pathspecs",
+        "diff-tree",
+        "-r",
+        "--name-status",
+        "--no-renames",
+        "-z",
+        &current,
+        &checkpoint,
+        "--",
+    ]);
+    command.args(&selected);
+    let output = checked_output(command, false).await?;
+    let mut fields = nul_fields(&output);
+    let mut entries = Vec::new();
+    while let Some(status) = fields.next() {
+        let path = fields
+            .next()
+            .ok_or_else(|| git_error("incomplete restore diff entry"))?;
+        let path = std::str::from_utf8(path).map_err(git_error)?;
+        if paths.is_some() && !selected.contains(path) {
+            if Path::new(path).ancestors().skip(1).any(|parent| {
+                parent
+                    .to_str()
+                    .is_some_and(|parent| selected.contains(parent))
+            }) {
+                return Err(git_error(
+                    "restore target names a directory in the checkpoint or worktree",
+                ));
+            }
+            continue;
+        }
+        let status = match status {
+            b"A" => "added",
+            b"D" => "deleted",
+            b"M" | b"T" => "modified",
+            _ => return Err(git_error("unexpected restore diff status")),
+        };
+        entries.push(RestorePreviewEntry {
+            path: path.to_owned(),
+            status: status.to_owned(),
+        });
+    }
+
+    Ok(RestorePlan {
+        root,
+        current,
+        checkpoint,
+        entries,
+    })
+}
+
+async fn validate_restore_target(root: &Path, path: &Path) -> CoreResult<bool> {
+    let mut current = root.to_owned();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component.as_os_str());
+        let metadata = match tokio::fs::symlink_metadata(&current).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(git_error(error)),
+        };
+        if components.peek().is_none() {
+            if metadata.is_file() || metadata.is_symlink() {
+                return Ok(true);
+            }
+            return Err(git_error("restore target must be a file"));
+        }
+        if !metadata.is_dir() {
+            return Err(git_error("restore target parent must be a directory"));
+        }
+    }
+    Ok(false)
 }
