@@ -1039,6 +1039,85 @@ pub struct McpInjectionSpec {
     pub tool_profile: McpToolProfile,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    Core,
+    Daily,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: Uuid,
+    pub scope: String,
+    pub kind: MemoryKind,
+    pub mem_key: String,
+    pub content: String,
+    pub confidence: f64,
+    pub access_count: u64,
+    pub last_accessed_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub superseded_by: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryHit {
+    pub entry: MemoryEntry,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanvasFrame {
+    pub thread_id: Uuid,
+    pub frame_id: String,
+    pub revision: u64,
+    pub title: String,
+    pub mime_type: String,
+    pub blob_hash: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationItem {
+    pub seq: i64,
+    pub dedupe_key: String,
+    pub kind: String,
+    pub thread_id: Option<Uuid>,
+    pub title: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedProviderHold {
+    pub provider: ProviderId,
+    pub model: Option<String>,
+    pub until: DateTime<Utc>,
+    pub reason: String,
+    pub failure_class: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePreviewEntry {
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedRunAction {
+    Promote,
+    Hold,
+    Unhold,
+    Withdraw,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
