@@ -36,6 +36,93 @@ impl OrchestratorBackend for StubBackend {
             .ok_or_else(|| CoreError::NotFound("thread".into()))
     }
 
+    async fn memory_save(
+        &self,
+        caller_id: Uuid,
+        input: MemorySaveInput,
+    ) -> CoreResult<MemoryEntry> {
+        self.get_thread(caller_id).await?;
+        Ok(MemoryEntry {
+            id: caller_id,
+            scope: input.scope.unwrap_or_default(),
+            kind: input.kind.unwrap_or(MemoryKind::Note),
+            mem_key: input.key,
+            content: input.content,
+            confidence: input.confidence.unwrap_or(1.0),
+            access_count: 0,
+            last_accessed_at: chrono::DateTime::UNIX_EPOCH,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            superseded_by: None,
+        })
+    }
+
+    async fn memory_recall(
+        &self,
+        caller_id: Uuid,
+        input: MemoryRecallInput,
+    ) -> CoreResult<Vec<MemoryHit>> {
+        let score = input.limit.unwrap_or_default() as f64;
+        let entry = self
+            .memory_save(
+                caller_id,
+                MemorySaveInput {
+                    scope: input.scope,
+                    kind: input.kind,
+                    key: "result".into(),
+                    content: input.query.unwrap_or_default(),
+                    confidence: None,
+                },
+            )
+            .await?;
+        Ok(vec![MemoryHit { entry, score }])
+    }
+
+    async fn memory_forget(&self, caller_id: Uuid, id: Uuid) -> CoreResult<bool> {
+        self.get_thread(caller_id).await?;
+        Ok(caller_id == id)
+    }
+
+    async fn canvas_put(&self, thread_id: Uuid, input: CanvasPutInput) -> CoreResult<CanvasFrame> {
+        self.get_thread(thread_id).await?;
+        Ok(CanvasFrame {
+            thread_id,
+            frame_id: input.frame_id,
+            revision: 1,
+            title: input.title,
+            mime_type: input.mime_type.unwrap_or_default(),
+            blob_hash: input.content,
+            x: input.x.unwrap_or_default(),
+            y: input.y.unwrap_or_default(),
+            w: input.w.unwrap_or_default(),
+            h: input.h.unwrap_or_default(),
+            updated_at: chrono::DateTime::UNIX_EPOCH,
+        })
+    }
+
+    async fn canvas_list(&self, thread_id: Uuid) -> CoreResult<Vec<CanvasFrame>> {
+        Ok(vec![
+            self.canvas_put(
+                thread_id,
+                CanvasPutInput {
+                    frame_id: "listed".into(),
+                    title: "Listed frame".into(),
+                    mime_type: None,
+                    content: String::new(),
+                    x: None,
+                    y: None,
+                    w: None,
+                    h: None,
+                },
+            )
+            .await?,
+        ])
+    }
+
+    async fn canvas_delete(&self, thread_id: Uuid, frame_id: String) -> CoreResult<bool> {
+        self.get_thread(thread_id).await?;
+        Ok(frame_id == "diagram")
+    }
+
     async fn capabilities(&self) -> CoreResult<Capabilities> {
         Ok(Capabilities {
             providers: vec![],
@@ -386,6 +473,48 @@ fn tool_argument_fields_match_the_declared_schemas() {
         ("thread_fork", fork),
         ("orch_stats", vec![]),
         (
+            "memory_save",
+            fields!(MemorySaveInput {
+                scope,
+                kind,
+                key,
+                content,
+                confidence
+            }),
+        ),
+        (
+            "memory_recall",
+            fields!(MemoryRecallInput {
+                scope,
+                query,
+                kind,
+                limit
+            }),
+        ),
+        ("memory_forget", fields!(MemoryForgetArgs { id })),
+        (
+            "canvas_put",
+            [
+                vec!["thread_id"],
+                fields!(CanvasPutInput {
+                    frame_id,
+                    title,
+                    mime_type,
+                    content,
+                    x,
+                    y,
+                    w,
+                    h
+                }),
+            ]
+            .concat(),
+        ),
+        ("canvas_list", fields!(CanvasListArgs { thread_id })),
+        (
+            "canvas_delete",
+            [vec!["thread_id"], fields!(CanvasDeleteInput { frame_id })].concat(),
+        ),
+        (
             "compaction_econ",
             fields!(CompactionEconInput {
                 prefix,
@@ -455,8 +584,12 @@ fn every_tool_schema_closes_object_properties() {
         McpToolProfile::Orchestrator,
     ] {
         let listed = tool_catalog::list(profile);
-        let names: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, profile.allowed_tools(), "{profile:?}");
+        let shared_names: Vec<&str> = listed
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .filter(|name| profile.allows_tool(name))
+            .collect();
+        assert_eq!(shared_names, profile.allowed_tools(), "{profile:?}");
         for tool in listed {
             assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
             let schema = &tool["inputSchema"];
@@ -612,6 +745,28 @@ async fn default_trait_methods_return_unsupported() {
             .unwrap()
             .contains("unsupported")
     );
+
+    for (tool, args) in [
+        ("memory_save", json!({"key": "k", "content": "v"})),
+        ("memory_recall", json!({})),
+        ("memory_forget", json!({"id": parent_id})),
+        (
+            "canvas_put",
+            json!({"frame_id": "f", "title": "F", "content": "v"}),
+        ),
+        ("canvas_list", json!({})),
+        ("canvas_delete", json!({"frame_id": "f"})),
+    ] {
+        let response = server
+            .handle(rpc_call(tool, args), Some(parent_id))
+            .await
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            format!("internal error: {tool} not configured")
+        );
+    }
 }
 
 #[tokio::test]
@@ -822,6 +977,13 @@ async fn worker_tool_profile_narrows_tools_list_and_blocks_disallowed_calls() {
         "code_slice",
         "code_grep",
         "code_diff",
+        "code_edit",
+        "memory_save",
+        "memory_recall",
+        "memory_forget",
+        "canvas_put",
+        "canvas_list",
+        "canvas_delete",
     ];
     let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
 
@@ -830,7 +992,7 @@ async fn worker_tool_profile_narrows_tools_list_and_blocks_disallowed_calls() {
         .await
         .unwrap();
     let orch_len = orch_res["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(orch_len, 22);
+    assert_eq!(orch_len, 29);
 
     let base_res = server
         .handle(list_req.clone(), Some(base_id))
@@ -912,4 +1074,324 @@ fn default_routing_hints_cover_all_core_roles_and_roundtrip() {
     val.as_object_mut().unwrap().remove("routing_hints");
     let decoded: Capabilities = serde_json::from_value(val).unwrap();
     assert!(decoded.routing_hints.is_empty());
+}
+
+#[tokio::test]
+async fn code_edit_applies_exact_and_recovered_edits_with_hash_precondition() {
+    let root = tempfile::tempdir().unwrap();
+    let mut caller = make_thread(
+        Uuid::new_v4(),
+        RuntimeMode::FullAccess,
+        InteractionMode::Default,
+    );
+    caller.worktree_path = Some(root.path().to_path_buf());
+    let id = caller.id;
+    let server = McpServer::new(StubBackend::new(vec![caller], false));
+    let path = root.path().join("source.txt");
+
+    for (source, search, replace, stage, expected) in [
+        (
+            "before\nold\nafter",
+            "old",
+            "new",
+            "exact",
+            "before\nnew\nafter",
+        ),
+        (
+            "let x = “a”;  \r\n",
+            "let x = \"a\";",
+            "changed",
+            "normalized_whitespace_and_quotes",
+            "changed\r\n",
+        ),
+        (
+            "    if ready {\n        run();\n    }",
+            "if ready {\n    run();\n}",
+            "if ready {\n    stop();\n}",
+            "indent_shifted",
+            "    if ready {\n        stop();\n    }",
+        ),
+    ] {
+        std::fs::write(&path, source).unwrap();
+        let reply = server
+            .handle(
+                rpc_call(
+                    "code_edit",
+                    json!({
+                        "path": "source.txt", "search": search, "replace": replace,
+                    }),
+                ),
+                Some(id),
+            )
+            .await
+            .unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let applied: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(applied["stage"], stage);
+        assert_eq!(applied["replaced_count"], 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(applied["new_blake3"].as_str().unwrap().len(), 64);
+
+        let stale = server
+            .call(
+                "code_edit",
+                json!({
+                    "path": "source.txt", "search": expected, "replace": "unwanted",
+                    "expected_blake3": "0".repeat(64),
+                }),
+                CallContext {
+                    thread_id: Some(id),
+                    caller: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(stale, CoreError::Conflict(_)), "{stale}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+        server
+            .call(
+                "code_edit",
+                json!({
+                    "path": "source.txt", "search": expected, "replace": "verified",
+                    "expected_blake3": applied["new_blake3"],
+                }),
+                CallContext {
+                    thread_id: Some(id),
+                    caller: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "verified");
+    }
+
+    std::fs::write(&path, "same\nsame\n").unwrap();
+    let context = CallContext {
+        thread_id: Some(id),
+        caller: None,
+    };
+    let result = server
+        .call(
+            "code_edit",
+            json!({
+                "path": "source.txt", "search": "same", "replace": "new", "allow_multiple": true,
+            }),
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["replaced_count"], 2);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "new\nnew\n");
+}
+
+#[tokio::test]
+async fn code_edit_rejects_plan_base_and_paths_outside_the_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let inside_file = root.path().join("inside.txt");
+    let outside_file = outside.path().join("outside.txt");
+    std::fs::write(&inside_file, "old").unwrap();
+    std::fs::write(&outside_file, "old").unwrap();
+    let mut caller = make_thread(
+        Uuid::new_v4(),
+        RuntimeMode::FullAccess,
+        InteractionMode::Default,
+    );
+    caller.worktree_path = Some(root.path().to_path_buf());
+    let mut plan_run = caller.clone();
+    plan_run.interaction_mode = InteractionMode::Plan;
+    let server = McpServer::new(StubBackend::new(vec![caller.clone()], false));
+    let context = CallContext {
+        thread_id: Some(caller.id),
+        caller: Some(&caller),
+    };
+    let edit_args =
+        |path: &std::path::Path| json!({"path": path, "search": "old", "replace": "new"});
+
+    let args = edit_args(&inside_file);
+    let request = rpc_call("code_edit", args.clone()).to_string();
+    let response = server
+        .handle_scoped_bytes(request.as_bytes(), &plan_run)
+        .await
+        .unwrap();
+    assert_eq!(response["result"]["isError"], true);
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid argument")
+    );
+
+    let mut shared_reviewer = caller.clone();
+    shared_reviewer.relationship = Some("swarm-worker".into());
+    shared_reviewer.worktree_path = None;
+    let result = server
+        .call(
+            "code_edit",
+            args.clone(),
+            CallContext {
+                thread_id: Some(caller.id),
+                caller: Some(&shared_reviewer),
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(CoreError::InvalidArgument(_))));
+
+    let base = McpServer::new(WorkerProfileBackend {
+        base_id: caller.id,
+        worker_id: Uuid::new_v4(),
+    });
+    assert!(matches!(
+        base.call("code_edit", args, context).await,
+        Err(CoreError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        server
+            .call(
+                "code_edit",
+                edit_args(&inside_file),
+                CallContext {
+                    thread_id: None,
+                    caller: None
+                }
+            )
+            .await,
+        Err(CoreError::InvalidArgument(_))
+    ));
+
+    let mut outside_paths = vec![
+        outside_file.clone(),
+        std::path::Path::new("..")
+            .join(outside.path().file_name().unwrap())
+            .join("outside.txt"),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_file, root.path().join("escape")).unwrap();
+        outside_paths.push("escape".into());
+    }
+    for path in outside_paths {
+        let result = server.call("code_edit", edit_args(&path), context).await;
+        assert!(
+            matches!(result, Err(CoreError::InvalidArgument(_))),
+            "{result:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(inside_file).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(outside_file).unwrap(), "old");
+}
+
+#[tokio::test]
+async fn code_edit_reports_the_closest_match_without_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let mut caller = make_thread(
+        Uuid::new_v4(),
+        RuntimeMode::FullAccess,
+        InteractionMode::Default,
+    );
+    caller.worktree_path = Some(root.path().to_path_buf());
+    let id = caller.id;
+    let server = McpServer::new(StubBackend::new(vec![caller], false));
+    let path = root.path().join("source.txt");
+    let source = "before\nlet count = 10;\nafter\n";
+    std::fs::write(&path, source).unwrap();
+    let result = server
+        .call(
+            "code_edit",
+            json!({
+                "path": "source.txt", "search": "let count = 11;", "replace": "changed",
+            }),
+            CallContext {
+                thread_id: Some(id),
+                caller: None,
+            },
+        )
+        .await;
+    match result {
+        Err(CoreError::NotFound(message)) => {
+            assert!(message.contains("lines 2–2"), "{message}");
+            assert!(message.contains("let count = 10;"), "{message}");
+        }
+        other => panic!("expected closest match diagnostic, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+}
+
+#[tokio::test]
+async fn memory_and_canvas_tools_forward_typed_inputs_and_return_backend_results() {
+    let caller = make_thread(
+        Uuid::new_v4(),
+        RuntimeMode::FullAccess,
+        InteractionMode::Default,
+    );
+    let id = caller.id;
+    let server = McpServer::new(StubBackend::new(vec![caller], false));
+
+    let request = |tool, args| server.handle(rpc_call(tool, args), Some(id));
+    let payload = |reply: Option<Value>| {
+        let reply = reply.unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let saved = payload(request("memory_save", json!({
+        "scope": "project", "kind": "daily", "key": "todo", "content": "Review", "confidence": 0.75,
+    })).await);
+    assert_eq!(saved["id"], json!(id));
+    assert_eq!(saved["scope"], "project");
+    assert_eq!(saved["kind"], "daily");
+    assert_eq!(saved["mem_key"], "todo");
+    assert_eq!(saved["content"], "Review");
+    assert_eq!(saved["confidence"], 0.75);
+    let recalled = payload(
+        request(
+            "memory_recall",
+            json!({
+                "scope": "project", "query": "Review", "kind": "core", "limit": 3,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(recalled[0]["entry"]["scope"], "project");
+    assert_eq!(recalled[0]["entry"]["kind"], "core");
+    assert_eq!(recalled[0]["entry"]["content"], "Review");
+    assert_eq!(recalled[0]["score"], 3.0);
+    assert_eq!(
+        payload(request("memory_forget", json!({"id": id})).await),
+        true
+    );
+
+    let frame = payload(request("canvas_put", json!({
+        "frame_id": "diagram", "title": "Design", "mime_type": "text/plain", "content": "draft",
+        "x": -2.5, "y": 3.0, "w": 120.0, "h": 50.0, "thread_id": id,
+    })).await);
+    assert_eq!(frame["thread_id"], json!(id));
+    assert_eq!(frame["frame_id"], "diagram");
+    assert_eq!(frame["title"], "Design");
+    assert_eq!(frame["mime_type"], "text/plain");
+    assert_eq!(frame["blob_hash"], "draft");
+    assert_eq!(frame["x"], -2.5);
+    assert_eq!(frame["y"], 3.0);
+    assert_eq!(frame["w"], 120.0);
+    assert_eq!(frame["h"], 50.0);
+    let frames = payload(request("canvas_list", json!({})).await);
+    assert_eq!(frames[0]["thread_id"], json!(id));
+    assert_eq!(frames[0]["frame_id"], "listed");
+    assert_eq!(
+        payload(request("canvas_delete", json!({"frame_id": "diagram"})).await),
+        true
+    );
+
+    let mismatch = request("canvas_list", json!({"thread_id": Uuid::new_v4()}))
+        .await
+        .unwrap();
+    assert_eq!(mismatch["result"]["isError"], true);
+    assert!(
+        mismatch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("caller's thread")
+    );
 }

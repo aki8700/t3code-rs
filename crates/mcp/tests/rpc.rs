@@ -278,7 +278,7 @@ async fn handshake_discovery_batches_and_protocol_errors() {
         .await
         .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 29);
     for name in [
         "pause_all",
         "task_diff",

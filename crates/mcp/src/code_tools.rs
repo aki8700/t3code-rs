@@ -1,11 +1,12 @@
 use super::ToolId;
 use crate::decode;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use t3_core::{CoreError, CoreResult};
 use t3_maki::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_HITS, DEFAULT_MAX_LINES, code_diff,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_HITS, DEFAULT_MAX_LINES, EditError,
+    EditMatchStage, EditRequest, WorkspaceGuard, apply_edit_to_file, code_diff,
     code_diff_in_worktree, code_diff_scoped, code_grep, code_index, code_slice,
 };
 
@@ -42,9 +43,72 @@ struct DiffArgs {
     max_bytes: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct EditArgs {
+    path: PathBuf,
+    search: String,
+    replace: String,
+    expected_blake3: Option<String>,
+    #[serde(default)]
+    allow_multiple: bool,
+}
+
+pub(crate) async fn edit(args: Value, workspace: PathBuf) -> CoreResult<Value> {
+    let args: EditArgs = decode(args)?;
+    tokio::task::spawn_blocking(move || {
+        let guard = WorkspaceGuard::new(workspace).map_err(CoreError::InvalidArgument)?;
+        let applied = apply_edit_to_file(
+            &guard,
+            args.path,
+            &EditRequest {
+                search: args.search,
+                replace: args.replace,
+                expected_blake3: args.expected_blake3,
+                allow_multiple: args.allow_multiple,
+            },
+        )
+        .map_err(edit_error)?;
+        let stage = match applied.stage {
+            EditMatchStage::Exact => "exact",
+            EditMatchStage::NormalizedWhitespaceAndQuotes => "normalized_whitespace_and_quotes",
+            EditMatchStage::IndentShifted => "indent_shifted",
+        };
+        Ok(json!({
+            "stage": stage,
+            "new_blake3": applied.new_blake3,
+            "replaced_count": applied.replaced_count,
+            "start_line": applied.start_line,
+            "end_line": applied.end_line,
+        }))
+    })
+    .await
+    .map_err(|error| CoreError::Internal(error.to_string()))?
+}
+
+fn edit_error(error: EditError) -> CoreError {
+    match error {
+        EditError::StaleFile { expected, actual } => CoreError::Conflict(format!(
+            "stale file: expected BLAKE3 {expected}, found {actual}"
+        )),
+        EditError::EmptySearch => CoreError::InvalidArgument("search must not be empty".into()),
+        EditError::AmbiguousMatch { count } => CoreError::InvalidArgument(format!(
+            "search matched {count} locations; use a more specific search or set allow_multiple"
+        )),
+        EditError::NotFound { closest: None } => CoreError::NotFound("search text".into()),
+        EditError::NotFound {
+            closest: Some(closest),
+        } => CoreError::NotFound(format!(
+            "search text; closest match at lines {}–{} (similarity {:.2}): {:?}",
+            closest.start_line, closest.end_line, closest.similarity, closest.snippet
+        )),
+        EditError::PathOutsideWorkspace(message) => CoreError::InvalidArgument(message),
+        EditError::Io(message) => CoreError::Internal(message),
+    }
+}
+
 /// Argument struct fields per code tool, compared against the tool schemas.
 #[cfg(test)]
-pub(crate) fn argument_fields() -> [(&'static str, Vec<&'static str>); 4] {
+pub(crate) fn argument_fields() -> [(&'static str, Vec<&'static str>); 5] {
     use crate::tests::fields;
     [
         (
@@ -73,6 +137,16 @@ pub(crate) fn argument_fields() -> [(&'static str, Vec<&'static str>); 4] {
                 glob,
                 max_hits,
                 max_bytes
+            }),
+        ),
+        (
+            "code_edit",
+            fields!(EditArgs {
+                path,
+                search,
+                replace,
+                expected_blake3,
+                allow_multiple
             }),
         ),
         (
