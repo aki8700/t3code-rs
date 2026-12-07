@@ -112,7 +112,7 @@ if method == "getAppState":
 elif method == "setValue":
     assert args["elementIndex"] == 3
     s["draft"] = args["value"]
-    if s.get("scenario") == "task_parallel" and args["value"] == "@GitHub":
+    if s.get("scenario") == "task_parallel" and str(args["value"]).startswith("@GitHub"):
         s["mention_popover"] = True
     print('{"accepted":true}')
 elif method == "typeText":

@@ -26,6 +26,37 @@ static SESSION: Mutex<()> = Mutex::const_new(());
 /// The last prompt this process typed, so a draft it left behind can be cleared.
 static LAST_TYPED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+pub(super) struct DesktopLock {
+    _in_process: tokio::sync::MutexGuard<'static, ()>,
+    _file: Option<std::fs::File>,
+}
+
+pub(super) async fn acquire_desktop_lock() -> CoreResult<DesktopLock> {
+    let in_process = SESSION.lock().await;
+    let file = if cfg!(test) {
+        None
+    } else {
+        let locked = tokio::task::spawn_blocking(|| -> std::io::Result<std::fs::File> {
+            let lock_path = std::env::temp_dir().join("t3-gemini-app.lock");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(lock_path)?;
+            file.lock()?;
+            Ok(file)
+        })
+        .await
+        .map_err(|error| CoreError::Internal(error.to_string()))?
+        .map_err(|error| failure(&format!("デスクトップ操作ロックを取得できません: {error}")))?;
+        Some(locked)
+    };
+    Ok(DesktopLock {
+        _in_process: in_process,
+        _file: file,
+    })
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Request {
     prompt: String,
@@ -250,7 +281,7 @@ async fn ask_app(
     if options.task {
         return task::ask_app_task(bin, options, conversation).await;
     }
-    let _guard = SESSION.lock().await;
+    let _guard = acquire_desktop_lock().await?;
     let prompt = options.prompt;
     let saved = match conversation {
         Conversation::Direct(_) => None,
@@ -515,7 +546,7 @@ impl Desktop<'_> {
         ready: impl Fn(&[&Value]) -> bool,
     ) -> CoreResult<Value> {
         let mut last = String::new();
-        for _ in 0..4 {
+        for _ in 0..6 {
             let state = self.snapshot_query(Some(query)).await?;
             let controls = nodes(&state);
             if ready(&controls) {
@@ -649,15 +680,30 @@ impl Desktop<'_> {
     /// a stale element index (`[1005]`, AX error -25202) because the UI changed.
     async fn press_node(&self, node: &Value) -> CoreResult<()> {
         let mut target = index(node)?;
-        for _ in 0..2 {
+        for _ in 0..3 {
             match self.press(target).await {
                 // AX -25204: the press often lands while the app is busy animating.
                 // Callers confirm the outcome by waiting for the next state.
                 Err(error) if error.to_string().contains("(エラー 1007)") => return Ok(()),
                 Err(error) if error.to_string().contains("(エラー 1008)") => {
-                    return self
-                        .action("click", json!({"elementIndex": target, "strategy": "auto"}))
-                        .await;
+                    let fresh = self.snapshot_query(None).await?;
+                    let nodes = nodes(&fresh);
+                    let Some(found) = same_element(&nodes, node) else {
+                        return Err(error);
+                    };
+                    let fresh_target = index(found)?;
+                    return match self
+                        .action(
+                            "click",
+                            json!({"elementIndex": fresh_target, "strategy": "auto"}),
+                        )
+                        .await
+                    {
+                        Err(fallback) if fallback.to_string().contains("(エラー 1007)") => {
+                            Ok(())
+                        }
+                        other => other,
+                    };
                 }
                 Err(error) if error.to_string().contains("(エラー 1005)") => {
                     sleep(Duration::from_millis(500)).await;
@@ -671,7 +717,10 @@ impl Desktop<'_> {
                 result => return result,
             }
         }
-        self.press(target).await
+        match self.press(target).await {
+            Err(error) if error.to_string().contains("(エラー 1007)") => Ok(()),
+            other => other,
+        }
     }
 }
 
@@ -1223,11 +1272,18 @@ fn describe(state: &Value, controls: &[&Value]) -> String {
 
 /// Finds the element matching `node` (role, identifier, description) in a fresh snapshot.
 fn same_element<'a>(nodes: &[&'a Value], node: &Value) -> Option<&'a Value> {
-    nodes.iter().copied().find(|candidate| {
+    if let Some(exact) = nodes.iter().copied().find(|candidate| {
         candidate["role"] == node["role"]
             && candidate["identifier"] == node["identifier"]
             && candidate["description"] == node["description"]
-    })
+    }) {
+        return Some(exact);
+    }
+    let id = node["identifier"].as_str().filter(|id| !id.is_empty())?;
+    nodes
+        .iter()
+        .copied()
+        .find(|candidate| candidate["role"] == node["role"] && candidate["identifier"] == id)
 }
 
 fn retry_card<'a>(reply: &[&'a Value]) -> Option<Option<&'a Value>> {
