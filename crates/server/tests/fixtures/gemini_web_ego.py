@@ -17,8 +17,12 @@ def load_state():
 
 
 def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    # Tests poll this file while the fixture runs; replace it atomically so a
+    # reader never sees a half-written document.
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
 
 
 def emit_marker(state, payload):
