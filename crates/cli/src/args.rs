@@ -226,6 +226,18 @@ pub(super) enum Command {
         /// Emit JSON with answer, conversation, model, and effort.
         #[arg(long)]
         json: bool,
+        /// Use Gemini Task mode (folder access + sidebar status polling).
+        #[arg(long)]
+        task: bool,
+        /// Folder path to grant access to in Task mode (implies --task).
+        #[arg(long)]
+        folder: Option<PathBuf>,
+        /// Mention @GitHub MCP Server connector in Task mode (implies --task).
+        #[arg(long)]
+        mcp_github: bool,
+        /// Disable automatic approval of permission/execution prompts in Task mode.
+        #[arg(long)]
+        no_auto_approve: bool,
     },
 }
 

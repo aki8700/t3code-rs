@@ -1,9 +1,14 @@
-//! Direct, accessibility-only access to Gemini for Mac chats.
+//! Direct, accessibility-only access to Gemini for Mac chats and tasks.
+mod task;
+
 use crate::{ServerState, shell};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use t3_core::{
     CoreError, CoreResult, ModelSelection, ProviderDriver, ProviderHealth, ProviderId,
     ServerConfig, Store, StreamEvent, TurnRequest,
@@ -32,6 +37,10 @@ pub struct GeminiCliRequest<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub conversation: Option<&'a str>,
+    pub task: bool,
+    pub folder: Option<&'a Path>,
+    pub mcp_github: bool,
+    pub auto_approve: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -42,8 +51,20 @@ pub struct GeminiCliResponse {
     pub effort: String,
 }
 
+pub(crate) fn is_task_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    trimmed.starts_with("--task")
+        || trimmed.starts_with("--folder ")
+        || trimmed.starts_with("--mcp-github")
+        || trimmed.starts_with("@GitHub MCP Server")
+}
+
 pub async fn ask_direct(req: GeminiCliRequest<'_>) -> CoreResult<GeminiCliResponse> {
     validate_prompt(req.prompt)?;
+    let task = req.task
+        || req.folder.is_some()
+        || req.mcp_github
+        || req.prompt.trim_start().starts_with("@GitHub MCP Server");
     ask_app(
         req.cua_bin,
         Options {
@@ -51,6 +72,10 @@ pub async fn ask_direct(req: GeminiCliRequest<'_>) -> CoreResult<GeminiCliRespon
             model: req.model,
             effort: req.effort,
             new: false,
+            task,
+            folder: req.folder.map(Path::to_path_buf),
+            mcp_github: req.mcp_github || req.prompt.trim_start().starts_with("@GitHub MCP Server"),
+            auto_approve: req.auto_approve,
         },
         Conversation::Direct(req.conversation),
     )
@@ -62,11 +87,21 @@ pub(crate) async fn ask(
     id: Uuid,
     req: Request,
 ) -> CoreResult<shell::ShellExecOutput> {
-    let options = Options::parse(&req.prompt)?;
-    let prompt = options.prompt;
+    let mut options = Options::parse(&req.prompt)?;
+    let prompt = options.prompt.to_owned();
     let thread = state.store.get_thread(id).await?;
     if thread.archived {
         return Err(CoreError::InvalidArgument("thread is archived".into()));
+    }
+    if options.task && options.folder.is_none() {
+        let project = state.store.get_project(thread.project_id).await?;
+        let dir = thread
+            .worktree_path
+            .clone()
+            .unwrap_or(project.workspace_root);
+        if dir.is_dir() {
+            options.folder = Some(dir);
+        }
     }
     let started_at = Utc::now();
     let started = Instant::now();
@@ -139,11 +174,31 @@ impl ProviderDriver for Driver {
         }
         let prompt = req.prompt.as_str();
         validate_prompt(prompt)?;
-        let options = Options {
-            prompt,
-            model: Some(&req.model_selection.model),
-            effort: req.model_selection.effort.as_deref(),
-            new: false,
+        let options = if is_task_prompt(prompt) {
+            let mut parsed = Options::parse(prompt)?;
+            parsed.task = true;
+            parsed.auto_approve = true;
+            if parsed.folder.is_none() && req.workspace_dir.is_dir() {
+                parsed.folder = Some(req.workspace_dir.clone());
+            }
+            if parsed.model.is_none() {
+                parsed.model = Some(&req.model_selection.model);
+            }
+            if parsed.effort.is_none() {
+                parsed.effort = req.model_selection.effort.as_deref();
+            }
+            parsed
+        } else {
+            Options {
+                prompt,
+                model: Some(&req.model_selection.model),
+                effort: req.model_selection.effort.as_deref(),
+                new: false,
+                task: false,
+                folder: None,
+                mcp_github: false,
+                auto_approve: false,
+            }
         };
         let (answer, _) = ask_thread(&self.config, &self.store, req.thread_id, options).await?;
         let _ = tx.send(StreamEvent::Completed {
@@ -192,6 +247,9 @@ async fn ask_app(
     options: Options<'_>,
     conversation: Conversation<'_>,
 ) -> CoreResult<GeminiCliResponse> {
+    if options.task {
+        return task::ask_app_task(bin, options, conversation).await;
+    }
     let _guard = SESSION.lock().await;
     let prompt = options.prompt;
     let saved = match conversation {
@@ -596,6 +654,11 @@ impl Desktop<'_> {
                 // AX -25204: the press often lands while the app is busy animating.
                 // Callers confirm the outcome by waiting for the next state.
                 Err(error) if error.to_string().contains("(エラー 1007)") => return Ok(()),
+                Err(error) if error.to_string().contains("(エラー 1008)") => {
+                    return self
+                        .action("click", json!({"elementIndex": target, "strategy": "auto"}))
+                        .await;
+                }
                 Err(error) if error.to_string().contains("(エラー 1005)") => {
                     sleep(Duration::from_millis(500)).await;
                     let fresh = self.snapshot_query(None).await?;
@@ -771,6 +834,10 @@ struct Options<'a> {
     model: Option<&'a str>,
     effort: Option<&'a str>,
     new: bool,
+    task: bool,
+    folder: Option<PathBuf>,
+    mcp_github: bool,
+    auto_approve: bool,
 }
 
 impl<'a> Options<'a> {
@@ -780,6 +847,10 @@ impl<'a> Options<'a> {
             model: None,
             effort: None,
             new: false,
+            task: false,
+            folder: None,
+            mcp_github: false,
+            auto_approve: true,
         };
         while options.prompt.starts_with("--") {
             let body = options.prompt;
@@ -791,6 +862,26 @@ impl<'a> Options<'a> {
             match flag {
                 "--" if rest.starts_with("--") => break,
                 "--new" if !options.new => options.new = true,
+                "--task" if !options.task => options.task = true,
+                "--mcp-github" if !options.mcp_github => {
+                    options.mcp_github = true;
+                    options.task = true;
+                }
+                "--no-auto-approve" => options.auto_approve = false,
+                "--folder" if options.folder.is_none() => {
+                    let (value, rest) = options
+                        .prompt
+                        .split_once(char::is_whitespace)
+                        .unwrap_or((options.prompt, ""));
+                    if value.is_empty() {
+                        return Err(CoreError::InvalidArgument(
+                            "--folder の指定が無効です".into(),
+                        ));
+                    }
+                    options.prompt = rest.trim_start();
+                    options.folder = Some(PathBuf::from(value));
+                    options.task = true;
+                }
                 "--model" | "--effort" => {
                     let (value, rest) = options
                         .prompt
@@ -821,11 +912,24 @@ impl<'a> Options<'a> {
                     }
                 }
                 "--new" => return Err(CoreError::InvalidArgument("duplicate --new".into())),
+                "--task" => return Err(CoreError::InvalidArgument("duplicate --task".into())),
+                "--mcp-github" => {
+                    return Err(CoreError::InvalidArgument("duplicate --mcp-github".into()));
+                }
+                "--folder" => return Err(CoreError::InvalidArgument("duplicate --folder".into())),
                 _ => {
                     options.prompt = body;
                     break;
                 }
             }
+        }
+        if options
+            .prompt
+            .trim_start()
+            .starts_with("@GitHub MCP Server")
+        {
+            options.mcp_github = true;
+            options.task = true;
         }
         validate_prompt(options.prompt)?;
         Ok(options)
@@ -1204,7 +1308,7 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             let bin = dir.join("cua.py");
             let state_file = bin.with_extension("json");
-            std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+            std::fs::write(&bin, include_bytes!("../../tests/fixtures/gemini_cua.py")).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(
                 &state_file,
@@ -1321,7 +1425,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let bin = dir.join("cua.py");
         let state_file = bin.with_extension("json");
-        std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::write(&bin, include_bytes!("../../tests/fixtures/gemini_cua.py")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(
             &state_file,
@@ -1339,6 +1443,10 @@ mod tests {
             model: Some("hydrogen"),
             effort: Some("high"),
             conversation: None,
+            task: false,
+            folder: None,
+            mcp_github: false,
+            auto_approve: false,
         })
         .await
         .unwrap();
@@ -1359,7 +1467,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let bin = dir.join("cua.py");
         let state_file = bin.with_extension("json");
-        std::fs::write(&bin, include_bytes!("../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::write(&bin, include_bytes!("../../tests/fixtures/gemini_cua.py")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(
             &state_file,
@@ -1378,6 +1486,10 @@ mod tests {
             model: Some("hydrogen"),
             effort: Some("high"),
             conversation: None,
+            task: false,
+            folder: None,
+            mcp_github: false,
+            auto_approve: false,
         })
         .await
         .unwrap();
@@ -1398,6 +1510,10 @@ mod tests {
             model: Some("unknown"),
             effort: None,
             conversation: None,
+            task: false,
+            folder: None,
+            mcp_github: false,
+            auto_approve: false,
         })
         .await
         .unwrap_err();
@@ -1470,5 +1586,147 @@ mod tests {
         let extracted = answer(&flat, prompt).expect("answer should be extracted");
         assert!(extracted.contains("pub fn add(a: i32, b: i32)"));
         assert!(extracted.contains("Explanation here"));
+    }
+
+    #[test]
+    fn options_parse_supports_task_folder_mcp_and_auto_approve() {
+        let opts = Options::parse(
+            "--task --folder /tmp/wt-a --mcp-github --model neon @GitHub MCP Server Fix #1",
+        )
+        .unwrap();
+        assert!(opts.task);
+        assert_eq!(opts.folder.as_deref(), Some(Path::new("/tmp/wt-a")));
+        assert!(opts.mcp_github);
+        assert!(opts.auto_approve);
+        assert_eq!(opts.model, Some("neon"));
+        assert_eq!(opts.prompt, "@GitHub MCP Server Fix #1");
+
+        let no_auto = Options::parse("--task --no-auto-approve run check").unwrap();
+        assert!(no_auto.task);
+        assert!(!no_auto.auto_approve);
+
+        let mention = Options::parse("@GitHub MCP Server check issue 2").unwrap();
+        assert!(mention.task);
+        assert!(mention.mcp_github);
+    }
+
+    #[test]
+    fn is_task_prompt_detects_task_flags_and_mcp_mention() {
+        assert!(is_task_prompt("--task do something"));
+        assert!(is_task_prompt("  --folder /tmp/x do something"));
+        assert!(is_task_prompt("--mcp-github check"));
+        assert!(is_task_prompt("@GitHub MCP Server start"));
+        assert!(!is_task_prompt("normal chat question"));
+    }
+
+    #[test]
+    fn sidebar_row_status_classifies_running_approval_and_idle() {
+        assert_eq!(
+            task::sidebar_row_status("hello.txtファイルの内容確認、処理中"),
+            task::TaskRowStatus::Running
+        );
+        assert_eq!(
+            task::sidebar_row_status("Task in progress"),
+            task::TaskRowStatus::Running
+        );
+        assert_eq!(
+            task::sidebar_row_status("フォルダへのアクセス確認待ち"),
+            task::TaskRowStatus::NeedsApproval
+        );
+        assert_eq!(
+            task::sidebar_row_status("hello.txtファイルの内容確認"),
+            task::TaskRowStatus::Idle
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_mode_runs_two_tasks_in_parallel_with_folder_and_auto_approve() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gemini-task-par-{}", Uuid::new_v4()));
+        let folder_a = dir.join("wt-a");
+        let folder_b = dir.join("wt-b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let bin = dir.join("cua.py");
+        let state_file = bin.with_extension("json");
+        std::fs::write(&bin, include_bytes!("../../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &state_file,
+            json!({
+                "scenario": "task_parallel",
+                "busy": 1,
+                "sidebar": false,
+                "chat": 0,
+                "draft": "",
+                "sent": "",
+                "menu": false,
+                "retried": true,
+                "model": "hydrogen",
+                "task_mode": false,
+                "folder_menu": false,
+                "recent_folders": [
+                    folder_a.to_string_lossy(),
+                    folder_b.to_string_lossy()
+                ],
+                "selected_folder": null,
+                "pending_sheet": false,
+                "mention_popover": false,
+                "submitted": [],
+                "conversations": [[]],
+                "conv_running_polls": {},
+                "conv_folders": {},
+                "conv_approved": {},
+                "dispatch_while_running": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (res_a, res_b) = tokio::join!(
+            ask_direct(GeminiCliRequest {
+                cua_bin: &bin,
+                prompt: "@GitHub MCP Server task one",
+                model: Some("hydrogen"),
+                effort: Some("app"),
+                conversation: None,
+                task: true,
+                folder: Some(&folder_a),
+                mcp_github: true,
+                auto_approve: true,
+            }),
+            ask_direct(GeminiCliRequest {
+                cua_bin: &bin,
+                prompt: "@GitHub MCP Server task two",
+                model: Some("hydrogen"),
+                effort: Some("app"),
+                conversation: None,
+                task: true,
+                folder: Some(&folder_b),
+                mcp_github: true,
+                auto_approve: true,
+            })
+        );
+        let a = res_a.unwrap();
+        let b = res_b.unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_ne!(a.conversation, b.conversation);
+        assert_eq!(persisted["dispatch_while_running"], true, "{persisted}");
+        let conv_a = a
+            .conversation
+            .strip_prefix("sidebar.conversation.")
+            .unwrap();
+        let conv_b = b
+            .conversation
+            .strip_prefix("sidebar.conversation.")
+            .unwrap();
+        assert_eq!(persisted["conv_approved"][conv_a], true, "{persisted}");
+        assert_eq!(persisted["conv_approved"][conv_b], true, "{persisted}");
+        assert!(a.answer.contains("回答"));
+        assert!(b.answer.contains("回答"));
     }
 }

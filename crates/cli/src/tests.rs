@@ -859,6 +859,10 @@ fn parse_gemini_command_defaults_and_flags() {
             cua_bin,
             config,
             json,
+            task,
+            folder,
+            mcp_github,
+            no_auto_approve,
         } => {
             assert_eq!(prompt.as_deref(), Some("hello"));
             assert!(prompt_file.is_none());
@@ -868,6 +872,10 @@ fn parse_gemini_command_defaults_and_flags() {
             assert!(cua_bin.is_none());
             assert!(config.is_none());
             assert!(!json);
+            assert!(!task);
+            assert!(folder.is_none());
+            assert!(!mcp_github);
+            assert!(!no_auto_approve);
         }
         _ => panic!("expected gemini command"),
     }
@@ -884,6 +892,11 @@ fn parse_gemini_command_defaults_and_flags() {
         "--conversation",
         "sidebar.conversation.1",
         "--json",
+        "--task",
+        "--folder",
+        "/tmp/wt",
+        "--mcp-github",
+        "--no-auto-approve",
     ])
     .unwrap();
     match flagged.command {
@@ -894,6 +907,10 @@ fn parse_gemini_command_defaults_and_flags() {
             effort,
             conversation,
             json,
+            task,
+            folder,
+            mcp_github,
+            no_auto_approve,
             ..
         } => {
             assert!(prompt.is_none());
@@ -902,6 +919,10 @@ fn parse_gemini_command_defaults_and_flags() {
             assert_eq!(effort.as_deref(), Some("high"));
             assert_eq!(conversation.as_deref(), Some("sidebar.conversation.1"));
             assert!(json);
+            assert!(task);
+            assert_eq!(folder.as_deref(), Some(Path::new("/tmp/wt")));
+            assert!(mcp_github);
+            assert!(no_auto_approve);
         }
         _ => panic!("expected gemini command"),
     }

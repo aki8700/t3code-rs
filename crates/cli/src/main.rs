@@ -262,6 +262,10 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
             cua_bin,
             config,
             json,
+            task,
+            folder,
+            mcp_github,
+            no_auto_approve,
         } => {
             run_gemini(GeminiCliArgs {
                 prompt,
@@ -272,6 +276,10 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
                 cua_bin,
                 config_path: config,
                 json,
+                task,
+                folder,
+                mcp_github,
+                no_auto_approve,
             })
             .await?;
         }
@@ -288,6 +296,10 @@ struct GeminiCliArgs {
     cua_bin: Option<PathBuf>,
     config_path: Option<PathBuf>,
     json: bool,
+    task: bool,
+    folder: Option<PathBuf>,
+    mcp_github: bool,
+    no_auto_approve: bool,
 }
 
 async fn run_gemini(args: GeminiCliArgs) -> CliResult<()> {
@@ -315,6 +327,10 @@ async fn run_gemini(args: GeminiCliArgs) -> CliResult<()> {
         model: Some(&args.model),
         effort: args.effort.as_deref(),
         conversation: args.conversation.as_deref(),
+        task: args.task || args.folder.is_some() || args.mcp_github,
+        folder: args.folder.as_deref(),
+        mcp_github: args.mcp_github,
+        auto_approve: !args.no_auto_approve,
     })
     .await?;
     if args.json {
