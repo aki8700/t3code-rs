@@ -238,6 +238,57 @@ struct PauseAllInput {
     paused: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MemorySaveInput {
+    pub scope: Option<String>,
+    pub kind: Option<MemoryKind>,
+    pub key: String,
+    pub content: String,
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemoryRecallInput {
+    pub scope: Option<String>,
+    pub query: Option<String>,
+    pub kind: Option<MemoryKind>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CanvasPutInput {
+    pub frame_id: String,
+    pub title: String,
+    pub mime_type: Option<String>,
+    pub content: String,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub w: Option<f64>,
+    pub h: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct MemoryForgetArgs {
+    id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct CanvasArgs<T> {
+    thread_id: Option<Uuid>,
+    #[serde(flatten)]
+    input: T,
+}
+
+#[derive(Deserialize)]
+struct CanvasListArgs {
+    thread_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct CanvasDeleteInput {
+    frame_id: String,
+}
+
 #[async_trait]
 pub trait OrchestratorBackend: Send + Sync {
     async fn tool_profile(&self, _thread_id: Uuid) -> McpToolProfile {
@@ -251,6 +302,44 @@ pub trait OrchestratorBackend: Send + Sync {
             .worktree_path
             .clone()
             .ok_or_else(|| CoreError::NotFound("caller workspace".into()))
+    }
+    /// Backends with swarm role lookup can authorize a shared worker by role.
+    /// Reviewers use shared workspaces and must remain read-only.
+    async fn can_edit_workspace(&self, caller: &Thread) -> CoreResult<bool> {
+        Ok(
+            caller.relationship.as_deref() != Some("swarm-worker")
+                || caller.worktree_path.is_some(),
+        )
+    }
+    async fn memory_save(
+        &self,
+        _caller_id: Uuid,
+        _input: MemorySaveInput,
+    ) -> CoreResult<MemoryEntry> {
+        Err(CoreError::Internal("memory_save not configured".into()))
+    }
+    async fn memory_recall(
+        &self,
+        _caller_id: Uuid,
+        _input: MemoryRecallInput,
+    ) -> CoreResult<Vec<MemoryHit>> {
+        Err(CoreError::Internal("memory_recall not configured".into()))
+    }
+    async fn memory_forget(&self, _caller_id: Uuid, _id: Uuid) -> CoreResult<bool> {
+        Err(CoreError::Internal("memory_forget not configured".into()))
+    }
+    async fn canvas_put(
+        &self,
+        _thread_id: Uuid,
+        _input: CanvasPutInput,
+    ) -> CoreResult<CanvasFrame> {
+        Err(CoreError::Internal("canvas_put not configured".into()))
+    }
+    async fn canvas_list(&self, _thread_id: Uuid) -> CoreResult<Vec<CanvasFrame>> {
+        Err(CoreError::Internal("canvas_list not configured".into()))
+    }
+    async fn canvas_delete(&self, _thread_id: Uuid, _frame_id: String) -> CoreResult<bool> {
+        Err(CoreError::Internal("canvas_delete not configured".into()))
     }
     async fn capabilities(&self) -> CoreResult<Capabilities>;
     async fn delegate(&self, spec: DelegationSpec, mode: DelegateMode)
@@ -502,6 +591,11 @@ impl<B: OrchestratorBackend> McpServer<B> {
             .ok_or_else(|| CoreError::InvalidArgument(format!("unknown tool: {name}")))?;
         let profile = self.caller_profile(context).await;
         if !registration.allows(profile) {
+            if registration.id == ToolId::CodeEdit {
+                return Err(CoreError::InvalidArgument(
+                    "code_edit requires a writable tool profile".into(),
+                ));
+            }
             return Err(CoreError::Auth(format!(
                 "tool `{name}` is not available in {} profile",
                 profile.as_str()
@@ -750,6 +844,55 @@ impl<B: OrchestratorBackend> McpServer<B> {
             }
             ToolId::OrchStats => encode(backend.orch_stats().await?),
             ToolId::CompactionEcon => encode(t3_maki::compaction_econ(decode(args)?)),
+            ToolId::CodeEdit => {
+                let caller_id = resolve_thread(None, thread_id)?;
+                let loaded;
+                let caller = if let Some(caller) = caller {
+                    caller
+                } else {
+                    loaded = backend.get_thread(caller_id).await?;
+                    &loaded
+                };
+                if caller.interaction_mode == InteractionMode::Plan {
+                    return Err(CoreError::InvalidArgument(
+                        "code_edit is not available in plan mode".into(),
+                    ));
+                }
+                if !backend.can_edit_workspace(caller).await? {
+                    return Err(CoreError::InvalidArgument(
+                        "code_edit requires a writable workspace role".into(),
+                    ));
+                }
+                code_tools::edit(args, backend.workspace_root(caller).await?).await
+            }
+            ToolId::MemorySave => {
+                let id = resolve_thread(None, thread_id)?;
+                encode(backend.memory_save(id, decode(args)?).await?)
+            }
+            ToolId::MemoryRecall => {
+                let id = resolve_thread(None, thread_id)?;
+                encode(backend.memory_recall(id, decode(args)?).await?)
+            }
+            ToolId::MemoryForget => {
+                let id = resolve_thread(None, thread_id)?;
+                let args: MemoryForgetArgs = decode(args)?;
+                encode(backend.memory_forget(id, args.id).await?)
+            }
+            ToolId::CanvasPut => {
+                let args: CanvasArgs<CanvasPutInput> = decode(args)?;
+                let id = canvas_thread(args.thread_id, context)?;
+                encode(backend.canvas_put(id, args.input).await?)
+            }
+            ToolId::CanvasList => {
+                let args: CanvasListArgs = decode(args)?;
+                let id = canvas_thread(args.thread_id, context)?;
+                encode(backend.canvas_list(id).await?)
+            }
+            ToolId::CanvasDelete => {
+                let args: CanvasArgs<CanvasDeleteInput> = decode(args)?;
+                let id = canvas_thread(args.thread_id, context)?;
+                encode(backend.canvas_delete(id, args.input.frame_id).await?)
+            }
             ToolId::CodeIndex | ToolId::CodeSlice | ToolId::CodeGrep | ToolId::CodeDiff => {
                 let thread = match (caller, thread_id) {
                     (Some(caller), _) => Some(caller.clone()),
@@ -839,6 +982,16 @@ fn swarm_thread(arg: Option<Uuid>, context: CallContext<'_>) -> CoreResult<Uuid>
     if context.caller.is_some_and(|caller| caller.id != id) {
         return Err(CoreError::InvalidArgument(
             "swarm tools must use the caller's thread".into(),
+        ));
+    }
+    Ok(id)
+}
+
+fn canvas_thread(arg: Option<Uuid>, context: CallContext<'_>) -> CoreResult<Uuid> {
+    let id = resolve_thread(arg, context.thread_id)?;
+    if context.thread_id.is_some_and(|caller| caller != id) {
+        return Err(CoreError::InvalidArgument(
+            "canvas tools must use the caller's thread".into(),
         ));
     }
     Ok(id)

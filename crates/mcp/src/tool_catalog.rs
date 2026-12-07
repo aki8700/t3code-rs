@@ -26,6 +26,13 @@ pub(super) enum ToolId {
     CodeSlice,
     CodeGrep,
     CodeDiff,
+    CodeEdit,
+    MemorySave,
+    MemoryRecall,
+    MemoryForget,
+    CanvasPut,
+    CanvasList,
+    CanvasDelete,
     CompactionEcon,
 }
 
@@ -80,7 +87,18 @@ pub(super) struct ToolRegistration {
 
 impl ToolRegistration {
     pub(super) fn allows(&self, profile: McpToolProfile) -> bool {
-        profile.allows_tool(self.name)
+        match self.id {
+            // The shared provider allowlists cover the existing tools. Keep the new
+            // tools out of provider preapproval until the shared policy includes them.
+            ToolId::CodeEdit
+            | ToolId::MemorySave
+            | ToolId::MemoryRecall
+            | ToolId::MemoryForget
+            | ToolId::CanvasPut
+            | ToolId::CanvasList
+            | ToolId::CanvasDelete => profile != McpToolProfile::Base,
+            _ => profile.allows_tool(self.name),
+        }
     }
 
     pub(super) fn validate_arguments(&self, args: &Value) -> CoreResult<()> {
@@ -401,6 +419,76 @@ fn build_tool_registry() -> Vec<ToolRegistration> {
             ToolAnnotations::READ_ONLY,
         ),
         make(
+            ToolId::CodeEdit,
+            "code_edit",
+            "Replace text in an existing workspace file. If a match cannot be recovered, report the nearest candidate without editing.",
+            json!({
+                "path": string, "search": string, "replace": string,
+                "expected_blake3": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "allow_multiple": {"type": "boolean", "default": false}
+            }),
+            &["path", "search", "replace"],
+            ToolAnnotations::DESTRUCTIVE,
+        ),
+        make(
+            ToolId::MemorySave,
+            "memory_save",
+            "Save a memory, superseding any active memory with the same scope and key.",
+            json!({
+                "scope": string, "kind": {"enum": ["core", "daily", "note"]},
+                "key": string, "content": string, "confidence": {"type": "number"}
+            }),
+            &["key", "content"],
+            ToolAnnotations::MUTATING,
+        ),
+        make(
+            ToolId::MemoryRecall,
+            "memory_recall",
+            "Find matching memories and record access to the returned entries.",
+            json!({
+                "scope": string, "query": string, "kind": {"enum": ["core", "daily", "note"]},
+                "limit": limit
+            }),
+            &[],
+            ToolAnnotations::MUTATING,
+        ),
+        make(
+            ToolId::MemoryForget,
+            "memory_forget",
+            "Forget a memory by ID.",
+            json!({"id": uuid}),
+            &["id"],
+            ToolAnnotations::DESTRUCTIVE_IDEMPOTENT,
+        ),
+        make(
+            ToolId::CanvasPut,
+            "canvas_put",
+            "Create or replace a frame in the caller's canvas. Each replacement creates a new revision.",
+            json!({
+                "thread_id": uuid, "frame_id": string, "title": string, "mime_type": string,
+                "content": string, "x": {"type": "number"}, "y": {"type": "number"},
+                "w": {"type": "number"}, "h": {"type": "number"}
+            }),
+            &["frame_id", "title", "content"],
+            ToolAnnotations::DESTRUCTIVE,
+        ),
+        make(
+            ToolId::CanvasList,
+            "canvas_list",
+            "List frames in the caller's canvas.",
+            json!({"thread_id": uuid}),
+            &[],
+            ToolAnnotations::READ_ONLY,
+        ),
+        make(
+            ToolId::CanvasDelete,
+            "canvas_delete",
+            "Delete a frame from the caller's canvas.",
+            json!({"frame_id": string, "thread_id": uuid}),
+            &["frame_id"],
+            ToolAnnotations::DESTRUCTIVE_IDEMPOTENT,
+        ),
+        make(
             ToolId::CompactionEcon,
             "compaction_econ",
             "Estimate prompt-cache compaction cost, per-turn savings, and break-even turns using prices in a common unit.",
@@ -444,9 +532,10 @@ mod tests {
             list(McpToolProfile::Base).len(),
             McpToolProfile::BASE_TOOLS.len()
         );
-        assert_eq!(
-            list(McpToolProfile::Worker).len(),
-            McpToolProfile::WORKER_TOOLS.len()
+        assert!(
+            McpToolProfile::WORKER_TOOLS.iter().all(|name| {
+                lookup(name).is_some_and(|tool| tool.allows(McpToolProfile::Worker))
+            })
         );
         assert_eq!(list(McpToolProfile::Orchestrator).len(), all_names.len());
 
