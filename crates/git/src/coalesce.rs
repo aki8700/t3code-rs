@@ -293,11 +293,9 @@ mod tests {
 
         started.wait().await;
 
-        let c_follower = Arc::clone(&coalescer);
-        let r_follower = repo.clone();
-        let follower = tokio::spawn(async move {
-            c_follower.run(&r_follower, || async { Ok(99) }).await
-        });
+        let c_f = Arc::clone(&coalescer);
+        let r_f = repo.clone();
+        let follower = tokio::spawn(async move { c_f.run(&r_f, || async { Ok(99) }).await });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         leader.abort();
@@ -333,11 +331,10 @@ mod tests {
             let r2 = repo.clone();
             let t2 = tokio::spawn(async move { c2.run(&r2, || async move { Ok(round) }).await });
 
-            let (a, b) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(t1, t2)
-            })
-            .await
-            .expect("concurrent leader and follower must not miss wakeup");
+            let joined = async { tokio::join!(t1, t2) };
+            let (a, b) = tokio::time::timeout(Duration::from_secs(2), joined)
+                .await
+                .expect("concurrent leader and follower must not miss wakeup");
 
             assert_eq!(a.unwrap().unwrap(), round);
             assert_eq!(b.unwrap().unwrap(), round);
