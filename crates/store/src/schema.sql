@@ -203,6 +203,9 @@ CREATE TABLE IF NOT EXISTS swarm_wake_deliveries (
     PRIMARY KEY (thread_id, run_id, from_seq, to_seq)
 );
 CREATE INDEX IF NOT EXISTS swarm_wake_deliveries_thread ON swarm_wake_deliveries(thread_id);
+CREATE TRIGGER IF NOT EXISTS threads_delete_swarm_wake_deliveries AFTER DELETE ON threads BEGIN
+    DELETE FROM swarm_wake_deliveries WHERE thread_id = old.id;
+END;
 
 CREATE TABLE IF NOT EXISTS thread_context (
     thread_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
