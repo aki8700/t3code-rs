@@ -213,3 +213,57 @@ test('deltaCoalescer buffers chunks per frame and clears on demand', () => {
   queued();
   assert.equal(flushed.length, 1);
 });
+
+test('stale WebSocket handlers are ignored after a newer connection replaces state.ws', () => {
+  const env = makeEnv();
+  env.client.connectWs();
+  const ws1 = env.sockets[0];
+  ws1.readyState = 1;
+  ws1.onopen();
+
+  // Simulate a new connection taking over before ws1 fires delayed events
+  ws1.readyState = 3;
+  env.client.connectWs();
+  const ws2 = env.sockets[1];
+  ws2.readyState = 1;
+  ws2.onopen();
+
+  const statusesBefore = env.statuses.length;
+  const eventsBefore = env.events.length;
+  const closesBefore = env.closes.length;
+  const timeoutsBefore = env.timeouts.length;
+
+  ws1.onopen();
+  ws1.onmessage({ data: JSON.stringify({ type: 'delta', seq: 1 }) });
+  ws1.onerror();
+  ws1.onclose();
+
+  assert.equal(env.state.ws, ws2);
+  assert.equal(env.state.wsOk, true);
+  assert.equal(env.state.subscribed.size, 3);
+  assert.equal(env.statuses.length, statusesBefore);
+  assert.equal(env.events.length, eventsBefore);
+  assert.equal(env.closes.length, closesBefore);
+  assert.equal(env.timeouts.length, timeoutsBefore);
+});
+
+test('onmessage drops duplicate seq events without dispatching onEvent', () => {
+  const env = makeEnv();
+  env.client.connectWs();
+  const ws = env.sockets[0];
+  ws.readyState = 1;
+  ws.onopen();
+
+  ws.onmessage({ data: JSON.stringify({ type: 'hello' }) });
+  ws.onmessage({ data: JSON.stringify({ type: 'delta', seq: 1, text: 'a' }) });
+  ws.onmessage({ data: JSON.stringify({ type: 'delta', seq: 2, text: 'b' }) });
+  ws.onmessage({ data: JSON.stringify({ type: 'delta', seq: 2, text: 'dup-same' }) });
+  ws.onmessage({ data: JSON.stringify({ type: 'delta', seq: 1, text: 'dup-older' }) });
+  ws.onmessage({ data: JSON.stringify({ type: 'delta', seq: 3, text: 'c' }) });
+
+  assert.deepEqual(
+    env.events.filter((e) => e.type === 'delta').map((e) => [e.seq, e.text]),
+    [[1, 'a'], [2, 'b'], [3, 'c']],
+  );
+  assert.equal(env.resyncs.length, 0);
+});

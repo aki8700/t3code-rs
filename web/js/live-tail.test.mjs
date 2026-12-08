@@ -50,3 +50,42 @@ test('long live replies defer Markdown parsing while a repaint is still inside t
   assert.equal(parses, 1);
   assert.equal(assistant.dataset.len, '4001');
 });
+
+test('update continues re-rendering when text changes at the 200,000-character ring limit', () => {
+  let at = 1000;
+  let parses = 0;
+  const h = (tag, attrs = {}, ...children) => {
+    const el = node(attrs.class || ''); Object.assign(el, attrs); el.children.push(...children.flat().filter(Boolean)); return el;
+  };
+  const tail = createLiveTail({
+    $: (selector, root) => root?.matches?.[selector] || null,
+    h,
+    iconEl: () => null,
+    fmtNum: String,
+    md: (text) => { parses++; return `<p>${text.slice(-5)}</p>`; },
+    tickTimer() {},
+    renderLive() {},
+    now: () => at,
+    schedule: () => 1,
+  });
+
+  const first = 'a'.repeat(200000);
+  const live = { assistant: first };
+  const assistant = tail.assistantEl(live);
+  const host = { matches: { '.msg.assistant': assistant }, children: [] };
+  assert.equal(parses, 1);
+  assert.equal(assistant.firstChild.innerHTML, '<p>aaaaa</p>');
+
+  // Same text skips re-rendering
+  at += 500;
+  tail.update(host, live, { status: 'running' });
+  assert.equal(parses, 1);
+
+  // Shifted ring buffer has identical length (200,000) but new content -> must re-render
+  at += 500;
+  live.assistant = 'a'.repeat(199995) + 'world';
+  assert.equal(live.assistant.length, 200000);
+  tail.update(host, live, { status: 'running' });
+  assert.equal(parses, 2);
+  assert.equal(assistant.firstChild.innerHTML, '<p>world</p>');
+});
