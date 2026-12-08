@@ -276,3 +276,45 @@ test('settingsDialog loads settings and patches only modified fields', async (t)
   assert.deepEqual(calls[1].opts.json, { rate_limit_max_retries: 1, auto_compact_enabled: true, antigravity_mcp_enabled: true });
   assert.equal(state.behavior, 'steer');
 });
+
+test('settingsDialog ignores concurrent calls while loading and when already open', async () => {
+  const elements = setupDom();
+  let resolveSettings;
+  let openCalls = 0;
+  let fetchCalls = 0;
+  const { monitor } = makeMonitor(
+    () => {
+      fetchCalls++;
+      return new Promise((r) => { resolveSettings = r; });
+    },
+    (_title, build) => {
+      openCalls++;
+      const body = makeEl('div');
+      build(body, () => {});
+    },
+  );
+
+  const p1 = monitor.settingsDialog();
+  const p2 = monitor.settingsDialog();
+  assert.equal(fetchCalls, 1);
+  resolveSettings({ settings: {} });
+  await Promise.all([p1, p2]);
+  assert.equal(openCalls, 1);
+
+  elements.set('dialog.settings-modal[open]', makeEl('dialog'));
+  await monitor.settingsDialog();
+  assert.equal(fetchCalls, 1);
+});
+
+test('usageDialog does not throw when opened with { tab: "system", metric: "limits" }', () => {
+  setupDom();
+  const { monitor } = makeMonitor(
+    async () => ({ providers: [] }),
+    (_title, build, opts) => {
+      const body = makeEl('div');
+      opts?.head?.(() => {});
+      build(body, () => {}, makeEl('dialog'));
+    },
+  );
+  assert.doesNotThrow(() => monitor.usageDialog({ tab: 'system', metric: 'limits' }));
+});
