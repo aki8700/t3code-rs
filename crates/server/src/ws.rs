@@ -8,10 +8,7 @@ use axum::{
     response::Response,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use std::{
-    collections::{HashSet, VecDeque},
-    pin::Pin,
-};
+use std::collections::{HashSet, VecDeque};
 use t3_core::{
     AuthIdentity, SequencedWsServerMessage, TELEMETRY_ENABLED, WsClientMessage, WsServerMessage,
 };
