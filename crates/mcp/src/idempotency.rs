@@ -335,12 +335,6 @@ mod tests {
         {
             g.complete_at(json!(3), start + Duration::from_secs(2));
         }
-        assert!(matches!(
-            cache
-                .reserve_at(k1, fp1, start + Duration::from_secs(3))
-                .unwrap(),
-            ReserveOutcome::Reserved(_)
-        ));
         match cache
             .reserve_at(k2, fp2, start + Duration::from_secs(3))
             .unwrap()
@@ -355,5 +349,11 @@ mod tests {
             ReserveOutcome::Replayed(value) => assert_eq!(value, json!(3)),
             ReserveOutcome::Reserved(_) => panic!("expected k3 replay"),
         }
+        assert!(matches!(
+            cache
+                .reserve_at(k1, fp1, start + Duration::from_secs(3))
+                .unwrap(),
+            ReserveOutcome::Reserved(_)
+        ));
     }
 }
