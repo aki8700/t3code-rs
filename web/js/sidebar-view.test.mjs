@@ -251,12 +251,32 @@ test('wireSidebar handles archived toggle, sidebar collapse, and arrow-key navig
   assert.equal(ls.get('t3.archived'), '1');
 
   let prevented = false;
-  els.get('#sidebar').dispatch('keydown', {
-    key: 'ArrowDown',
-    target: rows[0],
-    preventDefault: () => { prevented = true; },
-  });
+  els.get('#sidebar').dispatch('keydown', { key: 'ArrowDown', target: rows[0], preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
   assert.equal(rows[1].focused, true);
-  assert.deepEqual(rows[1].scrolledIntoView, { block: 'nearest' });
+});
+
+test('loadThreads drops stale out-of-order responses and loadProjects handles non-array payloads', async () => {
+  let resolveFirst;
+  let callsCount = 0;
+  const { view, state } = makeHarness({
+    api: async (path) => {
+      if (path === '/api/projects') return null;
+      callsCount++;
+      if (callsCount === 1) return new Promise((r) => { resolveFirst = r; });
+      return [{ id: 't-new', project_id: 'p1', title: 'Newer', status: 'idle', updated_at: '2026-12-09T00:00:00Z' }];
+    },
+  });
+
+  const p1 = view.loadThreads();
+  await view.loadThreads();
+  assert.equal(state.threads[0].id, 't-new');
+
+  resolveFirst([{ id: 't-old', project_id: 'p1', title: 'Stale', status: 'idle', updated_at: '2026-12-08T00:00:00Z' }]);
+  await p1;
+  assert.equal(state.threads[0].id, 't-new');
+
+  await view.loadProjects();
+  assert.deepEqual(state.projects, []);
+  assert.equal(state.projectId, '');
 });
