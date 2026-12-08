@@ -70,6 +70,10 @@ impl RunCoordinator {
                     .is_some_and(|(status, _)| *status == RunStatus::RateLimited)
                 {
                     out.terminal = None;
+                    out.reset_at = None;
+                    out.limited_until = None;
+                    out.failure_class = None;
+                    out.hard_rate_limited = false;
                     self.thread_status(thread_id, ThreadStatus::Running).await?;
                 }
                 let _thread = self.lock_thread(thread_id).await;
