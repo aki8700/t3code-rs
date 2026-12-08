@@ -6,7 +6,9 @@ import {
   safeMdFilename,
   threadFromHash,
   boardFromLocation,
+  clearBufferedDeltasForWsEvent,
 } from './effects.js';
+import { createDeltaCoalescer } from './ui-guards.js';
 
 test('normalizeDetail validates payload shape, sorts items by ordinal, and normalizes counts', () => {
   assert.throws(() => normalizeDetail(null), /スレッド詳細の形式が不正です/);
@@ -63,4 +65,46 @@ test('threadFromHash and boardFromLocation parse SPA routes', () => {
   assert.equal(boardFromLocation({ hash: '#/board', pathname: '/' }), true);
   assert.equal(boardFromLocation({ hash: '', pathname: '/board' }), true);
   assert.equal(boardFromLocation({ hash: `#/t/${uuid}`, pathname: '/' }), false);
+});
+
+test('clearBufferedDeltasForWsEvent isolates per-thread and per-channel deltas and clears non-active finished runs', () => {
+  let scheduled = null;
+  const live = new Map();
+  const coalescer = createDeltaCoalescer(
+    (cb) => { scheduled = cb; },
+    (chunks) => {
+      for (const c of chunks) {
+        let entry = live.get(c.threadId);
+        if (!entry) { entry = { assistant: '', reasoning: '' }; live.set(c.threadId, entry); }
+        const key = c.channel === 'reasoning' ? 'reasoning' : 'assistant';
+        entry[key] += c.text;
+      }
+    },
+  );
+
+  // run_started on t-other must not wipe t-active deltas
+  coalescer.push({ threadId: 't-active', channel: 'assistant', text: 'hello' });
+  coalescer.push({ threadId: 't-other', channel: 'assistant', text: 'stale' });
+  clearBufferedDeltasForWsEvent(coalescer, { type: 'run_started', thread_id: 't-other' });
+  scheduled();
+  assert.deepEqual(live.get('t-active'), { assistant: 'hello', reasoning: '' });
+  assert.equal(live.has('t-other'), false);
+
+  // turn_item_added clears only matching (thread, channel)
+  coalescer.push({ threadId: 't-active', channel: 'assistant', text: ' world' });
+  coalescer.push({ threadId: 't-other', channel: 'assistant', text: 'drop-me' });
+  coalescer.push({ threadId: 't-other', channel: 'reasoning', text: 'keep-reasoning' });
+  clearBufferedDeltasForWsEvent(coalescer, { type: 'turn_item_added', thread_id: 't-other', item: { kind: 'assistant_message' } });
+  scheduled();
+  assert.deepEqual(live.get('t-active'), { assistant: 'hello world', reasoning: '' });
+  assert.deepEqual(live.get('t-other'), { assistant: '', reasoning: 'keep-reasoning' });
+
+  // Terminal run_status_changed on a non-active thread clears its buffered deltas so S.live is not resurrected
+  live.delete('t-other');
+  coalescer.push({ threadId: 't-other', channel: 'assistant', text: 'zombie' });
+  coalescer.push({ threadId: 't-active', channel: 'assistant', text: '!' });
+  clearBufferedDeltasForWsEvent(coalescer, { type: 'run_status_changed', thread_id: 't-other', status: 'completed' });
+  scheduled();
+  assert.equal(live.has('t-other'), false);
+  assert.equal(live.get('t-active').assistant, 'hello world!');
 });
