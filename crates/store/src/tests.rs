@@ -1672,6 +1672,7 @@ async fn queued_run_updates_and_start_sync_run_model_for_restart_recovery() {
         provider: ProviderId::Mock,
         model: "initial-model".into(),
         effort: Some("low".into()),
+        agent: None,
     };
     let t = store.create_thread(t).await.unwrap();
 
@@ -1708,6 +1709,7 @@ async fn queued_run_updates_and_start_sync_run_model_for_restart_recovery() {
         provider: ProviderId::Claude,
         model: "updated-model".into(),
         effort: Some("medium".into()),
+        agent: None,
     };
     let updated_input = QueuedRunInput {
         model_selection: updated_selection,
@@ -1729,6 +1731,7 @@ async fn queued_run_updates_and_start_sync_run_model_for_restart_recovery() {
         provider: ProviderId::Codex,
         model: "started-model".into(),
         effort: Some("high".into()),
+        agent: None,
     };
     let started = store
         .start_queued_run(queued.id, started_selection, Some("sess-1".into()))
@@ -1883,7 +1886,10 @@ async fn find_turn_item_offset_and_ordinal_offset_stay_consistent_under_concurre
         }
     }
 
-    writer.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), writer)
+        .await
+        .expect("writer task timed out")
+        .unwrap();
     assert_eq!(
         store
             .find_turn_item_offset(run.thread_id, first_id)
