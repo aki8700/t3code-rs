@@ -1,3 +1,5 @@
+import { focusReturnTarget } from './focus-return.js';
+
 export function createOverlays({
   h,
   ibtn,
@@ -10,9 +12,11 @@ export function createOverlays({
   function closePopover() {
     if (!popover) return;
     const { el, anchor } = popover;
+    const hadFocus = el.contains(doc.activeElement);
     popover = null;
     el.remove();
     anchor.setAttribute('aria-expanded', 'false');
+    if (hadFocus) focusReturnTarget(anchor);
   }
 
   function openModal(title, build, { cls = '', onclose, head } = {}) {

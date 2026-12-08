@@ -84,4 +84,39 @@ describe('SwarmPanel request freshness', () => {
     assert.equal(panel.curBoard().members[1].state, 'working');
     assert.equal(state.swarms.get('coordinator'), panel.curBoard());
   });
+
+  it('close does not focus hidden #btn-swarm when returnFocus is unavailable', () => {
+    let focusedHidden = false;
+    const panelEl = { contains: () => true };
+    const btnSwarm = {
+      isConnected: true,
+      hidden: true,
+      getClientRects: () => [],
+      focus: () => { focusedHidden = true; },
+    };
+    const origDoc = globalThis.document;
+    globalThis.document = { activeElement: { isConnected: false } };
+    try {
+      const panel = createSwarmPanel({
+        state: { threadId: null, swarms: new Map() },
+        api: async () => ({}),
+        ui: { $: (s) => (s === '#swarm-panel' ? panelEl : s === '#btn-swarm' ? btnSwarm : null) },
+        isMac: false,
+        openThread: () => {},
+        setRail: () => {},
+        shownRail: () => 'swarm',
+        syncSubscriptions: () => {},
+        renderRail: () => {},
+        closePopover: () => {},
+        closeDrawer: () => {},
+        openModal: () => {},
+        focusComposer: () => {},
+        overlay: () => false,
+      });
+      panel.close();
+      assert.equal(focusedHidden, false);
+    } finally {
+      globalThis.document = origDoc;
+    }
+  });
 });
