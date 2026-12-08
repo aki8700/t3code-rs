@@ -317,14 +317,8 @@ mod tests {
             500,
             800,
         );
-        let expected_codex = crate::usage::estimate_tokens_cost(
-            ProviderId::Codex,
-            "terra",
-            600,
-            0,
-            400,
-            500,
-        );
+        let expected_codex =
+            crate::usage::estimate_tokens_cost(ProviderId::Codex, "terra", 600, 0, 400, 500);
         let costs = ctx["run_costs"].as_object().unwrap();
         let got_claude = costs[&claude_run.id.to_string()].as_f64().unwrap();
         let got_codex = costs[&codex_run.id.to_string()].as_f64().unwrap();

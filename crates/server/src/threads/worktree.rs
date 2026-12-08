@@ -5,8 +5,8 @@ use std::{
     sync::{Arc, Mutex as StdMutex, OnceLock},
 };
 use t3_core::{
-    CoreError, CoreResult, DiffSummary, InteractionMode, Store, SwarmMemberState, Thread,
-    UndoTier, classify_diff_risk,
+    CoreError, CoreResult, DiffSummary, InteractionMode, Store, SwarmMemberState, Thread, UndoTier,
+    classify_diff_risk,
 };
 use t3_git::{GitManager, MergeOutcome};
 use t3_mcp::{TaskMergeResult, WorktreeChange, WorktreeOverlap};
@@ -98,14 +98,8 @@ impl RunCoordinator {
         commit_message: Option<String>,
         cleanup: bool,
     ) -> CoreResult<TaskMergeResult> {
-        self.merge_child_worktree_inner(
-            parent_id,
-            child_id,
-            commit_message,
-            cleanup,
-            false,
-        )
-        .await
+        self.merge_child_worktree_inner(parent_id, child_id, commit_message, cleanup, false)
+            .await
     }
 
     pub(super) async fn merge_child_worktree_for_agent(
@@ -115,14 +109,8 @@ impl RunCoordinator {
         commit_message: Option<String>,
         cleanup: bool,
     ) -> CoreResult<TaskMergeResult> {
-        self.merge_child_worktree_inner(
-            parent_id,
-            child_id,
-            commit_message,
-            cleanup,
-            true,
-        )
-        .await
+        self.merge_child_worktree_inner(parent_id, child_id, commit_message, cleanup, true)
+            .await
     }
 
     async fn merge_child_worktree_inner(

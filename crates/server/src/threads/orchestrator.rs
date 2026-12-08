@@ -262,13 +262,8 @@ impl OrchestratorBackend for RunCoordinator {
     ) -> CoreResult<TaskMergeResult> {
         // Undo-price gate for autonomous agent merges: `no-undo` changes (migrations, secrets,
         // deploy/infra, destructive SQL) require explicit human sign-off via the UI or `t3d merge`.
-        self.merge_child_worktree_for_agent(
-            caller_id,
-            child_thread_id,
-            commit_message,
-            cleanup,
-        )
-        .await
+        self.merge_child_worktree_for_agent(caller_id, child_thread_id, commit_message, cleanup)
+            .await
     }
 
     async fn thread_list(
