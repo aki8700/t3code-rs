@@ -927,3 +927,92 @@ fn resolve_gemini_prompt_validates_sources() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doctor_check_data_dir_rejects_file_ancestor_and_broken_symlink() {
+    let dir = std::env::temp_dir().join(format!("t3-cli-doctor-{}", Uuid::new_v4()));
+    if let Err(err) = fs::create_dir_all(&dir) {
+        panic!("create temp dir failed: {err}");
+    }
+
+    let blocker = dir.join("not_a_dir");
+    if let Err(err) = fs::write(&blocker, b"blocker") {
+        panic!("write blocker file failed: {err}");
+    }
+    let direct_child = blocker.join("data");
+    let direct_check = doctor::check_data_dir(&direct_child);
+    assert!(!direct_check.ok);
+
+    let nested_child = blocker.join("nested").join("data");
+    let nested_check = doctor::check_data_dir(&nested_child);
+    assert!(!nested_check.ok);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let broken = dir.join("broken-data");
+        if let Err(err) = symlink(dir.join("missing-target"), &broken) {
+            panic!("create broken symlink failed: {err}");
+        }
+        let broken_check = doctor::check_data_dir(&broken);
+        assert!(!broken_check.ok);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn display_sanitizes_control_characters_in_timestamps_and_single_line_text() {
+    let ts_nl = display::format_timestamp("2026-12-08\nINJECTED_LINE");
+    assert!(!ts_nl.chars().any(char::is_control), "got {ts_nl:?}");
+    assert_eq!(ts_nl, "2026-12-08 INJECTED");
+
+    let ts_esc = display::format_timestamp("2026-12-08\x1b[31mRED\x1b[0m");
+    assert!(!ts_esc.chars().any(char::is_control), "got {ts_esc:?}");
+
+    assert_eq!(
+        display::format_timestamp("2026-11-25T10:20:30Z"),
+        "2026-11-25 10:20:30"
+    );
+
+    let single = display::truncate_single_line("hello\x1b[2J\tworld\n!", 32);
+    assert!(!single.chars().any(char::is_control), "got {single:?}");
+    assert_eq!(single, "hello [2J world !");
+}
+
+#[test]
+fn serve_args_empty_bearer_token_preserves_config_file_token() {
+    let dir = std::env::temp_dir().join(format!("t3-cli-config-{}", Uuid::new_v4()));
+    if let Err(err) = fs::create_dir_all(&dir) {
+        panic!("create temp dir failed: {err}");
+    }
+    let cfg_path = dir.join("config.toml");
+    let toml_body = "[auth]\nmode = \"bearer\"\ntoken = \"0123456789abcdef-config-secret\"\n";
+    if let Err(err) = fs::write(&cfg_path, toml_body) {
+        panic!("write config failed: {err}");
+    }
+
+    let Some(cfg_str) = cfg_path.to_str() else {
+        panic!("non-utf8 temp path");
+    };
+    let argv = ["t3d", "serve", "--config", cfg_str, "--bearer-token", ""];
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) => panic!("parse failed: {err}"),
+    };
+    let Command::Serve(args) = cli.command else {
+        panic!("expected Serve command");
+    };
+    let cfg = match args.into_config() {
+        Ok(cfg) => cfg,
+        Err(err) => panic!("into_config failed: {err}"),
+    };
+    match cfg.auth {
+        t3_core::AuthConfig::Bearer { token } => {
+            assert_eq!(token, "0123456789abcdef-config-secret");
+        }
+        other => panic!("expected Bearer auth, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

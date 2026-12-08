@@ -130,17 +130,25 @@ pub(super) fn format_percent(value: Option<f64>) -> String {
     }
 }
 
+fn sanitize_single_line(input: &str) -> String {
+    let sanitized: String = input
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    sanitized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(super) fn format_timestamp(ts: &str) -> String {
-    let trimmed = ts.trim();
-    if trimmed.len() >= 19 && trimmed.is_ascii() {
-        trimmed[..19].replace('T', " ")
+    let clean = sanitize_single_line(ts);
+    if clean.len() >= 19 && clean.is_ascii() {
+        clean[..19].replace('T', " ")
     } else {
-        truncate_single_line(trimmed, 19)
+        truncate_single_line(&clean, 19)
     }
 }
 
 pub(super) fn truncate_single_line(input: &str, max_chars: usize) -> String {
-    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = sanitize_single_line(input);
     let count = collapsed.chars().count();
     if count <= max_chars {
         return collapsed;
