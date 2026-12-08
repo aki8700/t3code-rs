@@ -220,7 +220,7 @@ pub(crate) fn send_control_response(
     run_id: Uuid,
     resp: &PendingResponse,
 ) -> bool {
-    let Some(request) = active
+    let Some((request, approval_changed)) = active
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&run_id)
@@ -229,10 +229,12 @@ pub(crate) fn send_control_response(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&resp.request_id)
+                .map(|request| (request, Arc::clone(&run.approval_changed)))
         })
     else {
         return false;
     };
+    approval_changed.notify_waiters();
     let response = if resp.approved {
         let updated_input = resp
             .payload
