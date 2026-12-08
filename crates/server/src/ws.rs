@@ -565,6 +565,7 @@ mod lane_queue_tests {
 
     #[tokio::test]
     async fn slow_client_prioritizes_control_coalesces_usage_and_drops_deltas() {
+        use std::pin::Pin;
         use std::sync::{Arc, Mutex};
         use std::task::{Context, Poll, Waker};
         use tokio::sync::Notify;
