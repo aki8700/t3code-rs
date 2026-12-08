@@ -1310,6 +1310,7 @@ async fn reviewer_enforces_plan_mode_worker_profile_and_rejects_worktree() {
                 isolation: IsolationMode::Worktree,
                 role: SwarmWorkerRole::Reviewer,
             },
+            true,
         )
         .await;
     assert!(
@@ -1330,6 +1331,7 @@ async fn reviewer_enforces_plan_mode_worker_profile_and_rejects_worktree() {
                 isolation: IsolationMode::Shared,
                 role: SwarmWorkerRole::Reviewer,
             },
+            true,
         )
         .await
         .unwrap();
@@ -1340,6 +1342,87 @@ async fn reviewer_enforces_plan_mode_worker_profile_and_rejects_worktree() {
     assert_eq!(
         OrchestratorBackend::tool_profile(&state.coordinator, member.thread_id).await,
         McpToolProfile::Worker
+    );
+    state.coordinator.interrupt_all().await;
+}
+
+#[tokio::test]
+async fn non_coordinator_cannot_add_worker_via_actions_or_agent_api() {
+    let dir = SwarmTestDir::new();
+    let config = test_server_config(&dir.0);
+    let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+    let (_coordinator, worker, board_id) = setup_swarm_pair(&state, &dir.0).await;
+
+    let rejected = state
+        .coordinator
+        .add_worker(
+            worker.id,
+            SwarmWorkerSpec {
+                name: "subworker".into(),
+                brief: "Unauthorized spawn".into(),
+                provider: None,
+                model: None,
+                effort: None,
+                isolation: IsolationMode::Shared,
+                role: SwarmWorkerRole::Worker,
+            },
+            true,
+        )
+        .await;
+    assert!(
+        matches!(rejected, Err(CoreError::InvalidArgument(ref msg)) if msg.contains("coordinator")),
+        "expected coordinator-only rejection, got {rejected:?}"
+    );
+
+    let board = state.coordinator.get_board(worker.id).await.unwrap().unwrap();
+    let mut prompt = "work".to_owned();
+    let turn = SwarmTurn::prepare(&board, worker.id, ProviderId::Codex, false, &mut prompt)
+        .unwrap();
+    let add_line = format!(
+        r#"T3_SWARM_ACTION {board_id} {{"tool":"swarm_add_worker","name":"rogue","brief":"spawn"}}"#
+    );
+    let post_line = format!(
+        r#"T3_SWARM_ACTION {board_id} {{"tool":"swarm_post_message","text":"@coordinator [done] ok"}}"#
+    );
+    let output = format!("done\n{add_line}\n{post_line}");
+    let actions = turn.actions(&output);
+    assert_eq!(actions.len(), 1);
+    assert!(matches!(actions[0], super::actions::Action::Post { .. }));
+    state.coordinator.interrupt_all().await;
+}
+
+#[tokio::test]
+async fn user_board_message_resets_wake_depth_after_limit() {
+    let dir = SwarmTestDir::new();
+    let config = test_server_config(&dir.0);
+    let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+    let (coordinator, _worker, _board_id) = setup_swarm_pair(&state, &dir.0).await;
+
+    state
+        .coordinator
+        .record_delivery(
+            coordinator.id,
+            WakeDelivery {
+                run_id: Uuid::new_v4(),
+                from: 0,
+                to: 1,
+                redeliveries: 0,
+                wake_depth: MAX_WAKE_DEPTH,
+                mode_ceiling: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (_, result) = state
+        .coordinator
+        .post_message_outcome(coordinator.id, Some("user"), "@coder resume now".into())
+        .await
+        .unwrap();
+    assert!(
+        result.woken.iter().any(|name| name == "coder"),
+        "expected user message to reset wake depth and wake coder, got {:?}",
+        result.woken
     );
     state.coordinator.interrupt_all().await;
 }
