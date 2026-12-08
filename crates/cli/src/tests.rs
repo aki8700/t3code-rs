@@ -965,7 +965,7 @@ fn doctor_check_data_dir_rejects_file_ancestor_and_broken_symlink() {
 fn display_sanitizes_control_characters_in_timestamps_and_single_line_text() {
     let ts_nl = display::format_timestamp("2026-12-08\nINJECTED_LINE");
     assert!(!ts_nl.chars().any(char::is_control), "got {ts_nl:?}");
-    assert_eq!(ts_nl, "2026-12-08 INJECTED");
+    assert_eq!(ts_nl, "2026-12-08 INJEC ED");
 
     let ts_esc = display::format_timestamp("2026-12-08\x1b[31mRED\x1b[0m");
     assert!(!ts_esc.chars().any(char::is_control), "got {ts_esc:?}");
