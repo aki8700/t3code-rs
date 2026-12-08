@@ -107,7 +107,8 @@ impl RunCoordinator {
         computer_use_enabled: Option<bool>,
     ) -> CoreResult<()> {
         let _guard = self.lock_thread(id).await;
-        self.set_thread_mcp_settings_locked(id, profile, computer_use_enabled).await
+        self.set_thread_mcp_settings_locked(id, profile, computer_use_enabled)
+            .await
     }
 
     async fn set_thread_mcp_settings_locked(

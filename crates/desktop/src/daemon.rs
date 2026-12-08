@@ -442,11 +442,7 @@ fn remaining_time(deadline: Instant) -> Option<Duration> {
 }
 
 fn probe_localhost(check_ipv6: bool, deadline: Instant) -> io::Result<bool> {
-    probe_localhost_addrs(
-        IPV4_ADDRESS,
-        check_ipv6.then_some(IPV6_ADDRESS),
-        deadline,
-    )
+    probe_localhost_addrs(IPV4_ADDRESS, check_ipv6.then_some(IPV6_ADDRESS), deadline)
 }
 
 fn probe_localhost_addrs(
@@ -915,7 +911,10 @@ mod tests {
         let _secondary_guard = thread::spawn(move || {
             if let Ok((mut stream, _)) = secondary.accept() {
                 secondary_probed_clone.fetch_add(1, Ordering::SeqCst);
-                let _ = write!(stream, "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n"
+                );
             }
         });
 
