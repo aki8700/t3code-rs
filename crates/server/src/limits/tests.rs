@@ -338,3 +338,72 @@ async fn limits_singleflight_releases_waiters_on_error_and_cancellation() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(recovered.checked_at, "2026-12-03T04:01:00Z");
 }
+
+#[tokio::test]
+async fn limits_invalidate_prevents_stale_probe_from_overwriting_newer_generation() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration as StdDuration,
+    };
+    use tokio::sync::Notify;
+
+    let cache = Arc::new(super::UsageLimitsCache::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stale_entered = Arc::new(Notify::new());
+    let stale_release = Arc::new(Notify::new());
+
+    let stale_handle = {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&calls);
+        let stale_entered = Arc::clone(&stale_entered);
+        let stale_release = Arc::clone(&stale_release);
+        tokio::spawn(async move {
+            cache
+                .fetch_with(false, || async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    stale_entered.notify_one();
+                    stale_release.notified().await;
+                    Ok(super::UsageLimitsResponse {
+                        checked_at: "stale-gen".into(),
+                        providers: Vec::new(),
+                    })
+                })
+                .await
+        })
+    };
+
+    stale_entered.notified().await;
+    cache.invalidate_cache();
+
+    let fresh = cache
+        .fetch_with(true, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(super::UsageLimitsResponse {
+                checked_at: "fresh-gen".into(),
+                providers: Vec::new(),
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(fresh.checked_at, "fresh-gen");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    stale_release.notify_waiters();
+    let stale_res = tokio::time::timeout(StdDuration::from_secs(5), stale_handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale_res.checked_at, "stale-gen");
+
+    let cached = cache
+        .fetch_with(false, || async {
+            unreachable!("fresh generation must remain cached")
+        })
+        .await
+        .unwrap();
+    assert_eq!(cached.checked_at, "fresh-gen");
+}

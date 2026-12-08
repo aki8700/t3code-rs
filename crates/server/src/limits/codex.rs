@@ -91,13 +91,13 @@ pub(super) async fn consume_codex_reset_credit_rpc(
     bin: &Path,
     idempotency_key: &str,
 ) -> Result<String, CodexResetError> {
-    if !bin.is_file() {
+    let Some(resolved) = resolve_cli_bin(bin) else {
         return Err(CodexResetError::Settled(
             "Codex CLI が見つかりません。設定の codex_bin を確認してください。".into(),
         ));
-    }
+    };
     let result = codex_app_server_rpc(
-        bin,
+        &resolved,
         "account/rateLimitResetCredit/consume",
         json!({ "idempotencyKey": idempotency_key }),
         CODEX_RESET_TIMEOUT,
@@ -567,4 +567,53 @@ fn parse_epoch_or_iso(value: &Value) -> Option<String> {
         return Utc.timestamp_opt(secs as i64, 0).single().map(iso);
     }
     value.as_str().and_then(normalize_iso)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn consume_codex_reset_credit_rpc_resolves_bare_binary_and_executes_rpc() {
+        let missing =
+            consume_codex_reset_credit_rpc(Path::new("codex-missing-test-bin"), "k-missing").await;
+        assert!(matches!(
+            missing,
+            Err(CodexResetError::Settled(ref msg)) if msg.contains("見つかりません")
+        ));
+
+        // Bare binary on PATH ("sh") passes resolve_cli_bin instead of failing !bin.is_file().
+        let bare = consume_codex_reset_credit_rpc(Path::new("sh"), "k-bare").await;
+        assert!(matches!(
+            bare,
+            Err(CodexResetError::Settled(ref msg)) if !msg.contains("見つかりません")
+        ));
+
+        let dir = std::env::temp_dir().join(format!("t3-codex-rpc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("codex");
+        fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                "read -r _\n",
+                "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\\n'\n",
+                "read -r _\n",
+                "printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"outcome\":\"reset\"}}\\n'\n",
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let outcome = consume_codex_reset_credit_rpc(&script, "k-ok")
+            .await
+            .map_err(|e| e.into_message())
+            .unwrap();
+        assert_eq!(outcome, "reset");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
