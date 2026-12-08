@@ -49,6 +49,19 @@ fn open_read_write(path: &Path) -> CoreResult<Connection> {
     Ok(db)
 }
 
+fn decode_turn_item_payload(row: &Row<'_>) -> rusqlite::Result<Value> {
+    match row.get::<_, Option<String>>(0)? {
+        Some(text) => serde_json::from_str(&text).map_err(|e| conversion_error(0, Type::Text, e)),
+        None => {
+            let raw_bytes: usize = row.get(1)?;
+            let data: Vec<u8> = row.get(2)?;
+            let data = zstd::bulk::decompress(&data, raw_bytes)
+                .map_err(|e| conversion_error(2, Type::Blob, e))?;
+            serde_json::from_slice(&data).map_err(|e| conversion_error(2, Type::Blob, e))
+        }
+    }
+}
+
 /// Provider statistics omit the ordinal-zero rows that anchor thread metadata items and the
 /// runs imported from T3 Code, whose ids are UUIDv5. The success rate counts finished runs only.
 pub async fn orchestration_stats(config: &ServerConfig) -> CoreResult<Vec<OrchModelStat>> {
@@ -274,32 +287,35 @@ impl SqliteStore {
         item_id: Uuid,
     ) -> CoreResult<(Option<usize>, usize)> {
         self.with_reader(move |connection| {
-            let total: usize = connection
-                .query_row(
-                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
-                    [thread_id.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            let ordinal: Option<i64> = connection
-                .query_row(
-                    "SELECT ordinal FROM turn_items WHERE id = ?1 AND thread_id = ?2",
-                    params![item_id.to_string(), thread_id.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(storage_error)?;
-            let Some(ordinal) = ordinal else {
-                return Ok((None, total));
-            };
-            let offset: usize = connection
-                .query_row(
-                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
-                    params![thread_id.to_string(), ordinal],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            Ok((Some(offset), total))
+            readonly_tx(connection, |snapshot| {
+                let thread_key = thread_id.to_string();
+                let total: usize = snapshot
+                    .query_row(
+                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
+                        [&thread_key],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                let ordinal: Option<i64> = snapshot
+                    .query_row(
+                        "SELECT ordinal FROM turn_items WHERE id = ?1 AND thread_id = ?2",
+                        params![item_id.to_string(), &thread_key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                let Some(ordinal) = ordinal else {
+                    return Ok((None, total));
+                };
+                let offset: usize = snapshot
+                    .query_row(
+                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
+                        params![&thread_key, ordinal],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                Ok((Some(offset), total))
+            })
         })
         .await
     }
@@ -310,32 +326,35 @@ impl SqliteStore {
         target_ordinal: i64,
     ) -> CoreResult<(Option<usize>, usize)> {
         self.with_reader(move |connection| {
-            let total: usize = connection
-                .query_row(
-                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
-                    [thread_id.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            let exists: Option<i64> = connection
-                .query_row(
-                    "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND ordinal = ?2",
-                    params![thread_id.to_string(), target_ordinal],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(storage_error)?;
-            if exists.is_none() {
-                return Ok((None, total));
-            }
-            let offset: usize = connection
-                .query_row(
-                    "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
-                    params![thread_id.to_string(), target_ordinal],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            Ok((Some(offset), total))
+            readonly_tx(connection, |snapshot| {
+                let thread_key = thread_id.to_string();
+                let total: usize = snapshot
+                    .query_row(
+                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1",
+                        [&thread_key],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                let exists: Option<i64> = snapshot
+                    .query_row(
+                        "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND ordinal = ?2",
+                        params![&thread_key, target_ordinal],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                if exists.is_none() {
+                    return Ok((None, total));
+                }
+                let offset: usize = snapshot
+                    .query_row(
+                        "SELECT count(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
+                        params![&thread_key, target_ordinal],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                Ok((Some(offset), total))
+            })
         })
         .await
     }
@@ -505,16 +524,18 @@ impl SqliteStore {
         let until = until.to_owned();
         let notice_kind = encode(&t3_core::TurnItemKind::SystemNotice)?;
         self.with_reader(move |connection| {
-            let present: Option<i64> = connection
-                .query_row(
-                    "SELECT 1 FROM turn_items WHERE run_id=?1 AND kind=?2
-                     AND json_extract(payload_text,'$.held_until')=?3 LIMIT 1",
-                    params![run_id.to_string(), notice_kind, until],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(storage_error)?;
-            Ok(present.is_some())
+            let payloads = query_all(
+                connection,
+                "SELECT item.payload_text, blob.raw_bytes, blob.zstd_data
+                 FROM turn_items AS item
+                 LEFT JOIN blob_store AS blob ON blob.hash = item.blob_hash
+                 WHERE item.run_id = ?1 AND item.kind = ?2",
+                params![run_id.to_string(), notice_kind],
+                decode_turn_item_payload,
+            )?;
+            Ok(payloads
+                .iter()
+                .any(|payload| payload.get("held_until").and_then(Value::as_str) == Some(&until)))
         })
         .await
     }
@@ -550,7 +571,7 @@ impl SqliteStore {
         self.with_reader(move |connection| {
             query_all(
                 connection,
-                "SELECT provider, model, error_message, completed_at FROM runs
+                "SELECT provider, model, coalesce(error_message, ''), completed_at FROM runs
                  WHERE completed_at IS NOT NULL AND
                    (status=?1 OR (status=?2 AND error_message GLOB 'usage_limit:*'))",
                 params![rate_limited, failed],
@@ -819,13 +840,20 @@ pub fn list_run_statuses_and_starts(
 pub fn count_held_until_notices_for_run(db_path: &Path, run_id: Uuid) -> CoreResult<i64> {
     let db = open_read_write(db_path)?;
     let kind = encode(&t3_core::TurnItemKind::SystemNotice)?;
-    db.query_row(
-        "SELECT count(*) FROM turn_items WHERE run_id=?1 AND kind=?2
-         AND json_type(payload_text,'$.held_until')='text'",
+    let payloads = query_all(
+        &db,
+        "SELECT item.payload_text, blob.raw_bytes, blob.zstd_data
+         FROM turn_items AS item
+         LEFT JOIN blob_store AS blob ON blob.hash = item.blob_hash
+         WHERE item.run_id = ?1 AND item.kind = ?2",
         params![run_id.to_string(), kind],
-        |row| row.get(0),
-    )
-    .map_err(storage_error)
+        decode_turn_item_payload,
+    )?;
+    let count = payloads
+        .iter()
+        .filter(|payload| payload.get("held_until").and_then(Value::as_str).is_some())
+        .count();
+    Ok(i64::try_from(count).unwrap_or(i64::MAX))
 }
 
 pub struct TestWriteBlocker(Connection);
