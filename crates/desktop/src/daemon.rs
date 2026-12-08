@@ -470,151 +470,138 @@ fn probe(address: SocketAddr, timeout: Duration) -> io::Result<bool> {
         Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => return Ok(false),
         Err(err) => return Err(err),
     };
-    stream.set_read_timeout(Some(budget()?))?;
-    stream.set_write_timeout(Some(budget()?))?;
-    stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
 
-    let mut response = Vec::new();
-    stream
-        .take((MAX_HEALTH_RESPONSE + 1) as u64)
-        .read_to_end(&mut response)?;
-    if response.len() > MAX_HEALTH_RESPONSE {
-        return Err(io::Error::new(
+    let result: io::Result<bool> = (|| {
+        stream.set_write_timeout(Some(budget()?))?;
+        write!(
+            stream,
+            "GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = Vec::new();
+        let mut chunk = [0; 1024];
+        loop {
+            stream.set_read_timeout(Some(budget()?))?;
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            if read > MAX_HEALTH_RESPONSE - response.len() {
+                return Ok(false);
+            }
+            response.extend_from_slice(&chunk[..read]);
+        }
+        Ok(verify_health_response(&response))
+    })();
+    match result {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "localhost listener returned an oversized response",
-        ));
+            format!("service at {address} did not return a valid t3d /healthz response"),
+        )),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("could not verify t3d at {address} via /healthz: {err}"),
+        )),
     }
-    if parse_health_response(&response) {
-        return Ok(true);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "another process is already listening on localhost:3774",
-    ))
 }
 
-fn parse_health_response(response: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(response) else {
+fn verify_health_response(response: &[u8]) -> bool {
+    let Ok(response) = std::str::from_utf8(response) else {
         return false;
     };
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+    let Some((head, body)) = response.split_once("\r\n\r\n") else {
         return false;
     };
-    let Some(status) = head.lines().next() else {
-        return false;
-    };
-    if !(status == "HTTP/1.1 200"
-        || status.starts_with("HTTP/1.1 200 ")
-        || status == "HTTP/1.0 200"
-        || status.starts_with("HTTP/1.0 200 "))
-    {
+    let mut lines = head.split("\r\n");
+    let mut status = lines.next().unwrap_or_default().split(' ');
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
         return false;
     }
-    let body = body.trim();
-    !body.is_empty() && validate_health_json(body)
+    let mut content_length = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() || value.trim().parse::<usize>() != Ok(body.len()) {
+                return false;
+            }
+            content_length = Some(body.len());
+        }
+    }
+    verify_health_json(body.as_bytes())
 }
 
-#[link(name = "JavaScriptCore", kind = "framework")]
-unsafe extern "C" {
-    fn JSGlobalContextCreate(global_object_class: *const c_void) -> *mut c_void;
-    fn JSGlobalContextRelease(ctx: *mut c_void);
-    fn JSStringCreateWithUTF8CString(string: *const c_char) -> *mut c_void;
-    fn JSStringRelease(string: *mut c_void);
-    fn JSValueMakeFromJSONString(ctx: *mut c_void, string: *mut c_void) -> *const c_void;
-    fn JSValueIsObject(ctx: *mut c_void, value: *const c_void) -> bool;
-    fn JSValueToObject(
-        ctx: *mut c_void,
-        value: *const c_void,
-        exception: *mut *const c_void,
-    ) -> *mut c_void;
-    fn JSObjectGetProperty(
-        ctx: *mut c_void,
-        object: *mut c_void,
-        property_name: *mut c_void,
-        exception: *mut *const c_void,
-    ) -> *const c_void;
-    fn JSValueIsBoolean(ctx: *mut c_void, value: *const c_void) -> bool;
-    fn JSValueToBoolean(ctx: *mut c_void, value: *const c_void) -> bool;
-    fn JSValueIsString(ctx: *mut c_void, value: *const c_void) -> bool;
-    fn JSValueToStringCopy(
-        ctx: *mut c_void,
-        value: *const c_void,
-        exception: *mut *const c_void,
-    ) -> *mut c_void;
-    fn JSStringGetLength(string: *mut c_void) -> usize;
-    fn JSStringGetMaximumUTF8CStringSize(string: *mut c_void) -> usize;
-    fn JSStringGetUTF8CString(
-        string: *mut c_void,
-        buffer: *mut c_char,
-        buffer_size: usize,
-    ) -> usize;
-}
+// Use the macOS JavaScriptCore JSON parser to validate the response under the
+// desktop's existing dependency constraints.
+fn verify_health_json(body: &[u8]) -> bool {
+    type Context = *mut c_void;
+    type Value = *const c_void;
+    type JsString = *mut c_void;
 
-// Parse and inspect /healthz in JavaScriptCore to avoid adding a JSON crate to desktop.
-fn validate_health_json(body: &str) -> bool {
-    let Ok(json_cstr) = CString::new(body) else {
-        return false;
-    };
     #[expect(
         unsafe_code,
-        reason = "JavaScriptCore C API calls validate /healthz JSON payload"
+        reason = "link macOS JavaScriptCore C API to validate health JSON"
+    )]
+    #[link(name = "JavaScriptCore", kind = "framework")]
+    unsafe extern "C" {
+        fn JSGlobalContextCreate(class: *mut c_void) -> Context;
+        fn JSGlobalContextRelease(context: Context);
+        fn JSStringCreateWithUTF8CString(string: *const c_char) -> JsString;
+        fn JSStringRelease(string: JsString);
+        fn JSValueMakeFromJSONString(context: Context, string: JsString) -> Value;
+        fn JSValueIsObject(context: Context, value: Value) -> bool;
+        fn JSValueIsBoolean(context: Context, value: Value) -> bool;
+        fn JSValueIsString(context: Context, value: Value) -> bool;
+        fn JSValueToBoolean(context: Context, value: Value) -> bool;
+        fn JSValueProtect(context: Context, value: Value);
+        fn JSValueUnprotect(context: Context, value: Value);
+        fn JSObjectGetProperty(
+            context: Context,
+            object: *mut c_void,
+            name: JsString,
+            exception: *mut Value,
+        ) -> Value;
+    }
+
+    let Ok(body) = CString::new(body) else {
+        return false;
+    };
+    // The context and strings are owned by this call. Keep the parsed object
+    // protected from GC while inspecting its data properties.
+    #[expect(
+        unsafe_code,
+        reason = "call JavaScriptCore C API with owned context and protected object"
     )]
     unsafe {
-        let context = JSGlobalContextCreate(std::ptr::null());
-        if context.is_null() {
-            return false;
-        }
-        let json_str = JSStringCreateWithUTF8CString(json_cstr.as_ptr());
-        if json_str.is_null() {
-            JSGlobalContextRelease(context);
-            return false;
-        }
-        let value = JSValueMakeFromJSONString(context, json_str);
-        JSStringRelease(json_str);
-
-        let valid = if !value.is_null() && JSValueIsObject(context, value) {
-            let object = JSValueToObject(context, value, std::ptr::null_mut());
-            let mut valid = !object.is_null();
-            if valid {
-                let key = JSStringCreateWithUTF8CString(c"ok".as_ptr());
-                let prop = JSObjectGetProperty(context, object, key, std::ptr::null_mut());
+        let context = JSGlobalContextCreate(std::ptr::null_mut());
+        let string = JSStringCreateWithUTF8CString(body.as_ptr());
+        let object = JSValueMakeFromJSONString(context, string);
+        JSStringRelease(string);
+        let valid = if !object.is_null() && JSValueIsObject(context, object) {
+            JSValueProtect(context, object);
+            let get = |name: &CStr| {
+                let key = JSStringCreateWithUTF8CString(name.as_ptr());
+                let value =
+                    JSObjectGetProperty(context, object.cast_mut(), key, std::ptr::null_mut());
                 JSStringRelease(key);
-                valid = !prop.is_null()
-                    && JSValueIsBoolean(context, prop)
-                    && JSValueToBoolean(context, prop);
-            }
-            if valid {
-                let key = JSStringCreateWithUTF8CString(c"version".as_ptr());
-                let prop = JSObjectGetProperty(context, object, key, std::ptr::null_mut());
-                JSStringRelease(key);
-                if prop.is_null() || !JSValueIsString(context, prop) {
-                    valid = false;
-                } else {
-                    let s = JSValueToStringCopy(context, prop, std::ptr::null_mut());
-                    if s.is_null() || JSStringGetLength(s) == 0 {
-                        valid = false;
-                    } else {
-                        let max = JSStringGetMaximumUTF8CStringSize(s);
-                        let mut buf = vec![0u8; max];
-                        JSStringGetUTF8CString(s, buf.as_mut_ptr().cast(), max);
-                        valid = CStr::from_bytes_until_nul(&buf)
-                            .ok()
-                            .and_then(|c| c.to_str().ok())
-                            .is_some_and(|v| !v.trim().is_empty());
-                    }
-                    if !s.is_null() {
-                        JSStringRelease(s);
-                    }
-                }
-            }
-            if valid {
-                let key = JSStringCreateWithUTF8CString(c"telemetry_enabled".as_ptr());
-                let prop = JSObjectGetProperty(context, object, key, std::ptr::null_mut());
-                JSStringRelease(key);
-                valid = !prop.is_null()
-                    && JSValueIsBoolean(context, prop)
-                    && !JSValueToBoolean(context, prop);
-            }
+                value
+            };
+            let boolean_is = |name, expected| {
+                let value = get(name);
+                !value.is_null()
+                    && JSValueIsBoolean(context, value)
+                    && JSValueToBoolean(context, value) == expected
+            };
+            let version = get(c"version");
+            let valid = !version.is_null()
+                && JSValueIsString(context, version)
+                && boolean_is(c"ok", true)
+                && boolean_is(c"telemetry_enabled", false);
+            JSValueUnprotect(context, object);
             valid
         } else {
             false
