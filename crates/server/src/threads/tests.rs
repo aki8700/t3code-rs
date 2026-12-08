@@ -1146,9 +1146,10 @@ async fn pack_thread_read_sets_next_before_ordinal_before_clearing_oversized_ite
         .await
         .unwrap();
     let now = Utc::now();
+    let thread_id = thread.id;
     let make_item = |ordinal: i64| TurnItem {
         id: Uuid::new_v4(),
-        thread_id: thread.id,
+        thread_id,
         run_id: Uuid::new_v4(),
         ordinal,
         kind: TurnItemKind::UserMessage,
