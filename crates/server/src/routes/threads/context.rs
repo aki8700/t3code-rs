@@ -209,9 +209,9 @@ pub(super) async fn build_thread_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AuthConfig, ServerConfig};
+    use crate::ServerConfig;
     use chrono::Utc;
-    use t3_core::{ModelSelection, RunStatus, Store};
+    use t3_core::{AuthConfig, ModelSelection, RunStatus, Store};
     use uuid::Uuid;
 
     #[tokio::test]

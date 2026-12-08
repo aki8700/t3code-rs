@@ -495,3 +495,11 @@ impl RunCoordinator {
             }))
     }
 }
+
+pub(crate) fn validate_title(title: &str) -> CoreResult<()> {
+    if title.trim().is_empty() {
+        Err(CoreError::InvalidArgument("title is required".into()))
+    } else {
+        Ok(())
+    }
+}
