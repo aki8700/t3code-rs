@@ -28,6 +28,7 @@ impl SwarmTurn {
         let Some(marker) = &self.marker else {
             return Vec::new();
         };
+        let is_worker = self.worker_name.is_some();
         let mut actions = output
             .lines()
             .rev()
@@ -35,6 +36,7 @@ impl SwarmTurn {
             .map_while(|line| line.strip_prefix(marker)?.strip_prefix(' '))
             .take(8)
             .filter_map(|action| serde_json::from_str(action).ok())
+            .filter(|action| !is_worker || !matches!(action, Action::Add(_)))
             .collect::<Vec<_>>();
         actions.reverse();
         actions
@@ -56,7 +58,7 @@ impl RunCoordinator {
             let (label, result) = match action {
                 Action::Add(spec) => (
                     format!("swarm_add_worker {}", spec.name),
-                    self.add_worker_locked(guard, thread_id, spec)
+                    self.add_worker_locked(guard, thread_id, spec, true)
                         .await
                         .map(drop),
                 ),
