@@ -38,16 +38,21 @@ impl FailureClassifier {
         if error_code == Some(TOOL_FAILURE_LOOP_ERROR_CODE) {
             return FailureClass::ToolFailureLoop;
         }
-        let normalized = format!(
-            "{} {}",
-            normalize(error_code.unwrap_or_default()),
-            normalize(message)
-        );
+        let normalized_code = normalize(error_code.unwrap_or_default());
+        let normalized_message = normalize(message);
+        let normalized = if normalized_code.is_empty() {
+            normalized_message.clone()
+        } else if normalized_message.is_empty() {
+            normalized_code.clone()
+        } else {
+            format!("{normalized_code} {normalized_message}")
+        };
         if is_usage_limit(&normalized, provider.clone()) {
             FailureClass::UsageLimit
-        } else if is_auth_failure(&normalized) {
+        } else if is_auth_failure(&normalized_code, &normalized_message, &normalized) {
             FailureClass::Auth
-        } else if is_capacity_failure(&normalized, provider) {
+        } else if is_capacity_failure(&normalized_code, &normalized_message, &normalized, provider)
+        {
             FailureClass::Capacity
         } else {
             FailureClass::ProviderError
@@ -72,6 +77,10 @@ impl FailureClassifier {
         message: &str,
         error_code: Option<&str>,
     ) -> FailureClass {
+        let normalized = normalize(message);
+        if is_local_os_error(&normalized) {
+            return FailureClass::HarnessError;
+        }
         match Self::classify_provider_failure(provider, message, error_code) {
             class @ (FailureClass::Auth | FailureClass::UsageLimit | FailureClass::Capacity) => {
                 class
@@ -191,64 +200,146 @@ fn normalize(message: &str) -> String {
         .join(" ")
 }
 
-fn is_usage_limit(message: &str, provider: ProviderId) -> bool {
-    let lower_camel_usage_limit =
-        provider == ProviderId::Codex && message.contains("usagelimitexceeded");
-    lower_camel_usage_limit
-        || [
-            "usage limit",
-            "weekly",
-            "individual quota",
-            "quota reached",
-            "quota exceeded",
-            "weekly quota",
-            "monthly quota",
-            "hit your limit",
-            "exceeded your plan",
-            "out of quota",
-        ]
-        .iter()
-        .any(|needle| message.contains(needle))
-        || (message.contains("quota") && !message.contains("quota available"))
-}
-
-fn is_auth_failure(message: &str) -> bool {
+fn is_local_os_error(message: &str) -> bool {
     [
-        "authentication",
-        "auth error",
-        "autherror",
-        "unauthorized",
-        "unauthenticated",
-        "invalid api key",
-        "invalidapikey",
-        "api key",
-        "apikey",
-        "credential",
-        "api key is invalid",
-        "not authenticated",
-        "not logged in",
-        "login required",
-        "token expired",
-        "expired token",
-        "access token expired",
-        "forbidden",
-        "permission denied",
-        "access denied",
-        "http 401",
-        "status 401",
-        "401",
-        "http 403",
-        "status 403",
-        "403",
+        "(os error ",
+        "disk quota",
+        "filesystem quota",
+        "file system quota",
+        "edquot",
+        "eacces",
+        "eperm",
+        "enoent",
+        "no such file or directory",
+        "could not start ",
+        "failed to spawn ",
     ]
     .iter()
     .any(|needle| message.contains(needle))
 }
 
-fn is_capacity_failure(message: &str, provider: ProviderId) -> bool {
-    (provider == ProviderId::Claude && message.contains("api error 429"))
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn has_http_status(normalized_code: &str, normalized_message: &str, status: &str) -> bool {
+    if contains_word(normalized_code, status) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "http",
+        "http/1.0",
+        "http/1.1",
+        "http/2",
+        "status",
+        "status:",
+        "status code",
+        "status code:",
+        "statuscode",
+        "statuscode:",
+        "api error",
+        "apierror",
+        "http error",
+        "error",
+        "error:",
+        "response",
+        "returned",
+    ];
+    PREFIXES
+        .iter()
+        .any(|prefix| contains_word(normalized_message, &format!("{prefix} {status}")))
+}
+
+fn is_usage_limit(message: &str, provider: ProviderId) -> bool {
+    if is_local_os_error(message) {
+        return false;
+    }
+    let lower_camel_usage_limit =
+        provider == ProviderId::Codex && message.contains("usagelimitexceeded");
+    lower_camel_usage_limit
         || [
-            "429",
+            "usage limit",
+            "weekly limit",
+            "weekly usage",
+            "weekly quota",
+            "monthly limit",
+            "monthly quota",
+            "daily limit",
+            "daily quota",
+            "individual quota",
+            "account quota",
+            "api quota",
+            "token quota",
+            "plan quota",
+            "quota reached",
+            "quota exceeded",
+            "quota exhausted",
+            "quota limit",
+            "hit your limit",
+            "exceeded your plan",
+            "out of quota",
+            "insufficient quota",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+}
+
+fn is_auth_failure(normalized_code: &str, normalized_message: &str, message: &str) -> bool {
+    if is_local_os_error(message) {
+        return false;
+    }
+    has_http_status(normalized_code, normalized_message, "401")
+        || has_http_status(normalized_code, normalized_message, "403")
+        || [
+            "authentication",
+            "auth error",
+            "autherror",
+            "unauthorized",
+            "unauthenticated",
+            "invalid api key",
+            "invalidapikey",
+            "api key",
+            "apikey",
+            "credential",
+            "api key is invalid",
+            "not authenticated",
+            "not logged in",
+            "login required",
+            "token expired",
+            "expired token",
+            "access token expired",
+            "forbidden",
+            "permission denied",
+            "access denied",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+}
+
+fn is_capacity_failure(
+    normalized_code: &str,
+    normalized_message: &str,
+    message: &str,
+    provider: ProviderId,
+) -> bool {
+    (provider == ProviderId::Claude && message.contains("api error 429"))
+        || has_http_status(normalized_code, normalized_message, "429")
+        || [
             "rate limit",
             "too many requests",
             "resource exhausted",
@@ -328,5 +419,59 @@ mod tests {
             FailureClassifier::format_delegated_error(ProviderId::Codex, "gpt-5", &run_err);
         assert!(delegated.contains("usage_limit: provider=codex model=gpt-5"));
         assert!(delegated.contains("reset_at=2026-11-27T03:00:00Z"));
+    }
+
+    #[test]
+    fn failure_classifier_avoids_false_positives_on_local_os_errors_and_bare_numbers() {
+        for message in [
+            "CLI process: Permission denied (os error 13)",
+            "Disk quota exceeded",
+            "Disk quota exceeded (os error 122)",
+            "failed to connect to 127.0.0.1:4030",
+            "child process pid 14290 terminated",
+            "failed to read weekly_report.md",
+            "failed to bind local port 403",
+            "parse error on line 401",
+            "exit status 1429",
+        ] {
+            assert_eq!(
+                FailureClassifier::classify_harness_failure(ProviderId::Claude, message, None),
+                FailureClass::HarnessError,
+                "{message}"
+            );
+        }
+
+        assert_eq!(
+            FailureClassifier::classify_provider_failure(
+                ProviderId::Claude,
+                "HTTP 401 Unauthorized",
+                None
+            ),
+            FailureClass::Auth
+        );
+        assert_eq!(
+            FailureClassifier::classify_provider_failure(
+                ProviderId::Claude,
+                "request failed with status 403",
+                None
+            ),
+            FailureClass::Auth
+        );
+        assert_eq!(
+            FailureClassifier::classify_provider_failure(
+                ProviderId::Codex,
+                "HTTP/1.1 429 retry later",
+                None
+            ),
+            FailureClass::Capacity
+        );
+        assert_eq!(
+            FailureClassifier::classify_provider_failure(
+                ProviderId::Codex,
+                "Weekly usage limit reached",
+                None
+            ),
+            FailureClass::UsageLimit
+        );
     }
 }

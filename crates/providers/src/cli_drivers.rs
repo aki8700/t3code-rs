@@ -209,8 +209,17 @@ fn codex_args(cmd: &mut Command, req: &TurnRequest) -> Input {
         (_, RuntimeMode::AutoAcceptEdits) => cmd.args(["-s", "workspace-write"]),
         _ => cmd,
     };
-    if let Some(session) = &req.resume_session_id {
+    if let Some(session) = req
+        .resume_session_id
+        .as_deref()
+        .filter(|session| is_safe_codex_session_id(session))
+    {
         cmd.args(["resume", session]);
+    } else if let Some(session) = req.resume_session_id.as_deref() {
+        tracing::warn!(
+            session,
+            "ignoring unsafe codex resume_session_id that could be parsed as a CLI option"
+        );
     }
     cmd.args([
         "--json",
@@ -350,12 +359,18 @@ fn antigravity_args(cmd: &mut Command, req: &TurnRequest) -> Input {
     if let Some(session) = &req.resume_session_id {
         cmd.args(["--conversation", session]);
     }
-    cmd.arg("--print").arg(prompt_with_paths(
-        req.prompt.as_str(),
-        &req.attachments,
-        false,
-    ));
+    let prompt = prompt_with_paths(req.prompt.as_str(), &req.attachments, false);
+    if prompt.starts_with('-') {
+        cmd.arg(format!("--print={prompt}"));
+    } else {
+        cmd.arg("--print").arg(prompt);
+    }
     Input::None
+}
+
+fn is_safe_codex_session_id(session: &str) -> bool {
+    let trimmed = session.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('-') && !session.chars().any(char::is_control)
 }
 
 fn mcp_args(spec: &McpInjectionSpec) -> Vec<String> {
@@ -1086,5 +1101,49 @@ mod tests {
             let oc_idx = oc_v.iter().position(|a| a == "--variant").unwrap();
             assert_eq!(oc_v[oc_idx + 1], effort);
         }
+    }
+
+    #[test]
+    fn codex_rejects_option_like_resume_session_id_and_antigravity_binds_leading_dash_prompt() {
+        for unsafe_session in [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-c",
+            " --last",
+            "",
+            "   ",
+            "valid\nid",
+        ] {
+            let mut req = test_request(ProviderId::Codex);
+            req.resume_session_id = Some(unsafe_session.into());
+            let mut cmd = Command::new("codex");
+            codex_args(&mut cmd, &req);
+            let argv = args(&cmd);
+            assert!(
+                !argv.iter().any(|arg| arg == "resume"),
+                "unsafe session {unsafe_session:?} must not emit resume: {argv:?}"
+            );
+            assert!(
+                !argv.iter().any(|arg| arg == unsafe_session),
+                "unsafe session {unsafe_session:?} must not appear in argv: {argv:?}"
+            );
+        }
+
+        let mut agy_req = test_request(ProviderId::Antigravity);
+        agy_req.prompt = "--dangerously-skip-permissions".into();
+        let mut agy_cmd = Command::new("agy");
+        antigravity_args(&mut agy_cmd, &agy_req);
+        let agy_argv = args(&agy_cmd);
+        assert!(
+            agy_argv
+                .iter()
+                .any(|arg| arg == "--print=--dangerously-skip-permissions"),
+            "{agy_argv:?}"
+        );
+        assert!(
+            !agy_argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            "{agy_argv:?}"
+        );
     }
 }
