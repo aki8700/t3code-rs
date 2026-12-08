@@ -22,13 +22,17 @@ pub(super) async fn build_thread_context(
     let run_costs: serde_json::Map<String, Value> = runs
         .iter()
         .map(|run| {
-            let cost = crate::usage::estimate_tokens_cost(
-                run.provider.clone(),
-                &run.model,
+            let uncached_input = if run.provider == ProviderId::Codex {
                 run.input_tokens
                     .unwrap_or(0)
                     .saturating_sub(run.cache_read_tokens.unwrap_or(0))
-                    .saturating_sub(run.cache_creation_tokens.unwrap_or(0)),
+            } else {
+                run.input_tokens.unwrap_or(0)
+            };
+            let cost = crate::usage::estimate_tokens_cost(
+                run.provider.clone(),
+                &run.model,
+                uncached_input,
                 run.output_tokens.unwrap_or(0),
                 run.cache_read_tokens.unwrap_or(0),
                 run.cache_creation_tokens.unwrap_or(0),
@@ -200,4 +204,132 @@ pub(super) async fn build_thread_context(
         "estimated_cost_usd": estimated_cost_usd,
         "compaction": compaction,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AuthConfig, ServerConfig};
+    use chrono::Utc;
+    use t3_core::{ModelSelection, RunStatus, Store};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn build_thread_context_only_subtracts_cache_read_tokens_for_codex() {
+        let dir = std::env::temp_dir().join(format!("t3-ctx-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = ServerState::new(
+            ServerConfig {
+                data_dir: dir.join("server"),
+                auth: AuthConfig::Bearer {
+                    token: "test-token".into(),
+                },
+                ..Default::default()
+            },
+            "http://127.0.0.1:0".into(),
+        )
+        .unwrap();
+        let project = state
+            .store
+            .create_project("ctx-test".into(), dir.clone())
+            .await
+            .unwrap();
+        let thread = state
+            .store
+            .create_thread(Thread {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "ctx".into(),
+                model_selection: ModelSelection {
+                    provider: ProviderId::Claude,
+                    model: "claude-sonnet-4-5".into(),
+                    effort: None,
+                    agent: None,
+                },
+                runtime_mode: Default::default(),
+                interaction_mode: Default::default(),
+                status: Default::default(),
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let claude_run = Run {
+            id: Uuid::new_v4(),
+            thread_id: thread.id,
+            ordinal: 1,
+            provider: ProviderId::Claude,
+            model: "claude-sonnet-4-5".into(),
+            effort: None,
+            status: RunStatus::Completed,
+            prompt: "p1".into(),
+            provider_session_id: None,
+            input_tokens: Some(1_000),
+            output_tokens: Some(0),
+            cache_read_tokens: Some(500),
+            cache_creation_tokens: Some(800),
+            reasoning_tokens: None,
+            duration_ms: None,
+            error_message: None,
+            started_at: now,
+            completed_at: Some(now),
+        };
+        let codex_run = Run {
+            id: Uuid::new_v4(),
+            thread_id: thread.id,
+            ordinal: 2,
+            provider: ProviderId::Codex,
+            model: "terra".into(),
+            effort: None,
+            status: RunStatus::Completed,
+            prompt: "p2".into(),
+            provider_session_id: None,
+            input_tokens: Some(1_000),
+            output_tokens: Some(0),
+            cache_read_tokens: Some(400),
+            cache_creation_tokens: Some(500),
+            reasoning_tokens: None,
+            duration_ms: None,
+            error_message: None,
+            started_at: now,
+            completed_at: Some(now),
+        };
+        let ctx = build_thread_context(
+            &state,
+            &thread,
+            &[claude_run.clone(), codex_run.clone()],
+            &[],
+        )
+        .await;
+        let expected_claude = crate::usage::estimate_tokens_cost(
+            ProviderId::Claude,
+            "claude-sonnet-4-5",
+            1_000,
+            0,
+            500,
+            800,
+        );
+        let expected_codex = crate::usage::estimate_tokens_cost(
+            ProviderId::Codex,
+            "terra",
+            600,
+            0,
+            400,
+            500,
+        );
+        let costs = ctx["run_costs"].as_object().unwrap();
+        let got_claude = costs[&claude_run.id.to_string()].as_f64().unwrap();
+        let got_codex = costs[&codex_run.id.to_string()].as_f64().unwrap();
+        assert!((got_claude - expected_claude).abs() < 1e-12);
+        assert!((got_codex - expected_codex).abs() < 1e-12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

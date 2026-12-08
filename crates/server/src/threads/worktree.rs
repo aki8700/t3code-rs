@@ -6,6 +6,7 @@ use std::{
 };
 use t3_core::{
     CoreError, CoreResult, DiffSummary, InteractionMode, Store, SwarmMemberState, Thread,
+    UndoTier, classify_diff_risk,
 };
 use t3_git::{GitManager, MergeOutcome};
 use t3_mcp::{TaskMergeResult, WorktreeChange, WorktreeOverlap};
@@ -97,24 +98,57 @@ impl RunCoordinator {
         commit_message: Option<String>,
         cleanup: bool,
     ) -> CoreResult<TaskMergeResult> {
+        self.merge_child_worktree_inner(
+            parent_id,
+            child_id,
+            commit_message,
+            cleanup,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn merge_child_worktree_for_agent(
+        &self,
+        parent_id: Uuid,
+        child_id: Uuid,
+        commit_message: Option<String>,
+        cleanup: bool,
+    ) -> CoreResult<TaskMergeResult> {
+        self.merge_child_worktree_inner(
+            parent_id,
+            child_id,
+            commit_message,
+            cleanup,
+            true,
+        )
+        .await
+    }
+
+    async fn merge_child_worktree_inner(
+        &self,
+        parent_id: Uuid,
+        child_id: Uuid,
+        commit_message: Option<String>,
+        cleanup: bool,
+        enforce_undo_gate: bool,
+    ) -> CoreResult<TaskMergeResult> {
         let ctx = self.resolve_child_worktree(parent_id, child_id).await?;
-        let active_plan = {
-            let _parent = self.lock_thread(parent_id).await;
-            self.active()
-                .get(&parent_id)
-                .is_some_and(|run| run.interaction_mode == InteractionMode::Plan)
-        };
-        if ctx.parent.interaction_mode == InteractionMode::Plan || active_plan {
+        let merge_lock = workspace_merge_lock(&ctx.canonical_parent);
+        let _merge_guard = merge_lock.lock().await;
+        let _parent = self.lock_thread(parent_id).await;
+        let _child = self.lock_idle_child(child_id).await?;
+
+        let parent = self.0.store.get_thread(parent_id).await?;
+        let active_plan = self
+            .active()
+            .get(&parent_id)
+            .is_some_and(|run| run.interaction_mode == InteractionMode::Plan);
+        if parent.interaction_mode == InteractionMode::Plan || active_plan {
             return Err(CoreError::InvalidArgument(
                 "cannot merge a child worktree in plan mode".into(),
             ));
         }
-
-        drop(self.lock_idle_child(child_id).await?);
-        let merge_lock = workspace_merge_lock(&ctx.canonical_parent);
-        let _merge_guard = merge_lock.lock().await;
-
-        let _child = self.lock_idle_child(child_id).await?;
 
         if GitManager::has_merge_in_progress(&ctx.parent_workspace).await? {
             return Err(CoreError::InvalidArgument(
@@ -127,6 +161,31 @@ impl RunCoordinator {
                     .into(),
             ));
         }
+
+        let cleanup_risk = if enforce_undo_gate {
+            let diff = GitManager::branch_diff_summary(
+                &ctx.parent_workspace,
+                "HEAD",
+                &ctx.child_branch,
+                false,
+            )
+            .await?;
+            let risk = diff.risk.unwrap_or_else(|| classify_diff_risk(&diff.files));
+            if risk.tier == UndoTier::NoUndo {
+                let paths = if risk.flagged_paths.is_empty() {
+                    "sensitive changes".to_owned()
+                } else {
+                    risk.flagged_paths.join(", ")
+                };
+                let reasons = risk.reasons.join("; ");
+                return Err(CoreError::Auth(format!(
+                    "undo-gate (no-undo): autonomous agent merge is blocked for [{paths}] ({reasons}). Escalate to the human to review and merge via the UI or `t3d merge`."
+                )));
+            }
+            Some(risk)
+        } else {
+            None
+        };
 
         match GitManager::merge_branch_checked(
             &ctx.parent_workspace,
@@ -195,6 +254,15 @@ impl RunCoordinator {
                                 .push_str(&format!(" (cleanup incomplete: {})", errs.join("; ")));
                         }
                     }
+                }
+                if let Some(risk) = cleanup_risk
+                    && risk.tier == UndoTier::Cleanup
+                    && !risk.flagged_paths.is_empty()
+                {
+                    result_summary.push_str(&format!(
+                        " [undo-gate: cleanup — second-opinion review recommended for: {}]",
+                        risk.flagged_paths.join(", ")
+                    ));
                 }
                 Ok(TaskMergeResult {
                     merged: true,

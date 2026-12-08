@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use t3_core::{
     CoreError, CoreResult, DelegationSpec, DiffSummary, FollowUpBehavior, McpToolProfile,
     OrchModelStat, RunStatus, Store, SwarmMemberState, SwarmRole, SwarmWorkerSpec, Thread,
-    ThreadStatus, UndoTier, classify_diff_risk,
+    ThreadStatus,
 };
 use t3_mcp::{
     Capabilities, DelegateMode, DelegatedTask, ForkOptions, OrchestratorBackend, SwarmMemberResult,
@@ -262,31 +262,13 @@ impl OrchestratorBackend for RunCoordinator {
     ) -> CoreResult<TaskMergeResult> {
         // Undo-price gate for autonomous agent merges: `no-undo` changes (migrations, secrets,
         // deploy/infra, destructive SQL) require explicit human sign-off via the UI or `t3d merge`.
-        let diff = self
-            .child_worktree_diff(caller_id, child_thread_id, false)
-            .await?;
-        let risk = diff.risk.unwrap_or_else(|| classify_diff_risk(&diff.files));
-        if risk.tier == UndoTier::NoUndo {
-            let paths = if risk.flagged_paths.is_empty() {
-                "sensitive changes".to_owned()
-            } else {
-                risk.flagged_paths.join(", ")
-            };
-            let reasons = risk.reasons.join("; ");
-            return Err(CoreError::Auth(format!(
-                "undo-gate (no-undo): autonomous agent merge is blocked for [{paths}] ({reasons}). Escalate to the human to review and merge via the UI or `t3d merge`."
-            )));
-        }
-        let mut merged = self
-            .merge_child_worktree(caller_id, child_thread_id, commit_message, cleanup)
-            .await?;
-        if merged.merged && risk.tier == UndoTier::Cleanup && !risk.flagged_paths.is_empty() {
-            merged.summary.push_str(&format!(
-                " [undo-gate: cleanup — second-opinion review recommended for: {}]",
-                risk.flagged_paths.join(", ")
-            ));
-        }
-        Ok(merged)
+        self.merge_child_worktree_for_agent(
+            caller_id,
+            child_thread_id,
+            commit_message,
+            cleanup,
+        )
+        .await
     }
 
     async fn thread_list(
@@ -466,7 +448,7 @@ fn serialized_json_len(value: &ThreadRead) -> CoreResult<usize> {
         .map_err(|error| CoreError::Internal(error.to_string()))
 }
 
-fn pack_thread_read(
+pub(super) fn pack_thread_read(
     thread: Thread,
     items: Vec<t3_core::TurnItem>,
     has_more: bool,
@@ -519,6 +501,10 @@ fn pack_thread_read(
         });
     }
     if serialized_json_len(&response)? > max_bytes {
+        response.next_before_ordinal = response
+            .items
+            .first()
+            .and_then(|item| item.ordinal.checked_add(1));
         response.items.clear();
     }
     Ok(response)
