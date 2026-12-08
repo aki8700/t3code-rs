@@ -397,3 +397,81 @@ fn claude_control_requests_without_permission_subtype_are_not_surfaced() {
     );
     assert!(events.is_empty(), "{events:?}");
 }
+
+#[test]
+fn antigravity_result_surfaces_is_error_object_error_and_rate_limited_status() {
+    let is_error = fixture(
+        ProviderId::Antigravity,
+        r#"{"event":"result","result":{"status":"SUCCESS","is_error":true,"message":"tool execution failed"}}"#,
+    );
+    assert_eq!(event_types(&is_error), ["failed"]);
+    assert_eq!(is_error[0]["message"], "tool execution failed");
+
+    let object_error = fixture(
+        ProviderId::Antigravity,
+        r#"{"event":"result","result":{"status":"SUCCESS","error":{"code":429,"message":"quota busy","retry_after":45.2}}}"#,
+    );
+    assert_eq!(event_types(&object_error), ["rate_limited"]);
+    assert_eq!(object_error[0]["message"], "quota busy");
+    assert_eq!(object_error[0]["retry_after_secs"], 46);
+
+    let rate_limited = fixture(
+        ProviderId::Antigravity,
+        r#"{"event":"result","result":{"status":"rate_limited","message":"slow down","retry_after":"12.1"}}"#,
+    );
+    assert_eq!(event_types(&rate_limited), ["rate_limited"]);
+    assert_eq!(rate_limited[0]["retry_after_secs"], 13);
+}
+
+#[test]
+fn retry_after_ceils_fractional_numbers_and_strings_and_rejects_invalid_values() {
+    let float_event = fixture(
+        ProviderId::Claude,
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","retry_after":300.5}}"#,
+    );
+    assert_eq!(event_types(&float_event), ["rate_limited"]);
+    assert_eq!(float_event[0]["retry_after_secs"], 301);
+
+    let str_event = fixture(
+        ProviderId::Claude,
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","retry_after":"60.5"}}"#,
+    );
+    assert_eq!(event_types(&str_event), ["rate_limited"]);
+    assert_eq!(str_event[0]["retry_after_secs"], 61);
+
+    assert_eq!(as_u64(&json!(0.1)), Some(1));
+    assert_eq!(as_u64(&json!(0.0)), Some(0));
+    assert_eq!(as_u64(&json!(-5.5)), None);
+    assert_eq!(as_u64(&json!("NaN")), None);
+    assert_eq!(as_u64(&json!("inf")), None);
+    assert_eq!(as_u64(&json!("-1.5")), None);
+}
+
+#[test]
+fn claude_assistant_message_resets_partial_flags_for_following_assistant_message() {
+    let events = fixture(
+        ProviderId::Claude,
+        concat!(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"first"}}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"thought 1"}}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"first"},{"type":"thinking","thinking":"thought 1"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"second"},{"type":"thinking","thinking":"thought 2"}]}}"#,
+        ),
+    );
+    assert_eq!(
+        event_types(&events),
+        [
+            "assistant_delta",
+            "reasoning_delta",
+            "assistant_delta",
+            "reasoning_delta",
+        ]
+    );
+    assert_eq!(events[0]["text"], "first");
+    assert_eq!(events[1]["text"], "thought 1");
+    assert_eq!(events[2]["text"], "second");
+    assert_eq!(events[3]["text"], "thought 2");
+}
