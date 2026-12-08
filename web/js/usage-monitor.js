@@ -157,13 +157,18 @@ export function createUsageMonitor({
 
   // ───────────────────────── settings dialog ─────────────────────────
   /** Runtime settings (GET/PATCH /api/settings). Opened from the sidebar and `/settings`. */
+  let settingsLoading = false;
   async function settingsDialog() {
+    if (settingsLoading || $('dialog.settings-modal[open]')) return;
+    settingsLoading = true;
     let data;
     try {
       data = await api('/api/settings');
     } catch (e) {
       toast(`設定を読み込めません: ${e.message}`, 'err');
       return;
+    } finally {
+      settingsLoading = false;
     }
     const orig = data?.settings || data || {};
     const enabled = Array.isArray(data?.enabled_providers) && data.enabled_providers.length
@@ -934,7 +939,7 @@ export function createUsageMonitor({
       l.onchange = onlimits;
       render();
       if (inLimits()) loadUsageLimits(); else loadUsage(u.days);
-      if (tab === 'system') system.ready.then(() => tabs.parentElement.scrollIntoView({ block: 'start' })); // deep link from the stat pill
+      if (tab === 'system' && system) system.ready.then(() => tabs.parentElement.scrollIntoView({ block: 'start' })); // deep link from the stat pill
     }, { cls: 'usage', head, onclose: () => { if (u.onchange === onchange) u.onchange = null; if (l.onchange === onlimits) l.onchange = null; } });
   }
 
