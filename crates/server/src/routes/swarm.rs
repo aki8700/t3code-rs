@@ -58,7 +58,7 @@ async fn swarm_add_worker(
     state.coordinator.ensure_board(&thread).await?;
     Ok((
         StatusCode::CREATED,
-        Json(state.coordinator.add_worker(id, spec).await?),
+        Json(state.coordinator.add_worker(id, spec, false).await?),
     ))
 }
 

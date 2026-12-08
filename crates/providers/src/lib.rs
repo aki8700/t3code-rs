@@ -114,6 +114,7 @@ fn test_request(provider: ProviderId) -> t3_core::traits::TurnRequest {
         resume_session_id: None,
         attachments: Vec::new(),
         mcp_injection: None,
+        tool_profile: t3_core::types::McpToolProfile::Base,
         harness_kind: t3_core::types::HarnessKind::Standard,
     }
 }
