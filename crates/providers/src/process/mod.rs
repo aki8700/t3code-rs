@@ -21,11 +21,11 @@ use std::{
     time::Duration,
 };
 use t3_core::{protocol::StreamEvent, types::TurnItemKind};
-use tokio::sync::{Notify, mpsc};
 #[cfg(not(unix))]
 use tokio::sync::oneshot;
 #[cfg(unix)]
 use tokio::sync::watch;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 const STDERR_LIMIT: usize = 16 * 1024;
