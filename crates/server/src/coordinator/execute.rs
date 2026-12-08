@@ -441,42 +441,58 @@ impl RunCoordinator {
                     classify_provider_failure(outcome.provider.clone(), message, None)
                 }
             });
-            if (status == RunStatus::RateLimited || class == FailureClass::UsageLimit)
-                && (swarm.is_some() || thread.relationship.as_deref() == Some("swarm-worker"))
-            {
+            if status == RunStatus::RateLimited || class == FailureClass::UsageLimit {
                 let now = Utc::now();
-                let until = self.quota_reset_time(&current_selection, message, &outcome, now);
-                if outcome
-                    .reset_at
-                    .as_deref()
-                    .and_then(crate::provider_hold::parse_reset_at)
-                    != Some(until)
-                {
-                    outcome.reset_at = Some(until.to_rfc3339());
+                if outcome.failure_class.is_none() {
+                    outcome.failure_class = Some(class);
                 }
-                // Preserve the effective modes and delivery depth even when coalescing
-                // rewrote the original queued prompt or the daemon restarts before reset.
-                if let Err(failure) = self
-                    .append(NewTurnItem {
-                        thread_id,
-                        run_id,
-                        kind: TurnItemKind::SystemNotice,
-                        summary: Some(quota_resume::CONTEXT_NOTICE.into()),
-                        payload: json!({
-                            "message": quota_resume::CONTEXT_NOTICE,
-                            "reset_at": until,
-                            "attachment_ids": attachment_ids,
-                            "wake_depth": wake_depth,
-                            "mode_ceiling": (thread.runtime_mode, thread.interaction_mode),
-                            "model_selection": current_selection,
-                        }),
-                        searchable_text: None,
-                    })
-                    .await
+                if outcome.limited_until.is_none()
+                    && let Some(parsed) = outcome
+                        .reset_at
+                        .as_deref()
+                        .and_then(crate::provider_hold::parse_reset_at)
+                        .or_else(|| quota_resume::message_deadline_utc(message, now))
+                        .filter(|until| *until > now)
                 {
-                    tracing::error!(%failure,%run_id,"Could not persist quota resume context");
+                    outcome.limited_until = Some(parsed);
                 }
-                swarm_reset = Some((now, until));
+                if swarm.is_some() || thread.relationship.as_deref() == Some("swarm-worker") {
+                    let until = self.quota_reset_time(&current_selection, message, &outcome, now);
+                    if outcome
+                        .reset_at
+                        .as_deref()
+                        .and_then(crate::provider_hold::parse_reset_at)
+                        != Some(until)
+                    {
+                        outcome.reset_at = Some(until.to_rfc3339());
+                    }
+                    if outcome.limited_until.is_none_or(|existing| existing < until) {
+                        outcome.limited_until = Some(until);
+                    }
+                    // Preserve the effective modes and delivery depth even when coalescing
+                    // rewrote the original queued prompt or the daemon restarts before reset.
+                    if let Err(failure) = self
+                        .append(NewTurnItem {
+                            thread_id,
+                            run_id,
+                            kind: TurnItemKind::SystemNotice,
+                            summary: Some(quota_resume::CONTEXT_NOTICE.into()),
+                            payload: json!({
+                                "message": quota_resume::CONTEXT_NOTICE,
+                                "reset_at": until,
+                                "attachment_ids": attachment_ids,
+                                "wake_depth": wake_depth,
+                                "mode_ceiling": (thread.runtime_mode, thread.interaction_mode),
+                                "model_selection": current_selection,
+                            }),
+                            searchable_text: None,
+                        })
+                        .await
+                    {
+                        tracing::error!(%failure,%run_id,"Could not persist quota resume context");
+                    }
+                    swarm_reset = Some((now, until));
+                }
             }
             error = Some(format_run_error(
                 class,
@@ -609,13 +625,13 @@ impl RunCoordinator {
                 reason,
             });
         } else if status == RunStatus::Completed {
-            self.0.holds.record_success(&thread.model_selection);
+            self.0.holds.record_success(&current_selection);
         } else if status == RunStatus::Failed && outcome.provider != ProviderId::Mock {
             let reason = error.as_deref().unwrap_or("run failed");
             if let Some(hold) =
                 self.0
                     .holds
-                    .record_failure(&thread.model_selection, reason, Utc::now())
+                    .record_failure(&current_selection, reason, Utc::now())
             {
                 self.hold_provider(hold);
             }
@@ -736,7 +752,7 @@ impl RunCoordinator {
         }
         // Keep the old entry until the successor is installed, so a project
         // deletion cannot slip between the two runs.
-        let next = if accepting_runs {
+        let next = if accepting_runs && !self.0.shutting_down.load(Ordering::SeqCst) {
             self.start_next(&guard, thread.project_id, None).await
         } else {
             Ok(None)
@@ -760,6 +776,10 @@ impl RunCoordinator {
                     for waiter in chained_dones {
                         waiter.send_replace(true);
                     }
+                } else if self.0.shutting_down.load(Ordering::SeqCst)
+                    && let Some(followup_id) = followup_run_id
+                {
+                    self.complete_deferred_dones(followup_id);
                 }
                 None
             }
@@ -769,6 +789,8 @@ impl RunCoordinator {
                     for waiter in chained_dones {
                         waiter.send_replace(true);
                     }
+                } else if let Some(followup_id) = followup_run_id {
+                    self.complete_deferred_dones(followup_id);
                 }
                 tracing::error!(%error, %thread_id, "Could not start next queued run");
                 self.emit(WsServerMessage::Error {
@@ -844,6 +866,7 @@ impl RunCoordinator {
                         resume_session_id: Some(plan.session_id.clone()),
                         attachments: Vec::new(),
                         mcp_injection: None,
+                        tool_profile: request.tool_profile,
                         harness_kind: request.harness_kind,
                     };
                     let (tx, mut rx) = mpsc::unbounded_channel();
