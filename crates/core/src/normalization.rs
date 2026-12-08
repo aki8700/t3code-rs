@@ -3,9 +3,20 @@ pub fn normalize_failure_output(text: &str) -> String {
     let mut lines = Vec::new();
     for raw_line in text.replace("\r\n", "\n").lines() {
         let trimmed = raw_line.trim_end();
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         let mut normalized_tokens = Vec::new();
-        for token in trimmed.split_whitespace() {
-            normalized_tokens.push(normalize_failure_token(token));
+        let mut index = 0;
+        while index < tokens.len() {
+            if index + 1 < tokens.len() {
+                let pair = format!("{} {}", tokens[index], tokens[index + 1]);
+                if is_iso_timestamp(strip_token_punctuation(&pair)) {
+                    normalized_tokens.push("<TS>".to_owned());
+                    index += 2;
+                    continue;
+                }
+            }
+            normalized_tokens.push(normalize_failure_token(tokens[index]));
+            index += 1;
         }
         lines.push(strip_rust_thread_id(normalized_tokens.join(" ")));
     }
@@ -27,9 +38,12 @@ fn strip_rust_thread_id(mut line: String) -> String {
     line
 }
 
+fn strip_token_punctuation(token: &str) -> &str {
+    token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.'))
+}
+
 fn normalize_failure_token(token: &str) -> String {
-    let stripped =
-        token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.'));
+    let stripped = strip_token_punctuation(token);
     if is_iso_timestamp(stripped) {
         return "<TS>".to_owned();
     }
@@ -49,6 +63,7 @@ fn is_iso_timestamp(s: &str) -> bool {
         && bytes[4] == b'-'
         && bytes[5..7].iter().all(u8::is_ascii_digit)
         && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
         && matches!(bytes[10], b'T' | b' ')
         && bytes[11..13].iter().all(u8::is_ascii_digit)
         && bytes[13] == b':'
@@ -88,4 +103,37 @@ fn is_hex_pointer(s: &str) -> bool {
         return false;
     };
     rest.len() >= 6 && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_space_and_t_separated_iso_timestamps() {
+        assert_eq!(
+            normalize_failure_output("2026-12-08 23:16:15 ERROR failed"),
+            "<TS> ERROR failed"
+        );
+        assert_eq!(
+            normalize_failure_output("[2026-12-08 23:16:15.123] ERROR failed"),
+            "<TS> ERROR failed"
+        );
+        assert_eq!(
+            normalize_failure_output("2026-12-08T23:16:15Z ERROR failed"),
+            "<TS> ERROR failed"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_day_digits_in_iso_timestamp() {
+        assert_eq!(
+            normalize_failure_output("2026-12-ab 23:16:15 ERROR"),
+            "2026-12-ab 23:16:15 ERROR"
+        );
+        assert_eq!(
+            normalize_failure_output("2026-12-xxT23:16:15Z ERROR"),
+            "2026-12-xxT23:16:15Z ERROR"
+        );
+    }
 }
