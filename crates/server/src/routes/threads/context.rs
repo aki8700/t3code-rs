@@ -222,7 +222,7 @@ mod tests {
             ServerConfig {
                 data_dir: dir.join("server"),
                 auth: AuthConfig::Bearer {
-                    token: "test-token".into(),
+                    token: "fixture-context-token".into(),
                 },
                 ..Default::default()
             },
