@@ -122,7 +122,6 @@ enum AXAccess {
                       abs(r.width - target.bounds.width) < 3, abs(r.height - target.bounds.height) < 3 else { continue }
                 if geometryMatch == nil { geometryMatch = item }
                 if target.title?.isEmpty != false || value(item, kAXTitleAttribute) as? String == target.title { return item }
-                if geometryMatch != nil { break }
             }
             if let geometryMatch { return geometryMatch }
             throw CUAError(code: .elementNotFound, message: "Requested window is not exposed in the app accessibility tree")

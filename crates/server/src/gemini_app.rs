@@ -258,6 +258,23 @@ async fn ask_app(
 /// Presses the newest 回答をコピー button and reads the Markdown from the clipboard,
 /// restoring the user's previous plain-text clipboard afterwards.
 async fn copy_answer(desktop: &Desktop<'_>) -> Option<String> {
+    copy_answer_with(desktop, clipboard, |text| async move {
+        set_clipboard(&text).await
+    })
+    .await
+}
+
+async fn copy_answer_with<Get, GetFut, Set, SetFut>(
+    desktop: &Desktop<'_>,
+    get_clip: Get,
+    set_clip: Set,
+) -> Option<String>
+where
+    Get: Fn() -> GetFut,
+    GetFut: std::future::Future<Output = Option<String>>,
+    Set: Fn(String) -> SetFut,
+    SetFut: std::future::Future<Output = std::io::Result<()>>,
+{
     let snapshot = desktop.snapshot_query(None).await.ok()?;
     let controls = nodes(&snapshot);
     let copy = controls
@@ -265,18 +282,19 @@ async fn copy_answer(desktop: &Desktop<'_>) -> Option<String> {
         .rev()
         .copied()
         .find(|n| n["role"] == "AXButton" && n["identifier"] == "copy-button")?;
-    let saved = clipboard().await;
-    let _ = set_clipboard("").await;
-    desktop.press_node(copy).await.ok()?;
+    let saved = get_clip().await;
+    let _ = set_clip(String::new()).await;
     let mut copied = None;
-    for _ in 0..10 {
-        sleep(Duration::from_millis(200)).await;
-        if let Some(text) = clipboard().await.filter(|t| !t.trim().is_empty()) {
-            copied = Some(text);
-            break;
+    if desktop.press_node(copy).await.is_ok() {
+        for _ in 0..10 {
+            sleep(Duration::from_millis(200)).await;
+            if let Some(text) = get_clip().await.filter(|t| !t.trim().is_empty()) {
+                copied = Some(text);
+                break;
+            }
         }
     }
-    let _ = set_clipboard(saved.as_deref().unwrap_or("")).await;
+    let _ = set_clip(saved.unwrap_or_default()).await;
     copied
 }
 
@@ -789,7 +807,7 @@ impl<'a> Options<'a> {
                 .unwrap_or((options.prompt, ""));
             options.prompt = rest.trim_start();
             match flag {
-                "--" if rest.starts_with("--") => break,
+                "--" if options.prompt.starts_with("--") => break,
                 "--new" if !options.new => options.new = true,
                 "--model" | "--effort" => {
                     let (value, rest) = options
@@ -1261,6 +1279,9 @@ mod tests {
 
         let opts_dash = Options::parse("-- --flag-like prompt").unwrap();
         assert_eq!(opts_dash.prompt, "--flag-like prompt");
+
+        let opts_dash_spaces = Options::parse("--  --flag-like prompt").unwrap();
+        assert_eq!(opts_dash_spaces.prompt, "--flag-like prompt");
     }
 
     #[test]
@@ -1449,6 +1470,58 @@ mod tests {
             stable.observe(Some("ab".into()), false, start + Duration::from_secs(60)),
             Some("ab".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_answer_restores_clipboard_when_press_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let dir = std::env::temp_dir().join(format!("gemini-cua-copy-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("cua.py");
+        std::fs::write(
+            &bin,
+            br#"#!/usr/bin/env python3
+import json, sys
+method = sys.argv[2]
+if method == "getAppState":
+    print(json.dumps({"state": {"info": {"window": {"id": 1}}, "accessibility": {"nodes": [
+        {"index": 12, "role": "AXButton", "identifier": "copy-button", "states": ["enabled"]}
+    ]}}}))
+else:
+    print("[1003] click rejected", file=sys.stderr)
+    sys.exit(1)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let desktop = Desktop {
+            bin: &bin,
+            window: None,
+        };
+        let clip = Arc::new(StdMutex::new(Some("original-clipboard".to_owned())));
+        let copied = copy_answer_with(
+            &desktop,
+            || {
+                let clip = Arc::clone(&clip);
+                async move { clip.lock().unwrap().clone() }
+            },
+            |text| {
+                let clip = Arc::clone(&clip);
+                async move {
+                    *clip.lock().unwrap() = Some(text);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(copied, None);
+        assert_eq!(clip.lock().unwrap().as_deref(), Some("original-clipboard"));
     }
 
     #[test]
