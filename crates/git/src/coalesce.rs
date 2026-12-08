@@ -25,15 +25,39 @@ impl<T> Default for SlotState<T> {
 }
 
 struct Slot<T> {
-    state: Mutex<SlotState<T>>,
+    state: std::sync::Mutex<SlotState<T>>,
     notify: Notify,
+}
+
+impl<T> Slot<T> {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SlotState<T>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
         Self {
-            state: Mutex::new(SlotState::default()),
+            state: std::sync::Mutex::new(SlotState::default()),
             notify: Notify::new(),
+        }
+    }
+}
+
+struct InFlightGuard<T> {
+    slot: Arc<Slot<T>>,
+    armed: bool,
+}
+
+impl<T> Drop for InFlightGuard<T> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.slot.lock_state();
+            state.in_flight = false;
+            state.due_after_in_flight = false;
+            self.slot.notify.notify_waiters();
         }
     }
 }
@@ -71,7 +95,7 @@ impl<T: Clone + Send + 'static> RepoCoalescer<T> {
         };
 
         let target_cycle = {
-            let mut state = slot.state.lock().await;
+            let mut state = slot.lock_state();
             if state.in_flight {
                 state.due_after_in_flight = true;
                 Some(state.completed_cycle + 2)
@@ -84,8 +108,10 @@ impl<T: Clone + Send + 'static> RepoCoalescer<T> {
 
         if let Some(target_cycle) = target_cycle {
             loop {
-                let notified = {
-                    let state = slot.state.lock().await;
+                let notified = slot.notify.notified();
+                tokio::pin!(notified);
+                {
+                    let state = slot.lock_state();
                     if state.completed_cycle >= target_cycle || !state.in_flight {
                         return match state.last_result.clone() {
                             Some(Ok(value)) => Ok(value),
@@ -95,11 +121,16 @@ impl<T: Clone + Send + 'static> RepoCoalescer<T> {
                             )),
                         };
                     }
-                    slot.notify.notified()
-                };
+                    notified.as_mut().enable();
+                }
                 notified.await;
             }
         }
+
+        let mut guard = InFlightGuard {
+            slot: Arc::clone(&slot),
+            armed: true,
+        };
 
         loop {
             let res = work().await;
@@ -108,7 +139,7 @@ impl<T: Clone + Send + 'static> RepoCoalescer<T> {
                 Err(err) => Err(err.to_string()),
             };
 
-            let mut state = slot.state.lock().await;
+            let mut state = slot.lock_state();
             state.completed_cycle += 1;
             state.last_result = Some(cached);
             if state.due_after_in_flight {
@@ -118,6 +149,7 @@ impl<T: Clone + Send + 'static> RepoCoalescer<T> {
             }
 
             state.in_flight = false;
+            guard.armed = false;
             slot.notify.notify_waiters();
             drop(state);
 
@@ -125,7 +157,7 @@ impl<T: Clone + Send + 'static> RepoCoalescer<T> {
             if let Some(current) = slots.get(&repo_key)
                 && Arc::ptr_eq(current, &slot)
             {
-                let st = slot.state.lock().await;
+                let st = slot.lock_state();
                 if !st.in_flight {
                     slots.remove(&repo_key);
                 }
@@ -236,5 +268,79 @@ mod tests {
 
         assert_eq!(res_a.unwrap().unwrap(), "a");
         assert_eq!(res_b.unwrap().unwrap(), "b");
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_releases_slot_and_unblocks_followers_and_future_calls() {
+        let coalescer = Arc::new(RepoCoalescer::<usize>::new());
+        let repo = PathBuf::from("/tmp/repo-coalesce-cancel");
+        let started = Arc::new(Barrier::new(2));
+
+        let c_leader = Arc::clone(&coalescer);
+        let r_leader = repo.clone();
+        let started_leader = Arc::clone(&started);
+        let leader = tokio::spawn(async move {
+            c_leader
+                .run(&r_leader, || {
+                    let started = Arc::clone(&started_leader);
+                    async move {
+                        started.wait().await;
+                        std::future::pending::<CoreResult<usize>>().await
+                    }
+                })
+                .await
+        });
+
+        started.wait().await;
+
+        let c_follower = Arc::clone(&coalescer);
+        let r_follower = repo.clone();
+        let follower = tokio::spawn(async move {
+            c_follower.run(&r_follower, || async { Ok(99) }).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        let follower_res = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not hang after leader cancellation")
+            .unwrap();
+        assert!(follower_res.is_err());
+
+        let next_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            coalescer.run(&repo, || async { Ok(42) }),
+        )
+        .await
+        .expect("subsequent call must not hang after leader cancellation")
+        .unwrap();
+        assert_eq!(next_res, 42);
+    }
+
+    #[tokio::test]
+    async fn follower_does_not_miss_wakeup_when_leader_finishes_concurrently() {
+        let coalescer = Arc::new(RepoCoalescer::<usize>::new());
+        let repo = PathBuf::from("/tmp/repo-coalesce-wakeup");
+
+        for round in 0..50 {
+            let c1 = Arc::clone(&coalescer);
+            let r1 = repo.clone();
+            let t1 = tokio::spawn(async move { c1.run(&r1, || async move { Ok(round) }).await });
+
+            let c2 = Arc::clone(&coalescer);
+            let r2 = repo.clone();
+            let t2 = tokio::spawn(async move { c2.run(&r2, || async move { Ok(round) }).await });
+
+            let (a, b) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(t1, t2)
+            })
+            .await
+            .expect("concurrent leader and follower must not miss wakeup");
+
+            assert_eq!(a.unwrap().unwrap(), round);
+            assert_eq!(b.unwrap().unwrap(), round);
+        }
     }
 }

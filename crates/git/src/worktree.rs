@@ -397,10 +397,23 @@ impl GitManager {
                 );
                 return Ok(snapshot);
             }
-            let managed = std::path::absolute(&self.worktrees_root)
-                .ok()
-                .zip(std::path::absolute(worktree_path).ok())
-                .is_some_and(|(root, target)| target != root && target.starts_with(&root));
+            let has_parent_dir = worktree_path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir));
+            let not_symlink = tokio::fs::symlink_metadata(worktree_path)
+                .await
+                .is_ok_and(|metadata| !metadata.file_type().is_symlink());
+            let managed = if has_parent_dir || !not_symlink {
+                false
+            } else {
+                match (
+                    tokio::fs::canonicalize(&self.worktrees_root).await,
+                    tokio::fs::canonicalize(worktree_path).await,
+                ) {
+                    (Ok(root), Ok(target)) => target != root && target.starts_with(&root),
+                    _ => false,
+                }
+            };
             if managed && !Self::is_git_repo(worktree_path).await {
                 tokio::fs::remove_dir_all(worktree_path)
                     .await
