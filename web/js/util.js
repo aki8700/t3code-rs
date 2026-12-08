@@ -164,7 +164,7 @@ export function kindLetter(k) {
 export function cleanTitle(src) {
   const raw = String(src ?? '');
   let s = raw.replace(/<(command-name|command-message|command-args|system-reminder|local-command-caveat)\b[^<>]*>[\s\S]*?(<\/\1>|$)/gi, ' ');
-  if (/<user_action\b/i.test(s)) s = s.replace(/<\/?[a-z][\w-]*[^<>]*(>|$)/gi, ' ');
+  if (/<user_action\b/i.test(s)) s = s.replace(/<\/?[a-z][^<>]*(>|$)/gi, ' ');
   s = s.replace(/<\/?[a-z]+(?:[-_][a-z]+)+(?:\s[^<>]*)?(>|$)/gi, ' ')
     .replace(/\s+/g, ' ').trim()
     .replace(/^(?:#{1,6}(?:\s+|$)|>\s*)+/, '').trim();
