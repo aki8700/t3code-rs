@@ -7,7 +7,7 @@ pub fn normalize_failure_output(text: &str) -> String {
         let mut normalized_tokens = Vec::new();
         let mut index = 0;
         while index < tokens.len() {
-            if index + 1 < tokens.len() {
+            if index + 1 < tokens.len() && strip_token_punctuation(tokens[index]).len() == 10 {
                 let pair = format!("{} {}", tokens[index], tokens[index + 1]);
                 if is_iso_timestamp(strip_token_punctuation(&pair)) {
                     normalized_tokens.push("<TS>".to_owned());
