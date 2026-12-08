@@ -837,7 +837,7 @@ export function createComposerShell({
         } catch (e) { showToast(`スレッド作成に失敗: ${e.message}`, 'err'); return; }
         input.value = ''; S.atts = []; S.drafts.delete('new');
         await openThread(t.id);
-        S.compose.sel = sel;
+        if (S.threadId === t.id) S.compose.sel = sel;
       } else { input.value = ''; S.atts = []; }
       autosize(); renderAtts();
       const busy = busyFn(curThread()?.id === t.id ? curThread().status : t.status);
