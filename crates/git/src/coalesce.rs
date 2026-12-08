@@ -139,19 +139,24 @@ impl<T: Clone + Send + 'static> RepoCoalescer<T> {
                 Err(err) => Err(err.to_string()),
             };
 
-            let mut state = slot.lock_state();
-            state.completed_cycle += 1;
-            state.last_result = Some(cached);
-            if state.due_after_in_flight {
-                state.due_after_in_flight = false;
-                slot.notify.notify_waiters();
+            let rerun = {
+                let mut state = slot.lock_state();
+                state.completed_cycle += 1;
+                state.last_result = Some(cached);
+                if state.due_after_in_flight {
+                    state.due_after_in_flight = false;
+                    slot.notify.notify_waiters();
+                    true
+                } else {
+                    state.in_flight = false;
+                    guard.armed = false;
+                    slot.notify.notify_waiters();
+                    false
+                }
+            };
+            if rerun {
                 continue;
             }
-
-            state.in_flight = false;
-            guard.armed = false;
-            slot.notify.notify_waiters();
-            drop(state);
 
             let mut slots = self.slots.lock().await;
             if let Some(current) = slots.get(&repo_key)
