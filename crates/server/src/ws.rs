@@ -7,12 +7,15 @@ use axum::{
     },
     response::Response,
 };
-use futures_util::{Sink, SinkExt, StreamExt};
-use std::collections::{HashSet, VecDeque};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use std::{
+    collections::{HashSet, VecDeque},
+    pin::Pin,
+};
 use t3_core::{
     AuthIdentity, SequencedWsServerMessage, TELEMETRY_ENABLED, WsClientMessage, WsServerMessage,
 };
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use uuid::Uuid;
 
 pub(crate) const CONTROL_LANE_CAP: usize = 256;
@@ -100,6 +103,17 @@ impl ClientLaneQueue {
         None
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.control.is_empty()
+            && !self.pending_resync
+            && self.latest.is_empty()
+            && self.delta.is_empty()
+    }
+
+    pub(crate) fn is_control_full(&self) -> bool {
+        self.control.len() >= CONTROL_LANE_CAP
+    }
+
     pub(crate) fn pop(&mut self) -> Option<WsServerMessage> {
         if let Some(msg) = self.control.pop_front() {
             return Some(msg);
@@ -115,6 +129,7 @@ impl ClientLaneQueue {
         self.delta.pop_front()
     }
 
+    #[cfg(test)]
     async fn send_batch(
         &mut self,
         socket: &mut (impl Sink<Message> + Unpin),
@@ -148,13 +163,12 @@ pub(crate) async fn upgrade(
         .on_upgrade(move |socket| run(socket, state.coordinator, identity))
 }
 
-async fn run(mut socket: WebSocket, coordinator: RunCoordinator, identity: AuthIdentity) {
-    let mut events = BroadcastStream::new(coordinator.subscribe());
-    let mut subscriptions = HashSet::new();
-    let mut queue = ClientLaneQueue::new();
+async fn run(socket: WebSocket, coordinator: RunCoordinator, identity: AuthIdentity) {
+    let (mut sink, incoming) = socket.split();
+    let events = BroadcastStream::new(coordinator.subscribe());
     let mut seq: u64 = 0;
     if !send(
-        &mut socket,
+        &mut sink,
         &WsServerMessage::Hello {
             server_version: VERSION.into(),
             telemetry_enabled: TELEMETRY_ENABLED,
@@ -166,55 +180,148 @@ async fn run(mut socket: WebSocket, coordinator: RunCoordinator, identity: AuthI
     {
         return;
     }
+    drive_session(
+        sink,
+        incoming,
+        events,
+        HashSet::new(),
+        Some(coordinator),
+        seq,
+    )
+    .await;
+}
+
+async fn drive_session<S, R, E, Ev>(
+    mut sink: S,
+    mut incoming: R,
+    mut events: Ev,
+    mut subscriptions: HashSet<Uuid>,
+    coordinator: Option<RunCoordinator>,
+    mut seq: u64,
+) where
+    S: Sink<Message> + Unpin,
+    R: Stream<Item = Result<Message, E>> + Unpin,
+    Ev: Stream<Item = Result<WsServerMessage, BroadcastStreamRecvError>> + Unpin,
+{
+    let mut queue = ClientLaneQueue::new();
+    let mut pending_pong = false;
+    let mut needs_flush = false;
+    let mut events_closed = false;
+
     loop {
-        let mut pending = Vec::new();
-        let message = tokio::select! {
-            incoming = socket.recv() => {
-                match incoming {
+        let has_outbound = needs_flush || pending_pong || !queue.is_empty();
+        if events_closed && !has_outbound {
+            let _ = sink.close().await;
+            return;
+        }
+        let can_recv_events = !events_closed && !queue.is_control_full();
+        tokio::select! {
+            incoming_msg = incoming.next() => {
+                match incoming_msg {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str(&text) {
-                            Ok(WsClientMessage::Subscribe { thread_id }) if subscriptions.insert(thread_id) => {
-                                pending = coordinator.pending(thread_id).await;
-                                None
+                            Ok(WsClientMessage::Subscribe { thread_id })
+                                if subscriptions.insert(thread_id) =>
+                            {
+                                if let Some(coord) = &coordinator {
+                                    for request in coord.pending(thread_id).await {
+                                        if let Some(ready) =
+                                            queue.push(WsServerMessage::PendingRequest { request })
+                                        {
+                                            if !send(&mut sink, &ready, &mut seq).await {
+                                                return;
+                                            }
+                                            needs_flush = false;
+                                        }
+                                    }
+                                }
                             }
                             Ok(WsClientMessage::Unsubscribe { thread_id }) => {
                                 subscriptions.remove(&thread_id);
-                                None
                             }
                             Ok(WsClientMessage::Ping) => {
-                                if socket.send(Message::Text(r#"{"type":"pong"}"#.into())).await.is_err() { return; }
-                                None
+                                pending_pong = true;
                             }
-                            Ok(_) => None,
-                            Err(_) => Some(WsServerMessage::Error { message: "invalid WebSocket message".into() }),
+                            Ok(_) => {}
+                            Err(_) => {
+                                let err = WsServerMessage::Error {
+                                    message: "invalid WebSocket message".into(),
+                                };
+                                if let Some(ready) = queue.push(err) {
+                                    if !send(&mut sink, &ready, &mut seq).await {
+                                        return;
+                                    }
+                                    needs_flush = false;
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                    _ => None,
+                    _ => {}
                 }
             }
-            event = events.next() => {
+            event = events.next(), if can_recv_events => {
                 match event {
-                    Some(Ok(event)) => is_visible(&event, &subscriptions).then_some(event),
-                    Some(Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(
-                        skipped,
-                    ))) => {
+                    Some(Ok(event)) => {
+                        if is_visible(&event, &subscriptions)
+                            && let Some(ready) = queue.push(event)
+                        {
+                            if !send(&mut sink, &ready, &mut seq).await {
+                                return;
+                            }
+                            needs_flush = false;
+                        }
+                    }
+                    Some(Err(BroadcastStreamRecvError::Lagged(skipped))) => {
                         tracing::debug!(skipped, "WebSocket client lagged behind broadcast channel");
-                        Some(WsServerMessage::Resync { thread_id: None })
+                        let resync = WsServerMessage::Resync { thread_id: None };
+                        if let Some(ready) = queue.push(resync) {
+                            if !send(&mut sink, &ready, &mut seq).await {
+                                return;
+                            }
+                            needs_flush = false;
+                        }
                     }
                     None => {
-                        let _ = socket.close().await;
-                        return;
+                        events_closed = true;
                     }
                 }
             }
-        };
-        let messages = pending
-            .into_iter()
-            .map(|request| WsServerMessage::PendingRequest { request })
-            .chain(message);
-        if !queue.send_batch(&mut socket, messages, &mut seq).await {
-            return;
+            res = std::future::poll_fn(|cx| {
+                if needs_flush {
+                    Pin::new(&mut sink).poll_flush(cx)
+                } else {
+                    Pin::new(&mut sink).poll_ready(cx)
+                }
+            }), if has_outbound => {
+                if res.is_err() {
+                    return;
+                }
+                if needs_flush {
+                    needs_flush = false;
+                } else if pending_pong {
+                    pending_pong = false;
+                    if Pin::new(&mut sink)
+                        .start_send(Message::Text(r#"{"type":"pong"}"#.into()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    needs_flush = true;
+                } else if let Some(msg) = queue.pop() {
+                    seq = seq.saturating_add(1);
+                    let Ok(text) = serialize_with_seq(&msg, seq) else {
+                        return;
+                    };
+                    if Pin::new(&mut sink)
+                        .start_send(Message::Text(text.into()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    needs_flush = true;
+                }
+            }
         }
     }
 }
@@ -457,5 +564,160 @@ mod lane_queue_tests {
             serde_json::from_str(&serialize_with_seq(&msg, 42).unwrap()).unwrap();
         assert_eq!(with_seq["type"], baseline["type"]);
         assert_eq!(with_seq["seq"], serde_json::json!(42));
+    }
+
+    #[tokio::test]
+    async fn slow_client_prioritizes_control_coalesces_usage_and_drops_deltas() {
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct GateState {
+            open: bool,
+            waker: Option<Waker>,
+        }
+
+        struct SlowSink {
+            frames: Arc<Mutex<Vec<Message>>>,
+            gate: Arc<Mutex<GateState>>,
+            first_started: Arc<Notify>,
+            notified_first: bool,
+        }
+
+        impl Sink<Message> for SlowSink {
+            type Error = ();
+
+            fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), ()> {
+                self.frames.lock().unwrap().push(item);
+                if !self.notified_first {
+                    self.notified_first = true;
+                    self.first_started.notify_one();
+                }
+                Ok(())
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                let mut gate = self.gate.lock().unwrap();
+                if gate.open {
+                    Poll::Ready(Ok(()))
+                } else {
+                    gate.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(Mutex::new(GateState::default()));
+        let first_started = Arc::new(Notify::new());
+        let sink = SlowSink {
+            frames: frames.clone(),
+            gate: gate.clone(),
+            first_started: first_started.clone(),
+            notified_first: false,
+        };
+
+        let thread_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let (tx, rx) = tokio::sync::broadcast::channel(512);
+        let subscriptions = HashSet::from([thread_id]);
+
+        let session = tokio::spawn(drive_session(
+            sink,
+            futures_util::stream::pending::<Result<Message, ()>>(),
+            BroadcastStream::new(rx),
+            subscriptions,
+            None,
+            0,
+        ));
+
+        tx.send(WsServerMessage::Delta {
+            thread_id,
+            run_id,
+            channel: DeltaChannel::Assistant,
+            text: "first".into(),
+        })
+        .unwrap();
+        first_started.notified().await;
+
+        for i in 0..(DELTA_LANE_CAP + 5) {
+            tx.send(WsServerMessage::Delta {
+                thread_id,
+                run_id,
+                channel: DeltaChannel::Assistant,
+                text: format!("d{i}"),
+            })
+            .unwrap();
+        }
+        tx.send(WsServerMessage::RunUsageUpdated {
+            thread_id,
+            run_id,
+            context_tokens: 100,
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        })
+        .unwrap();
+        tx.send(WsServerMessage::RunUsageUpdated {
+            thread_id,
+            run_id,
+            context_tokens: 250,
+            input_tokens: 250,
+            output_tokens: 25,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        })
+        .unwrap();
+        let req_id = Uuid::new_v4();
+        tx.send(WsServerMessage::PendingResolved {
+            thread_id,
+            request_id: req_id,
+        })
+        .unwrap();
+        drop(tx);
+
+        // Give the session loop a chance to drain all broadcast events while flush is stalled.
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        {
+            let mut g = gate.lock().unwrap();
+            g.open = true;
+            if let Some(waker) = g.waker.take() {
+                waker.wake();
+            }
+        }
+        session.await.unwrap();
+
+        let captured = frames.lock().unwrap();
+        let decoded: Vec<serde_json::Value> = captured
+            .iter()
+            .map(|frame| serde_json::from_str(frame.to_text().unwrap()).unwrap())
+            .collect();
+        assert_eq!(decoded.len(), 1 + 3 + DELTA_LANE_CAP);
+        assert_eq!(decoded[0]["type"], "delta");
+        assert_eq!(decoded[0]["text"], "first");
+        assert_eq!(decoded[1]["type"], "pending_resolved");
+        assert_eq!(decoded[1]["request_id"], req_id.to_string());
+        assert_eq!(decoded[2]["type"], "resync");
+        assert_eq!(decoded[3]["type"], "run_usage_updated");
+        assert_eq!(decoded[3]["input_tokens"], 250);
+        assert_eq!(decoded[4]["type"], "delta");
+        assert_eq!(decoded[4]["text"], "d5");
+        for (idx, frame) in decoded.iter().enumerate() {
+            assert_eq!(frame["seq"], idx + 1);
+        }
     }
 }
