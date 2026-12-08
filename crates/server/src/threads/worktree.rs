@@ -16,7 +16,6 @@ use uuid::Uuid;
 const MAX_LISTED_CHANGED_FILES: usize = 20;
 
 struct ChildWorktreeContext {
-    parent: Thread,
     child: Thread,
     parent_workspace: PathBuf,
     canonical_parent: PathBuf,
@@ -316,7 +315,6 @@ impl RunCoordinator {
             ));
         }
         Ok(ChildWorktreeContext {
-            parent,
             child,
             parent_workspace,
             canonical_parent,
