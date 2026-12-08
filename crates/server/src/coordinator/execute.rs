@@ -466,7 +466,7 @@ impl RunCoordinator {
                     {
                         outcome.reset_at = Some(until.to_rfc3339());
                     }
-                    if outcome.limited_until.is_none_or(|existing| existing < until) {
+                    if outcome.limited_until.is_none_or(|t| t < until) {
                         outcome.limited_until = Some(until);
                     }
                     // Preserve the effective modes and delivery depth even when coalescing
@@ -628,11 +628,8 @@ impl RunCoordinator {
             self.0.holds.record_success(&current_selection);
         } else if status == RunStatus::Failed && outcome.provider != ProviderId::Mock {
             let reason = error.as_deref().unwrap_or("run failed");
-            if let Some(hold) =
-                self.0
-                    .holds
-                    .record_failure(&current_selection, reason, Utc::now())
-            {
+            let holds = &self.0.holds;
+            if let Some(hold) = holds.record_failure(&current_selection, reason, Utc::now()) {
                 self.hold_provider(hold);
             }
         }

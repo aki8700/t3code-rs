@@ -1374,10 +1374,15 @@ async fn non_coordinator_cannot_add_worker_via_actions_or_agent_api() {
         "expected coordinator-only rejection, got {rejected:?}"
     );
 
-    let board = state.coordinator.get_board(worker.id).await.unwrap().unwrap();
-    let mut prompt = "work".to_owned();
-    let turn = SwarmTurn::prepare(&board, worker.id, ProviderId::Codex, false, &mut prompt)
+    let board = state
+        .coordinator
+        .get_board(worker.id)
+        .await
+        .unwrap()
         .unwrap();
+    let mut prompt = "work".to_owned();
+    let turn =
+        SwarmTurn::prepare(&board, worker.id, ProviderId::Codex, false, &mut prompt).unwrap();
     let add_line = format!(
         r#"T3_SWARM_ACTION {board_id} {{"tool":"swarm_add_worker","name":"rogue","brief":"spawn"}}"#
     );

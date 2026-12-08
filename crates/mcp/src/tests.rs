@@ -916,11 +916,11 @@ fn default_routing_hints_cover_all_core_roles_and_roundtrip() {
 
 #[tokio::test]
 async fn scoped_permissions_guard_task_cancel_swarm_add_worker_and_pause_all() {
-    let project_id = Uuid::new_v4();
-    let high_priv = make_thread(project_id, RuntimeMode::FullAccess, InteractionMode::Default);
+    let project = Uuid::new_v4();
+    let high_priv = make_thread(project, RuntimeMode::FullAccess, InteractionMode::Default);
     let mut clamped_caller = high_priv.clone();
     clamped_caller.runtime_mode = RuntimeMode::AutoAcceptEdits;
-    let plan_caller = make_thread(project_id, RuntimeMode::FullAccess, InteractionMode::Plan);
+    let plan_caller = make_thread(project, RuntimeMode::FullAccess, InteractionMode::Plan);
 
     let server = McpServer::new(StubBackend::new(
         vec![high_priv.clone(), plan_caller.clone()],
