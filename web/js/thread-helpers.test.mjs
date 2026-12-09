@@ -279,6 +279,10 @@ describe('normalizeMonitor', () => {
       { pending: [{ id: 1 }], runs: [{ id: 2 }], queued: ['t1'], shells: 2 },
     );
   });
+  it('handles null or undefined payloads without throwing', () => {
+    assert.deepEqual(normalizeMonitor(null), { pending: [], runs: [], queued: [], shells: 0 });
+    assert.deepEqual(normalizeMonitor(undefined), { pending: [], runs: [], queued: [], shells: 0 });
+  });
   it('coerces missing or non-array sections to empty values', () => {
     assert.deepEqual(
       normalizeMonitor({ pending_requests: 'x', active_runs: null, queued_thread_ids: {}, active_shells: '3' }),
@@ -289,6 +293,9 @@ describe('normalizeMonitor', () => {
 });
 
 describe('limitsSummaryData', () => {
+  it('ignores providers with missing or non-array windows', () => {
+    assert.deepEqual(limitsSummaryData([null, { label: 'Claude', windows: null }], 1000), { text: '', exhausted: false });
+  });
   it('returns empty text when there are no providers', () => {
     assert.deepEqual(limitsSummaryData([], 1000), { text: '', exhausted: false });
     assert.deepEqual(limitsSummaryData(undefined, 1000), { text: '', exhausted: false });

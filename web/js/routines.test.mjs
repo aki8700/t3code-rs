@@ -35,7 +35,7 @@ test('routine dialog renders fixed report, offers command, and records completio
       calls.push({ path, options });
       return options?.method === 'POST' ? completed : initial;
     },
-    openModal: (_title, render, options) => { dialogOptions = options; render(body, () => { closed = true; }); },
+    openModal: (_title, render, options) => { dialogOptions = options; render(body, () => { closed = true; options?.onclose?.(); }); },
     goHome: (projectId) => { homedProject = projectId; },
     ta: () => input,
     autosize() {},
@@ -74,5 +74,60 @@ test('routine dialog renders fixed report, offers command, and records completio
   });
   assert.equal(pill.hidden, true);
   assert.equal(pill.textContent, '');
+  dialogOptions.onclose();
+});
+
+test('routineDialog prevents duplicate open and ignores stale mark responses after close/reopen', async () => {
+  const pill = { hidden: true, textContent: '' };
+  const bodies = [];
+  let resolveMark;
+  let openCount = 0;
+  let dialogOptions;
+  let mode = 'fresh';
+  const routines = createRoutines({
+    api: async (path, opts) => {
+      if (path === '/api/routines/mark') return new Promise((r) => { resolveMark = r; });
+      if (opts?.method === 'POST') return { due_count: 0, items: [] };
+      return {
+        due_count: 1,
+        items: [{ kind: 'reflect', command: '/reflect', label: 'Reflect', status: 'due', summary: mode }],
+      };
+    },
+    openModal: (_title, render, options) => {
+      openCount++;
+      dialogOptions = options;
+      const body = { children: [], replaceChildren(...children) { this.children = children; } };
+      bodies.push(body);
+      render(body, () => { options.onclose(); });
+    },
+    goHome() {},
+    ta: () => null,
+    autosize() {},
+    syncSendEnabled() {},
+    ui: {
+      $: (selector) => (selector === '#routine-pill' ? pill : null),
+      h: node,
+      toast() {},
+      ctxSection: (title, action, content) => node('section', { text: title }, action, content),
+    },
+  });
+
+  routines.routineDialog();
+  routines.routineDialog();
+  assert.equal(openCount, 1);
+  await new Promise((r) => setImmediate(r));
+
+  const markBtn = walk(bodies[0]).find((el) => el.tag === 'button' && el.props.text === '完了にする');
+  const markPromise = markBtn.props.onclick();
+  dialogOptions.onclose();
+
+  mode = 'reopened-fresh';
+  routines.routineDialog();
+  await new Promise((r) => setImmediate(r));
+  resolveMark({ due_count: 1, items: [{ kind: 'reflect', command: '/reflect', label: 'Reflect', status: 'due', summary: 'stale-mark' }] });
+  await markPromise;
+
+  assert.ok(walk(bodies[1]).some((el) => el.props?.text === 'reopened-fresh'));
+  assert.equal(walk(bodies[1]).some((el) => el.props?.text === 'stale-mark'), false);
   dialogOptions.onclose();
 });

@@ -56,3 +56,29 @@ test('openPopover toggles same anchor and updates aria-expanded', () => {
   assert.equal(anchor.attributes.get('aria-expanded'), 'false');
   assert.equal(overlays.getPopover(), null);
 });
+
+test('closePopover returns focus to connected visible anchor when focus was inside the popover', () => {
+  const body = makeEl('body');
+  const inner = makeEl('button');
+  let anchorFocused = false;
+  const anchor = makeEl('button');
+  anchor.isConnected = true;
+  anchor.hidden = false;
+  anchor.getClientRects = () => [{ width: 10, height: 10 }];
+  anchor.getBoundingClientRect = () => ({ left: 100, right: 200, top: 300, bottom: 330, width: 100 });
+  anchor.focus = () => { anchorFocused = true; };
+
+  const doc = { body, activeElement: inner, addEventListener() {} };
+  const win = { innerWidth: 1024, innerHeight: 768, addEventListener() {} };
+  const overlays = createOverlays({
+    h: (tag, attrs, ...children) => makeEl(tag, attrs, children),
+    ibtn: () => makeEl('button'),
+    doc,
+    win,
+    isSheet: () => false,
+  });
+
+  overlays.openPopover(anchor, inner);
+  overlays.closePopover();
+  assert.equal(anchorFocused, true);
+});

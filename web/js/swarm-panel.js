@@ -1,6 +1,7 @@
 import {
   bareName, normalizeBoard, swarmWorkers, swarmCounts, swarmSummaryText, swarmPillLabel,
 } from './thread-helpers.js';
+import { focusReturnTarget } from './focus-return.js';
 
 const SWARM_STATE = { working: '稼働中', waiting: '待機', killed: '終了' };
 
@@ -204,8 +205,7 @@ export function createSwarmPanel({ state, api, ui, isMac, openThread, setRail, s
     const hadFocus = $('#swarm-panel').contains(document.activeElement);
     setRail(null);
     if (hadFocus) {
-      const target = returnFocus?.isConnected && !returnFocus.closest('[hidden]') ? returnFocus : $('#btn-swarm');
-      target.focus();
+      focusReturnTarget(returnFocus, $('#btn-swarm'));
     }
     returnFocus = null;
   }

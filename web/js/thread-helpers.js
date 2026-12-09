@@ -153,6 +153,7 @@ export function swarmPillLabel(counts, isMac) {
 
 /** Normalizes a GET /api/monitor payload into the four sections the monitor dialog renders. */
 export function normalizeMonitor(d) {
+  d = d || {};
   return {
     pending: Array.isArray(d.pending_requests) ? d.pending_requests : [],
     runs: Array.isArray(d.active_runs) ? d.active_runs : [],
@@ -165,7 +166,7 @@ export function normalizeMonitor(d) {
 export function limitsSummaryData(providers, now) {
   const parts = []; let exhausted = false;
   for (const p of providers || []) {
-    const live = p.windows.filter((w) => !limitIsReset(w, now));
+    const live = Array.isArray(p?.windows) ? p.windows.filter((w) => !limitIsReset(w, now)) : [];
     if (!live.length) continue;
     const tightest = live.reduce((lowest, w) => w.remaining < lowest.remaining ? w : lowest);
     const label = p.source === 'antigravity-cli' ? `${p.label} ${tightest.label}` : p.label;

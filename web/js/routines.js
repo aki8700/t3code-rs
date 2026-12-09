@@ -33,6 +33,7 @@ export function createRoutines({
   }
 
   function routineDialog() {
+    if (routineOpen) return;
     openModal('整備ルーティン', (body, close) => {
       routineOpen = true;
       routineBody = body;
@@ -93,13 +94,14 @@ export function createRoutines({
           type: 'button', class: 'btn xs', text: '完了にする',
           onclick: async () => {
             markButton.disabled = true;
+            const seq = routineSeq;
             try {
               const payload = { kind: item.kind };
               if (item.target) payload.target = item.target;
               if (item.report_id) payload.report = item.report_id;
               const next = await api('/api/routines/mark', { method: 'POST', json: payload });
               renderRoutinePill(next);
-              if (routineOpen && routineBody) renderRoutines(routineBody, next);
+              if (seq === routineSeq && routineOpen && routineBody) renderRoutines(routineBody, next);
               showToast(`${item.command} を完了として記録しました`, 'ok', 2200);
             } catch (error) {
               markButton.disabled = false;

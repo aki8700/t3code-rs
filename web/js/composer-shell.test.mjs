@@ -179,7 +179,7 @@ function makeHarness(overrides = {}) {
     themeMenu: () => {},
     setTheme: (id) => calls.setTheme.push(id),
     goHome: (id) => calls.goHome.push(id),
-    openThread: async (id) => { state.threadId = id; calls.openThread.push(id); },
+    openThread: overrides.openThread || (async (id) => { state.threadId = id; calls.openThread.push(id); }),
     loadThreads: async () => {},
     loadDetail: async (id) => { calls.loadDetail.push(id); },
     loadDetailSoon: () => { calls.loadDetailSoon++; },
@@ -363,4 +363,28 @@ test('send creates thread on home view and rolls back draft on message POST fail
   assert.equal(els.get('#prompt').value, 'Build feature X');
   assert.equal(state.optimistic.length, 0);
   assert.match(calls.toasts.at(-1).msg, /送信に失敗/);
+});
+
+test('send does not overwrite S.compose.sel if user switched threads while openThread was pending', async () => {
+  let resolveOpen;
+  const { shell, state, els } = makeHarness({
+    api: async (path) => {
+      if (path === '/api/threads') {
+        return { id: 't-new', project_id: 'p1', title: 'New', status: 'idle', model_selection: { provider: 'claude', model: 'sonnet' } };
+      }
+      return {};
+    },
+    openThread: () => new Promise((r) => { resolveOpen = r; }),
+  });
+
+  els.get('#prompt').value = 'New thread prompt';
+  const sendPromise = shell.send();
+  await new Promise((r) => setImmediate(r));
+
+  state.threadId = 't-other';
+  state.compose.sel = { provider: 'codex', model: 'gpt-5' };
+  resolveOpen();
+  await sendPromise;
+
+  assert.deepEqual(state.compose.sel, { provider: 'codex', model: 'gpt-5' });
 });
