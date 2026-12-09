@@ -1163,7 +1163,7 @@ if [ -f '{rollout}' ]; then input=1000; output=100; else input=400; output=40;
   printf '%s\n' '{{"type":"session_meta","payload":{{"id":"codex-cumulative-1"}}}}' > '{rollout}'; fi
 printf '{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":%s,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":%s,"reasoning_output_tokens":0,"total_tokens":0}}}}}}}}\n' "$input" "$output" >> '{rollout}'
 printf '%s\n' '{{"type":"thread.started","thread_id":"codex-cumulative-1"}}'
-printf '{{"type":"turn.completed","usage":{{"input_tokens":%s,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":%s,"reasoning_output_tokens":0}}}}\n' "$input" "$output"
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":%s,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":%s,"reasoning_output_tokens":0}}}}\n' "$input" "$output"
 "#,
             rollout = rollout.display()
         ),
@@ -1247,12 +1247,17 @@ async fn gemini_app_workers_queue_and_report_full_thread_answers() {
     let mut completed = std::collections::HashSet::new();
     tokio::time::timeout(Duration::from_secs(110), async {
         while completed.len() < ids.len() {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("event stream closed: {err}"),
+            };
             if let WsServerMessage::RunStatusChanged {
                 thread_id,
                 status,
                 error,
                 ..
-            } = events.recv().await.unwrap()
+            } = event
                 && ids.contains(&thread_id)
                 && status != RunStatus::Queued
             {
@@ -1294,12 +1299,17 @@ async fn gemini_app_workers_queue_and_report_full_thread_answers() {
     .await;
     tokio::time::timeout(Duration::from_secs(65), async {
         loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("event stream closed: {err}"),
+            };
             if let WsServerMessage::RunStatusChanged {
                 thread_id,
                 status,
                 error,
                 ..
-            } = events.recv().await.unwrap()
+            } = event
                 && thread_id == ids[1]
                 && status != RunStatus::Queued
             {
