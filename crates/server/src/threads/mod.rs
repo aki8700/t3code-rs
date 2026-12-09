@@ -86,8 +86,12 @@ impl RunCoordinator {
             store.set_thread_pinned(id, pinned).await?;
         }
         if patch.mcp_tool_profile.is_some() || patch.computer_use_enabled.is_some() {
-            self.set_thread_mcp_settings(id, patch.mcp_tool_profile, patch.computer_use_enabled)
-                .await?;
+            self.set_thread_mcp_settings_locked(
+                id,
+                patch.mcp_tool_profile,
+                patch.computer_use_enabled,
+            )
+            .await?;
         }
         store.get_thread(id).await
     }
@@ -97,6 +101,17 @@ impl RunCoordinator {
     }
 
     pub(crate) async fn set_thread_mcp_settings(
+        &self,
+        id: Uuid,
+        profile: Option<McpToolProfile>,
+        computer_use_enabled: Option<bool>,
+    ) -> CoreResult<()> {
+        let _guard = self.lock_thread(id).await;
+        self.set_thread_mcp_settings_locked(id, profile, computer_use_enabled)
+            .await
+    }
+
+    async fn set_thread_mcp_settings_locked(
         &self,
         id: Uuid,
         profile: Option<McpToolProfile>,

@@ -442,17 +442,22 @@ fn remaining_time(deadline: Instant) -> Option<Duration> {
 }
 
 fn probe_localhost(check_ipv6: bool, deadline: Instant) -> io::Result<bool> {
-    let ipv4 = probe(
-        IPV4_ADDRESS,
-        deadline.saturating_duration_since(Instant::now()),
-    )?;
+    probe_localhost_addrs(IPV4_ADDRESS, check_ipv6.then_some(IPV6_ADDRESS), deadline)
+}
+
+fn probe_localhost_addrs(
+    ipv4: SocketAddr,
+    ipv6: Option<SocketAddr>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    if probe(ipv4, deadline.saturating_duration_since(Instant::now()))? {
+        return Ok(true);
+    }
     // WebKit can use either loopback address for localhost.
-    let ipv6 = check_ipv6
-        && probe(
-            IPV6_ADDRESS,
-            deadline.saturating_duration_since(Instant::now()),
-        )?;
-    Ok(ipv4 || ipv6)
+    if let Some(ipv6) = ipv6 {
+        return probe(ipv6, deadline.saturating_duration_since(Instant::now()));
+    }
+    Ok(false)
 }
 
 // A refused connection allows us to start a daemon. A response from an
@@ -863,5 +868,50 @@ mod tests {
             "normal drop must not trigger auto-restart"
         );
         Ok(())
+    }
+
+    #[test]
+    fn probe_localhost_returns_true_without_probing_second_addr_when_first_succeeds() {
+        let valid = r#"{"ok":true,"version":"0.1.0","telemetry_enabled":false}"#;
+        let primary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let primary_addr = primary.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = primary.accept().unwrap();
+            let mut request = BufReader::new(&stream);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            while line != "\r\n" && !line.is_empty() {
+                line.clear();
+                request.read_line(&mut line).unwrap();
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{valid}",
+                valid.len()
+            );
+        });
+
+        let secondary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let secondary_addr = secondary.local_addr().unwrap();
+        let secondary_probed = Arc::new(AtomicUsize::new(0));
+        let secondary_probed_clone = Arc::clone(&secondary_probed);
+        let _secondary_guard = thread::spawn(move || {
+            if let Ok((mut stream, _)) = secondary.accept() {
+                secondary_probed_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n"
+                );
+            }
+        });
+
+        let result = probe_localhost_addrs(
+            primary_addr,
+            Some(secondary_addr),
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(matches!(result, Ok(true)), "got: {result:?}");
+        assert_eq!(secondary_probed.load(Ordering::SeqCst), 0);
+        server.join().unwrap();
     }
 }
