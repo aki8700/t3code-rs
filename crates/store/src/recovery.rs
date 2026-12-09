@@ -208,6 +208,18 @@ impl SqliteStore {
             "UPDATE swarm_members SET state = 'waiting' WHERE role = 'worker' AND state = 'working'",
             [],
         ).map_err(storage_error)?;
+            transaction
+                .execute(
+                    "UPDATE run_orphan_processes SET cleanup_pending = 1
+                     WHERE cleanup_pending = 0
+                       AND EXISTS (
+                           SELECT 1 FROM runs
+                           WHERE runs.id = run_orphan_processes.run_id
+                             AND runs.completed_at IS NOT NULL
+                       )",
+                    [],
+                )
+                .map_err(storage_error)?;
             recovered.orphan_processes = query_all(
                 transaction,
                 "SELECT run_id, process_group_id, start_time FROM run_orphan_processes

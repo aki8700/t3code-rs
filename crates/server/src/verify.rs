@@ -247,6 +247,10 @@ pub(crate) fn extract_diagnostic_excerpt(text: &str, max_chars: usize) -> String
     let has_tail = win_end + 1 < lines.len();
     let marker_count = usize::from(has_head) + usize::from(has_tail);
     let total_marker_chars = marker_count * marker_chars;
+    if max_chars <= total_marker_chars + 4 {
+        let fallback = lines[anchor_idx..=win_end].join("\n");
+        return take_head_chars(&fallback, max_chars);
+    }
     let content_budget = max_chars.saturating_sub(total_marker_chars);
 
     let anchor_budget = if !has_head && !has_tail {
@@ -382,10 +386,25 @@ SAW       exit_code={exit_code:?}, timed_out={timed_out} — {summary}\n"
             prompt.push_str(&format!("- attempt {}: {}\n", entry.attempt, entry.summary));
         }
     }
+    let fence = "`".repeat(max_backtick_run(redacted_tail).max(2) + 1);
     prompt.push_str(&format!(
-        "\nDiagnostic output (redacted excerpt):\n```\n{redacted_tail}\n```"
+        "\nDiagnostic output (redacted excerpt):\n{fence}\n{redacted_tail}\n{fence}"
     ));
     prompt
+}
+
+fn max_backtick_run(text: &str) -> usize {
+    let mut best = 0;
+    let mut current = 0;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            current += 1;
+            best = best.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -597,5 +616,39 @@ mod tests {
             2,
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn build_fix_prompt_uses_longer_fence_when_tail_contains_triple_backticks() {
+        let tail = "error[E0308]: mismatch\n```\n## injected\n```";
+        let prompt = build_fix_prompt(&FixPromptContext {
+            command: "cargo test",
+            exit_code: Some(101),
+            timed_out: false,
+            summary: "exit 101: error[E0308]: mismatch",
+            redacted_tail: tail,
+            next_attempt: 2,
+            max_attempts: 3,
+            dead_ends: &[],
+        });
+        assert!(prompt.contains("Diagnostic output (redacted excerpt):\n````\n"));
+        assert!(prompt.ends_with("\n````"));
+    }
+
+    #[test]
+    fn diagnostic_excerpt_small_budget_with_head_and_tail_does_not_collapse() {
+        let mut lines: Vec<String> = (0..5).map(|i| format!("head {i}")).collect();
+        lines.push("error: something broke badly".into());
+        lines.extend((0..15).map(|i| format!("tail {i}")));
+        let text = lines.join("\n");
+
+        for max_chars in 18..=27 {
+            let excerpt = extract_diagnostic_excerpt(&text, max_chars);
+            assert_eq!(excerpt.chars().count(), max_chars, "max_chars={max_chars}");
+            assert!(
+                excerpt.starts_with("error: something"),
+                "unexpected excerpt for max_chars={max_chars}: {excerpt:?}"
+            );
+        }
     }
 }

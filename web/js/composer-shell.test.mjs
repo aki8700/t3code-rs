@@ -388,3 +388,59 @@ test('send does not overwrite S.compose.sel if user switched threads while openT
 
   assert.deepEqual(state.compose.sel, { provider: 'codex', model: 'gpt-5' });
 });
+
+test('send guards against duplicate submissions while shell or slash commands are in flight', async () => {
+  let resolveShell;
+  let resolveSlash;
+  const apiCalls = [];
+  const { shell, els } = makeHarness({
+    state: {
+      threadId: 't1',
+      detail: { thread: { id: 't1', project_id: 'p1', title: 'Test', status: 'idle', model_selection: { provider: 'codex', model: 'gpt-5' } } },
+    },
+    api: (path) => {
+      apiCalls.push(path);
+      if (path === '/api/threads/t1/exec/stream') {
+        return new Promise((r) => { resolveShell = () => r({ exec_id: 'ex-2', command: 'pwd', cwd: '/tmp' }); });
+      }
+      if (path === '/api/threads/t1/compact') {
+        return new Promise((r) => { resolveSlash = () => r({}); });
+      }
+      return Promise.resolve({});
+    },
+  });
+
+  els.get('#prompt').value = '!pwd';
+  const p1 = shell.send();
+  const p2 = shell.send();
+  assert.equal(apiCalls.filter((x) => x === '/api/threads/t1/exec/stream').length, 1);
+  resolveShell();
+  await Promise.all([p1, p2]);
+
+  els.get('#prompt').value = '/compact';
+  const s1 = shell.send();
+  const s2 = shell.send();
+  assert.equal(apiCalls.filter((x) => x === '/api/threads/t1/compact').length, 1);
+  resolveSlash();
+  await Promise.all([s1, s2]);
+});
+
+test('shellAppendChunk preserves output and reattaches detached live shell card for active thread', async () => {
+  const { shell, els } = makeHarness({
+    state: {
+      threadId: 't1',
+      detail: { thread: { id: 't1', project_id: 'p1', title: 'Test', status: 'idle', model_selection: { provider: 'claude', model: 'sonnet' } } },
+    },
+    api: async () => ({ exec_id: 'ex-reattach', command: 'echo hi', cwd: '/tmp/alpha' }),
+  });
+
+  await shell.runShellCommand('echo hi');
+  const live = els.get('#live');
+  const card = live.insertedBefore;
+  live.insertedBefore = null;
+  card.isConnected = false;
+
+  shell.shellAppendChunk('ex-reattach', 'stdout', 'still streaming\n');
+  assert.equal(live.insertedBefore, card);
+  assert.equal(card.children[2].children[0].textContent, 'still streaming\n');
+});

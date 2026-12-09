@@ -96,7 +96,7 @@ impl RunCoordinator {
         store.get_thread(id).await
     }
 
-    pub(crate) async fn thread_mcp_settings(&self, id: Uuid) -> (McpToolProfile, bool) {
+    pub(crate) async fn thread_mcp_settings(&self, id: Uuid) -> CoreResult<(McpToolProfile, bool)> {
         self.0.store.thread_mcp_settings(id).await
     }
 
@@ -117,7 +117,7 @@ impl RunCoordinator {
         profile: Option<McpToolProfile>,
         computer_use_enabled: Option<bool>,
     ) -> CoreResult<()> {
-        let (current_profile, current_cua) = self.thread_mcp_settings(id).await;
+        let (current_profile, current_cua) = self.thread_mcp_settings(id).await?;
         let next_profile = profile.unwrap_or(current_profile);
         let next_cua = computer_use_enabled.unwrap_or(current_cua);
         self.0

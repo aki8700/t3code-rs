@@ -7,6 +7,7 @@ import { createApiClient, ApiError } from './api-client.js';
 import { createOverlays } from './ui-overlays.js';
 import { createSidebarView } from './sidebar-view.js';
 import { focusReturnTarget } from './focus-return.js';
+import { kindLetter } from './util.js';
 
 const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -148,4 +149,25 @@ test('mobile nav state contract: narrow viewport toggles drawer and scrim withou
   els.get('#scrim').onclick();
   assert.equal(els.get('#app').dataset.drawer, 'closed');
   assert.equal(els.get('#scrim').hidden, true);
+});
+
+test('kindLetter classifies git porcelain two-char codes, leading spaces, and words accurately', () => {
+  assert.equal(kindLetter(' D'), 'D');
+  assert.equal(kindLetter('MD'), 'D');
+  assert.equal(kindLetter('AD'), 'D');
+  assert.equal(kindLetter('D '), 'D');
+  assert.equal(kindLetter(' A'), 'A');
+  assert.equal(kindLetter('AM'), 'A');
+  assert.equal(kindLetter('??'), 'A');
+  assert.equal(kindLetter(' C'), 'A');
+  assert.equal(kindLetter('CM'), 'A');
+  assert.equal(kindLetter(' R'), 'R');
+  assert.equal(kindLetter('RM'), 'R');
+  assert.equal(kindLetter(' M'), 'M');
+  assert.equal(kindLetter('MM'), 'M');
+  assert.equal(kindLetter('deleted'), 'D');
+  assert.equal(kindLetter('added'), 'A');
+  assert.equal(kindLetter('renamed'), 'R');
+  assert.equal(kindLetter('copied'), 'A');
+  assert.equal(kindLetter('modified'), 'M');
 });

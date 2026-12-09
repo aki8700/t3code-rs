@@ -126,7 +126,7 @@ async fn thread_detail(
     let context = build_thread_context(&state, &thread, &runs, &breakdown).await;
     let live = state.coordinator.live_stream(id).await;
     let effective_profile = state.coordinator.tool_profile(id).await;
-    let (_, computer_use_enabled) = state.coordinator.thread_mcp_settings(id).await;
+    let (_, computer_use_enabled) = state.coordinator.thread_mcp_settings(id).await?;
     let queue_items: Vec<Value> = queue
         .into_iter()
         .map(|run| {

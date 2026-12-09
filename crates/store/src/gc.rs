@@ -195,6 +195,13 @@ pub(super) fn open_gc_read_only(path: &Path, idle: bool) -> CoreResult<Connectio
         Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
         Err(error) => return Err(storage_error(error)),
     };
+    let mut shm = path.as_os_str().to_owned();
+    shm.push("-shm");
+    let has_shm = match fs::metadata(shm) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(storage_error(error)),
+    };
     let mut uri = String::from("file:");
     for &byte in path.as_os_str().as_encoded_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._".contains(&byte) {
@@ -204,17 +211,42 @@ pub(super) fn open_gc_read_only(path: &Path, idle: bool) -> CoreResult<Connectio
         }
     }
     // Immutable opening avoids creating sidecars on a clean, idle WAL database.
-    // An active or uncheckpointed database needs its WAL and existing read-only index.
+    // An active database with an existing -shm uses readonly_shm=1 so dry-run does
+    // not mutate the shared-memory index; an idle uncheckpointed WAL without -shm
+    // opens read-only so SQLite can still read the WAL frames.
     uri.push_str(if idle && wal_bytes == 0 {
         "?immutable=1"
-    } else {
+    } else if !idle || has_shm {
         "?readonly_shm=1"
+    } else {
+        "?mode=ro"
     });
-    Connection::open_with_flags(
+    let connection = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
-    .map_err(storage_error)
+    .map_err(|error| {
+        if wal_bytes > 0 {
+            storage_error(format!(
+                "cannot open database read-only with uncheckpointed WAL: {error}"
+            ))
+        } else {
+            storage_error(error)
+        }
+    })?;
+    if wal_bytes > 0 {
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(storage_error)?;
+        connection
+            .query_row("PRAGMA schema_version", [], |_| Ok(()))
+            .map_err(|error| {
+                storage_error(format!(
+                    "cannot open database read-only with uncheckpointed WAL: {error}"
+                ))
+            })?;
+    }
+    Ok(connection)
 }
 
 fn database_file_bytes(connection: &Connection) -> CoreResult<u64> {

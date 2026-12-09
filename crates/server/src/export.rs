@@ -159,7 +159,8 @@ fn render_reasoning(out: &mut String, item: &TurnItem, ts: &str) {
     let _ = writeln!(out, "<details>");
     let _ = writeln!(out, "<summary>Reasoning ({ts})</summary>\n");
     if !body.is_empty() {
-        let _ = writeln!(out, "{}\n", redact_credentials(body));
+        let redacted = escape_details_close_tags(&redact_credentials(body));
+        let _ = writeln!(out, "{redacted}\n");
     }
     let _ = writeln!(out, "</details>");
 }
@@ -467,13 +468,42 @@ fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn escape_details_close_tags(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("</details") {
+        return text.to_owned();
+    }
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("</details") {
+        let pos = cursor + rel;
+        let after = pos + "</details".len();
+        let is_tag = matches!(
+            lower_bytes.get(after).copied(),
+            Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+        );
+        if is_tag {
+            out.push_str(&text[cursor..pos]);
+            out.push_str("&lt;");
+            cursor = pos + 1;
+        } else {
+            out.push_str(&text[cursor..after]);
+            cursor = after;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 fn inline_code(text: &str) -> String {
-    let max_run = max_backtick_run(text);
+    let sanitized = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    let max_run = max_backtick_run(&sanitized);
     let ticks = "`".repeat(max_run + 1);
-    if text.starts_with('`') || text.ends_with('`') {
-        format!("{ticks} {text} {ticks}")
+    if sanitized.starts_with('`') || sanitized.ends_with('`') {
+        format!("{ticks} {sanitized} {ticks}")
     } else {
-        format!("{ticks}{text}{ticks}")
+        format!("{ticks}{sanitized}{ticks}")
     }
 }
 
@@ -939,5 +969,33 @@ mod tests {
             assert!(!md.contains(leaked), "leaked secret: {leaked}");
         }
         assert!(md.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn reasoning_escapes_closing_details_tags_case_insensitively() {
+        let thread = sample_thread("Details Escape");
+        let items = vec![sample_item(
+            1,
+            TurnItemKind::Reasoning,
+            None,
+            json!({"text": "before\n</details>\n</DETAILS >\nafter"}),
+        )];
+
+        let md = render_thread_markdown(&thread, &[], &items);
+        assert_eq!(md.matches("</details>").count(), 1);
+        assert!(md.contains("&lt;/details>"));
+        assert!(md.contains("&lt;/DETAILS >"));
+    }
+
+    #[test]
+    fn inline_code_normalizes_newlines_to_prevent_span_breakout() {
+        assert_eq!(
+            inline_code("feat/x\n\n## Forged\r\nline"),
+            "`feat/x  ## Forged line`"
+        );
+        let mut thread = sample_thread("Inline Breakout");
+        thread.branch = Some("feat/x\n\n## Forged".into());
+        let md = render_thread_markdown(&thread, &[], &[]);
+        assert!(md.contains("- **Branch**: `feat/x  ## Forged`\n"));
     }
 }
