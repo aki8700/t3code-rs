@@ -195,6 +195,13 @@ pub(super) fn open_gc_read_only(path: &Path, idle: bool) -> CoreResult<Connectio
         Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
         Err(error) => return Err(storage_error(error)),
     };
+    let mut shm = path.as_os_str().to_owned();
+    shm.push("-shm");
+    let has_shm = match fs::metadata(shm) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(storage_error(error)),
+    };
     let mut uri = String::from("file:");
     for &byte in path.as_os_str().as_encoded_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._".contains(&byte) {
@@ -204,9 +211,13 @@ pub(super) fn open_gc_read_only(path: &Path, idle: bool) -> CoreResult<Connectio
         }
     }
     // Immutable opening avoids creating sidecars on a clean, idle WAL database.
-    // An active or uncheckpointed database opens read-only so SQLite can read the WAL.
+    // An active database with an existing -shm uses readonly_shm=1 so dry-run does
+    // not mutate the shared-memory index; an idle uncheckpointed WAL without -shm
+    // opens read-only so SQLite can still read the WAL frames.
     uri.push_str(if idle && wal_bytes == 0 {
         "?immutable=1"
+    } else if !idle || has_shm {
+        "?readonly_shm=1"
     } else {
         "?mode=ro"
     });
