@@ -34,7 +34,15 @@ def decoded(value):
 def parse_time(value):
     if not value:
         return None
-    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def format_utc_iso(value):
+    parsed = parse_time(value)
+    return parsed.isoformat() if parsed is not None else None
 
 
 def percentile(values, p):
@@ -135,9 +143,9 @@ def load_rows(db, since=None, until=None):
           LEFT JOIN swarm_members m ON m.thread_id=t.id"""
         conditions, params = [], []
         if since:
-            conditions.append("r.started_at >= ?"); params.append(since)
+            conditions.append("r.started_at >= ?"); params.append(format_utc_iso(since))
         if until:
-            conditions.append("r.started_at < ?"); params.append(until)
+            conditions.append("r.started_at < ?"); params.append(format_utc_iso(until))
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
         return [dict(row) for row in conn.execute(query, params)]

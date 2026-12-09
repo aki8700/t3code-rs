@@ -143,7 +143,7 @@ impl<A: CliAdapter> ProviderDriver for CliDriver<A> {
             .mcp_injection
             .as_ref()
             .map(|spec| spec.tool_profile)
-            .unwrap_or_default();
+            .unwrap_or(req.tool_profile);
         process::run_turn_with_profile(
             &self.active,
             req.run_id,

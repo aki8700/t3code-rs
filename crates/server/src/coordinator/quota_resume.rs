@@ -8,7 +8,11 @@ const RESUME: &str = "[system] 利用枠が戻ったので再開します。";
 pub(super) type Timers = StdMutex<HashMap<Uuid, (Uuid, oneshot::Sender<()>)>>;
 
 pub(super) fn deadline(message: &str, ended: DateTime<Utc>) -> DateTime<Utc> {
-    message_deadline(message, ended.with_timezone(&Local)).unwrap_or(ended + Duration::minutes(30))
+    message_deadline_utc(message, ended).unwrap_or(ended + Duration::minutes(30))
+}
+
+pub(super) fn message_deadline_utc(message: &str, ended: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    message_deadline(message, ended.with_timezone(&Local))
 }
 
 fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<DateTime<Utc>> {
@@ -29,6 +33,9 @@ fn message_deadline<T: TimeZone>(message: &str, ended: DateTime<T>) -> Option<Da
         loop {
             rest = rest.trim_start();
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                break;
+            }
             let Some(unit) = rest.as_bytes().get(digits) else {
                 break;
             };
@@ -706,6 +713,8 @@ mod tests {
             ("try again at 1:35 PM.", "2026-11-28T04:35:00Z"),
             ("try again at 12:15 AM.", "2026-11-28T15:15:00Z"),
             ("Resets in 4h23m", "2026-11-28T08:24:00Z"),
+            ("Resets in 4h23m so please wait", "2026-11-28T08:24:00Z"),
+            ("Resets in 10m maximum here", "2026-11-28T04:11:00Z"),
             (
                 "usage limit (reset_at: 2026-11-29T06:00:00Z)",
                 "2026-11-29T06:00:00Z",

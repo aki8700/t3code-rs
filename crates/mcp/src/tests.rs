@@ -913,3 +913,101 @@ fn default_routing_hints_cover_all_core_roles_and_roundtrip() {
     let decoded: Capabilities = serde_json::from_value(val).unwrap();
     assert!(decoded.routing_hints.is_empty());
 }
+
+#[tokio::test]
+async fn scoped_permissions_guard_task_cancel_swarm_add_worker_and_pause_all() {
+    let project = Uuid::new_v4();
+    let high_priv = make_thread(project, RuntimeMode::FullAccess, InteractionMode::Default);
+    let mut clamped_caller = high_priv.clone();
+    clamped_caller.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let plan_caller = make_thread(project, RuntimeMode::FullAccess, InteractionMode::Plan);
+
+    let server = McpServer::new(StubBackend::new(
+        vec![high_priv.clone(), plan_caller.clone()],
+        false,
+    ));
+
+    // task_cancel must reject higher-privilege targets.
+    let cancel_req = rpc_call("task_cancel", json!({"task_id": high_priv.id}));
+    let cancel_res = server
+        .handle_scoped_bytes(cancel_req.to_string().as_bytes(), &clamped_caller)
+        .await
+        .unwrap();
+    assert_eq!(cancel_res["result"]["isError"], true);
+    assert!(
+        cancel_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds the caller thread's permissions")
+    );
+
+    // swarm_add_worker rejects Plan + Worktree.
+    let plan_worktree_req = rpc_call(
+        "swarm_add_worker",
+        json!({
+            "thread_id": plan_caller.id,
+            "name": "w1",
+            "brief": "check",
+            "isolation": "worktree"
+        }),
+    );
+    let plan_worktree_res = server
+        .handle_scoped_bytes(plan_worktree_req.to_string().as_bytes(), &plan_caller)
+        .await
+        .unwrap();
+    assert_eq!(plan_worktree_res["result"]["isError"], true);
+    assert!(
+        plan_worktree_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("plan thread cannot delegate to a worktree")
+    );
+
+    // swarm_add_worker rejects when the stored thread exceeds clamped caller permissions.
+    let clamped_swarm_req = rpc_call(
+        "swarm_add_worker",
+        json!({
+            "thread_id": clamped_caller.id,
+            "name": "w2",
+            "brief": "check",
+            "isolation": "shared"
+        }),
+    );
+    let clamped_swarm_res = server
+        .handle_scoped_bytes(clamped_swarm_req.to_string().as_bytes(), &clamped_caller)
+        .await
+        .unwrap();
+    assert_eq!(clamped_swarm_res["result"]["isError"], true);
+    assert!(
+        clamped_swarm_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds the caller thread's permissions")
+    );
+
+    // pause_all rejects low-privilege or Plan InternalMcp callers.
+    let pause_req = rpc_call("pause_all", json!({"paused": true}));
+    for caller in [&clamped_caller, &plan_caller] {
+        let pause_res = server
+            .handle_scoped_bytes(pause_req.to_string().as_bytes(), caller)
+            .await
+            .unwrap();
+        assert_eq!(pause_res["result"]["isError"], true);
+        assert!(
+            pause_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("pause_all requires full access")
+        );
+    }
+}
+
+#[tokio::test]
+async fn jsonrpc_batch_exceeding_limit_is_rejected() {
+    let server = McpServer::new(StubBackend::new(vec![], false));
+    let batch: Vec<Value> = (0..=MAX_JSONRPC_BATCH_LEN)
+        .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+        .collect();
+    let res = server.handle(Value::Array(batch), None).await.unwrap();
+    assert_eq!(res["error"]["code"], -32600);
+}

@@ -117,6 +117,7 @@ impl RunCoordinator {
         let supports_mcp = driver.supports_mcp()
             || (selection.provider == ProviderId::Antigravity && settings.antigravity_mcp_enabled);
         let enable_mcp = should_inject_mcp(supports_mcp, harness_kind, is_swarm);
+        let tool_profile = t3_mcp::OrchestratorBackend::tool_profile(self, thread.id).await;
         let (mcp_token, mcp_injection) = if enable_mcp {
             let token = self.0.tokens.register(ActiveMcpToken {
                 thread_id: thread.id,
@@ -128,8 +129,7 @@ impl RunCoordinator {
             injection.thread_id = thread.id;
             injection.internal_token = token.token.clone();
             let (_, thread_computer_use) = self.thread_mcp_settings(thread.id).await;
-            injection.tool_profile =
-                t3_mcp::OrchestratorBackend::tool_profile(self, thread.id).await;
+            injection.tool_profile = tool_profile;
             injection.computer_use_enabled = self.0.cfg.computer_use_enabled && thread_computer_use;
             (Some(token), Some(injection))
         } else {
@@ -207,6 +207,7 @@ impl RunCoordinator {
             resume_session_id: resume_session_id.clone(),
             attachments,
             mcp_injection,
+            tool_profile,
             harness_kind,
         };
         let run = store

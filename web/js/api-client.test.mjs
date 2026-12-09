@@ -45,3 +45,40 @@ test('attachmentBlobUrl caches and evicts oldest entries past blobCacheMax', asy
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(revoked, ['blob:1']);
 });
+
+test('failed stale attachmentBlobUrl does not evict a newer cached Blob URL', async () => {
+  let rejectFirst;
+  let calls = 0;
+  const revoked = [];
+  const client = createApiClient({
+    getToken: () => '',
+    fetchImpl: () => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((_, reject) => { rejectFirst = reject; });
+      }
+      return Promise.resolve({ ok: true, blob: async () => ({ size: 1 }) });
+    },
+    createObjectURL: () => `blob:${calls}`,
+    revokeObjectURL: (u) => revoked.push(u),
+  });
+
+  const p1 = client.attachmentBlobUrl('a');
+  client.releaseBlob('a');
+  const p2 = client.attachmentBlobUrl('a');
+  const url2 = await p2;
+  assert.equal(url2, 'blob:2');
+
+  rejectFirst(new Error('network error'));
+  await assert.rejects(() => p1, /network error/);
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Newer cached promise must remain in cache and be revocable without leaking
+  const url2Again = await client.attachmentBlobUrl('a');
+  assert.equal(url2Again, 'blob:2');
+  assert.equal(calls, 2);
+
+  client.releaseBlob('a');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(revoked, ['blob:2']);
+});

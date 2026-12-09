@@ -85,31 +85,38 @@ impl Drop for InFlightLimitsGuard<'_> {
         if self.settled {
             return;
         }
-        let mut guard = self
+        let mut state = self
             .cache
-            .inflight
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
+        if state
+            .inflight
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
         {
-            *guard = None;
+            state.inflight = None;
         }
-        drop(guard);
+        drop(state);
         self.flight.finish(Err("limits fetch cancelled".into()));
     }
 }
 
 enum LimitsRole {
-    Leader(Arc<InFlightLimits>),
+    Leader(Arc<InFlightLimits>, u64),
     Follower(Arc<InFlightLimits>),
 }
 
 #[derive(Default)]
+struct LimitsCacheState {
+    generation: u64,
+    cached: Option<CachedLimits>,
+    inflight: Option<Arc<InFlightLimits>>,
+}
+
+#[derive(Default)]
 pub(crate) struct UsageLimitsCache {
-    cached: StdMutex<Option<CachedLimits>>,
-    inflight: StdMutex<Option<Arc<InFlightLimits>>>,
+    state: StdMutex<LimitsCacheState>,
     /// Serializes Codex reset credit redemption and reuses the pending idempotency key on timeout.
     codex_reset_key: AsyncMutex<Option<String>>,
     runtime: StdMutex<HashMap<ProviderId, RuntimeRateLimit>>,
@@ -156,9 +163,10 @@ impl UsageLimitsCache {
             Ok(response) => response,
             Err(_) => {
                 let fallback = self
-                    .cached
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .cached
                     .as_ref()
                     .map(|cached| cached.response.clone())
                     .unwrap_or_else(|| UsageLimitsResponse {
@@ -168,6 +176,16 @@ impl UsageLimitsCache {
                 self.overlay_runtime(fallback)
             }
         }
+    }
+
+    pub(super) fn invalidate_cache(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.cached = None;
+        state.inflight = None;
     }
 
     pub(super) async fn fetch_with<F, Fut>(
@@ -180,27 +198,23 @@ impl UsageLimitsCache {
         Fut: Future<Output = Result<UsageLimitsResponse, CoreError>>,
     {
         let role = {
-            if !refresh {
-                let cached = self
-                    .cached
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(entry) = cached.as_ref()
-                    && entry.stamp.elapsed() < LIMITS_CACHE_TTL
-                {
-                    return Ok(self.overlay_runtime(entry.response.clone()));
-                }
-            }
-            let mut inflight = self
-                .inflight
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = inflight.as_ref() {
+            if !refresh
+                && let Some(entry) = state.cached.as_ref()
+                && entry.stamp.elapsed() < LIMITS_CACHE_TTL
+            {
+                return Ok(self.overlay_runtime(entry.response.clone()));
+            }
+            if let Some(existing) = state.inflight.as_ref() {
                 LimitsRole::Follower(Arc::clone(existing))
             } else {
                 let flight = Arc::new(InFlightLimits::new());
-                *inflight = Some(Arc::clone(&flight));
-                LimitsRole::Leader(flight)
+                let generation = state.generation;
+                state.inflight = Some(Arc::clone(&flight));
+                LimitsRole::Leader(flight, generation)
             }
         };
 
@@ -209,7 +223,7 @@ impl UsageLimitsCache {
                 let response = flight.wait().await.map_err(CoreError::Provider)?;
                 Ok(self.overlay_runtime(response))
             }
-            LimitsRole::Leader(flight) => {
+            LimitsRole::Leader(flight, generation) => {
                 let mut guard = InFlightLimitsGuard {
                     cache: self,
                     flight: Arc::clone(&flight),
@@ -218,25 +232,22 @@ impl UsageLimitsCache {
                 match probe().await {
                     Ok(response) => {
                         {
-                            let mut cached = self
-                                .cached
+                            let mut state = self
+                                .state
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            *cached = Some(CachedLimits {
-                                stamp: Instant::now(),
-                                response: response.clone(),
-                            });
-                        }
-                        {
-                            let mut inflight = self
+                            if state.generation == generation {
+                                state.cached = Some(CachedLimits {
+                                    stamp: Instant::now(),
+                                    response: response.clone(),
+                                });
+                            }
+                            if state
                                 .inflight
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if inflight
                                 .as_ref()
                                 .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
                             {
-                                *inflight = None;
+                                state.inflight = None;
                             }
                         }
                         flight.finish(Ok(response.clone()));
@@ -245,15 +256,16 @@ impl UsageLimitsCache {
                     }
                     Err(err) => {
                         {
-                            let mut inflight = self
-                                .inflight
+                            let mut state = self
+                                .state
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if inflight
+                            if state
+                                .inflight
                                 .as_ref()
                                 .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
                             {
-                                *inflight = None;
+                                state.inflight = None;
                             }
                         }
                         flight.finish(Err(err.to_string()));
@@ -302,6 +314,7 @@ impl UsageLimitsCache {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             map.remove(&ProviderId::Codex);
         }
+        self.invalidate_cache();
         let limits = self.fetch(config, home, true).await;
         let message = match outcome.as_str() {
             "reset" => "リセットを適用しました。上限枠が回復しました。",

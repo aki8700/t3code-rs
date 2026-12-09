@@ -136,11 +136,17 @@ pub(crate) struct MarkRoutineRequest {
 #[derive(Debug, Clone)]
 struct DiscoveredSkill {
     key: String,
+    legacy_key: String,
     repo_name: String,
     repo_path: PathBuf,
     project_id: Option<Uuid>,
     skill_name: String,
     skill_rel: String,
+}
+
+fn repo_path_id(repo_path: &Path) -> String {
+    let hex = blake3::hash(repo_path.to_string_lossy().as_bytes()).to_hex();
+    hex[..8].to_owned()
 }
 
 pub(crate) async fn evaluate_routines(
@@ -202,7 +208,7 @@ pub(crate) async fn mark_routine(
             for skill in skills {
                 let matched = match target_filter {
                     None => true,
-                    Some(t) => skill.key == t || skill.repo_name == t,
+                    Some(t) => skill.key == t || skill.legacy_key == t || skill.repo_name == t,
                 };
                 if matched {
                     let head = git_out(&skill.repo_path, &["rev-parse", "HEAD"]);
@@ -439,7 +445,9 @@ fn eval_skill_drift(
     let head = git_out(&skill.repo_path, &["rev-parse", "HEAD"]);
     let head_short =
         git_out(&skill.repo_path, &["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "?".into());
-    let saved = marks.get(&skill.key);
+    let saved = marks
+        .get(&skill.key)
+        .or_else(|| marks.get(&skill.legacy_key));
 
     let mut base = saved.and_then(|m| m.commit.clone()).filter(|c| {
         git_out(
@@ -594,8 +602,10 @@ fn discover_project_skills(projects: &[Project]) -> (Vec<DiscoveredSkill>, Vec<D
                     .unwrap_or(&skill_dir)
                     .to_string_lossy()
                     .into_owned();
+                let repo_id = repo_path_id(&repo_path);
                 let entry = DiscoveredSkill {
-                    key: format!("{repo_name}/{skill_name}"),
+                    key: format!("{repo_name}@{repo_id}/{root_name}/{skill_name}"),
+                    legacy_key: format!("{repo_name}/{skill_name}"),
                     repo_name: repo_name.clone(),
                     repo_path: repo_path.clone(),
                     project_id,
@@ -935,5 +945,101 @@ mod tests {
         assert!(reloaded.snapshot().reflect_last_at.is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn same_named_repos_and_skill_roots_do_not_collide_on_mark() {
+        let base = std::env::temp_dir().join(format!("t3-routines-collide-{}", Uuid::new_v4()));
+        let repo_a = base.join("org-a").join("app");
+        let repo_b = base.join("org-b").join("app");
+
+        for repo in [&repo_a, &repo_b] {
+            init_git_repo(repo);
+            fs::create_dir_all(repo.join(".agents/skills/verify-app")).unwrap();
+            fs::write(
+                repo.join(".agents/skills/verify-app/SKILL.md"),
+                "---\nname: verify-app\n---\n# verify\n",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(repo_a.join(".claude/skills/verify-app")).unwrap();
+        fs::write(
+            repo_a.join(".claude/skills/verify-app/SKILL.md"),
+            "---\nname: verify-app\n---\n# verify claude\n",
+        )
+        .unwrap();
+
+        for repo in [&repo_a, &repo_b] {
+            fs::write(repo.join("src.txt"), "v1\n").unwrap();
+            git_commit_all(repo, "init with skill");
+            fs::write(repo.join("src.txt"), "v2\n").unwrap();
+            git_commit_all(repo, "update code");
+        }
+
+        let projects = vec![
+            Project {
+                id: Uuid::new_v4(),
+                title: "app-a".into(),
+                workspace_root: repo_a.clone(),
+                default_model: None,
+                instructions: None,
+                verify_command: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+            Project {
+                id: Uuid::new_v4(),
+                title: "app-b".into(),
+                workspace_root: repo_b.clone(),
+                default_model: None,
+                instructions: None,
+                verify_command: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+        ];
+
+        let cfg = ServerConfig {
+            data_dir: base.join("data"),
+            ..ServerConfig::default()
+        };
+        let store = RoutineStore::load_or_init(&cfg);
+        let initial = evaluate_routines(store.clone(), projects.clone(), vec![], None).await;
+        let verify_items: Vec<_> = initial
+            .items
+            .iter()
+            .filter(|item| item.kind == "verify")
+            .collect();
+        assert_eq!(verify_items.len(), 3);
+        let targets: HashSet<_> = verify_items
+            .iter()
+            .filter_map(|item| item.target.clone())
+            .collect();
+        assert_eq!(targets.len(), 3);
+        assert!(verify_items.iter().all(|item| item.due));
+
+        let after = mark_routine(
+            store,
+            MarkRoutineRequest {
+                kind: "verify".into(),
+                target: None,
+                report: None,
+            },
+            projects,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            after
+                .items
+                .iter()
+                .filter(|item| item.kind == "verify" && item.due)
+                .count(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

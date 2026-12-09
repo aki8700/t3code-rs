@@ -100,7 +100,7 @@ impl OrchestratorBackend for RunCoordinator {
         spec: SwarmWorkerSpec,
     ) -> CoreResult<SwarmWorkerResult> {
         let brief_chars = spec.brief.chars().count();
-        let member = self.add_worker(thread_id, spec).await?;
+        let member = self.add_worker(thread_id, spec, true).await?;
         Ok(SwarmWorkerResult {
             member: member.into(),
             brief_chars,

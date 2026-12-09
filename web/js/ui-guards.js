@@ -33,11 +33,14 @@ export function createGenerationFence() {
  * Coalesces many small chunks into one flush per animation frame.
  * `scheduleFrame(cb)` schedules `cb` (e.g. requestAnimationFrame in the
  * browser); `flush(chunks)` receives the buffered chunks in push order.
- * `clear()` drops buffered chunks, `flushNow()` flushes synchronously.
+ * `clear()` drops all buffered chunks, `clearThread(threadId)` drops only
+ * chunks for one thread, `clearChannel(threadId, channel)` drops only chunks
+ * for one thread and channel, `flushNow()` flushes synchronously.
  */
 export function createDeltaCoalescer(scheduleFrame, flush) {
   let buffer = [];
   let scheduled = false;
+  const normalizeChannel = (channel) => (channel === 'reasoning' ? 'reasoning' : 'assistant');
   const drain = () => {
     scheduled = false;
     if (!buffer.length) return;
@@ -54,6 +57,13 @@ export function createDeltaCoalescer(scheduleFrame, flush) {
     },
     clear() {
       buffer = [];
+    },
+    clearThread(threadId) {
+      buffer = buffer.filter((c) => c?.threadId !== threadId);
+    },
+    clearChannel(threadId, channel) {
+      const target = normalizeChannel(channel);
+      buffer = buffer.filter((c) => !(c?.threadId === threadId && normalizeChannel(c.channel) === target));
     },
     flushNow() {
       if (!buffer.length) return;

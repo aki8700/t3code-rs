@@ -39,12 +39,10 @@ impl Parser {
                         push_context_usage(usage, out);
                     }
                     push_usage(out, ProviderId::Antigravity, usage);
-                    let status = string(result, "status").unwrap_or("");
-                    if status.eq_ignore_ascii_case("error")
-                        || status.eq_ignore_ascii_case("failed")
-                        || string(result, "error").is_some_and(|error| !error.is_empty())
-                    {
+                    if result_has_error(result) {
                         out.push(error_event(result));
+                    } else if result_has_error(event) {
+                        out.push(error_event(event));
                     } else {
                         out.push(StreamEvent::Completed {
                             final_text: first_string(result, &["response", "result", "text"])
@@ -88,6 +86,20 @@ impl Parser {
             _ => {}
         }
     }
+}
+
+fn result_has_error(value: &Value) -> bool {
+    let failed_status = ["subtype", "status"].into_iter().any(|field| {
+        string(value, field).is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("error")
+                || matches!(lower.as_str(), "failed" | "rate_limit" | "rate_limited")
+        })
+    });
+    let has_error_field = value.get("error").is_some_and(|error| {
+        !error.is_null() && error.as_str() != Some("") && error.as_bool() != Some(false)
+    });
+    failed_status || value["is_error"].as_bool() == Some(true) || has_error_field
 }
 
 fn chunk_text(event: &Value) -> Option<&str> {

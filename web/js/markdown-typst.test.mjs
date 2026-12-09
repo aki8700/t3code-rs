@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { md, mdInline, typstText } from './markdown.js';
+import { cleanTitle } from './util.js';
 
 test('inline Typst keeps its expression and readable source fallback', () => {
   const html = md('比率は $frac(a, b)$ です。');
@@ -60,4 +61,61 @@ test('double-dollar display math renders on one line, as a block and within text
 
 test('Japanese prices and shell text keep their dollars', () => {
   assert.doesNotMatch(md('$5 と $10、$5と$10、US$3'), /<t3-typst/);
+});
+
+test('SAFE_URL rejects backslash-prefixed relative URLs while allowing normal relative paths', () => {
+  assert.doesNotMatch(md('[evil](/\\evil.com)'), /<a /);
+  assert.doesNotMatch(md('[proto](//evil.com)'), /<a /);
+  assert.match(md('[ok](/docs/readme)'), /<a href="\/docs\/readme"/);
+});
+
+test('INLINE_MATH ignores shell variables and currency identifiers followed by identifier characters', () => {
+  const html = md('Use $HOME/$USER, PATH=$HOME/bin:$PATH, and $10-$USD, plus $x^2$.');
+  assert.ok(html.includes('$HOME/$USER'));
+  assert.ok(html.includes('PATH=$HOME/bin:$PATH'));
+  assert.ok(html.includes('$10-$USD'));
+  assert.match(html, /<t3-typst data-kind="inline" data-source="x\^2">\$x\^2\$<\/t3-typst>/);
+});
+
+test('autolinks preserve trailing escaped HTML entities without splitting them', () => {
+  assert.equal(
+    mdInline('see https://example.com>'),
+    'see <a href="https://example.com" target="_blank" rel="noopener noreferrer">https://example.com</a>&gt;',
+  );
+  assert.equal(
+    mdInline('see https://example.com"'),
+    'see <a href="https://example.com" target="_blank" rel="noopener noreferrer">https://example.com</a>&quot;',
+  );
+});
+
+test('RE_FENCE does not treat single-line backtick code spans as fenced code blocks', () => {
+  const html = md('```foo```\n\nnext paragraph');
+  assert.doesNotMatch(html, /class="codeblock"/);
+  assert.match(html, /<code>foo<\/code>/);
+  assert.match(html, /<p>next paragraph<\/p>/);
+});
+
+test('emph prevents cross-nested HTML tags while preserving valid nesting', () => {
+  const cross = mdInline('**foo _bar** baz_');
+  assert.doesNotMatch(cross, /<em>[^<]*<\/strong>/);
+  const crossDel = mdInline('**foo ~~bar** baz~~');
+  assert.doesNotMatch(crossDel, /<del>[^<]*<\/strong>/);
+  assert.equal(mdInline('**foo _bar_ baz**'), '<strong>foo <em>bar</em> baz</strong>');
+  assert.equal(mdInline('_foo **bar** baz_'), '<em>foo <strong>bar</strong> baz</em>');
+});
+
+test('LOCAL_PATH decodes all five HTML entities without double-escaping', () => {
+  const html = mdInline('[file](</tmp/a&b"c\'d.txt>)');
+  assert.match(html, /data-path="\/tmp\/a&amp;b&quot;c&#39;d\.txt"/);
+  assert.doesNotMatch(html, /&amp;(?:quot|lt|gt|#39);/);
+});
+
+test('markdown headings, links, and cleanTitle stay linear on adversarial inputs', () => {
+  const t0 = performance.now();
+  md('# ' + ' '.repeat(50000) + '#'.repeat(5000));
+  mdInline('['.repeat(50000));
+  mdInline('[a](<'.repeat(10000));
+  cleanTitle('<user_action><' + 'a'.repeat(50000) + '<');
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 1000, `Expected linear time, took ${elapsed.toFixed(1)}ms`);
 });

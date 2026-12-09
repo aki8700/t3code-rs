@@ -83,7 +83,9 @@ export function createApiClient({
       .then((b) => createObjectURL(b));
     blobCache.set(id, p);
     while (blobCache.size > blobCacheMax) releaseBlob(blobCache.keys().next().value);
-    p.catch(() => blobCache.delete(id));
+    p.catch(() => {
+      if (blobCache.get(id) === p) blobCache.delete(id);
+    });
     return p;
   }
 

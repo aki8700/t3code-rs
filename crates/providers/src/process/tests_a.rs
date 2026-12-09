@@ -148,6 +148,7 @@ async fn stdout_accepts_a_line_at_the_limit_and_an_unterminated_final_line() {
             tx: &tx,
             steer: None,
             control_requests: &ControlRequests::default(),
+            approval_changed: &tokio::sync::Notify::new(),
             close_stdin: close,
             stop_process: stop,
             idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
@@ -341,6 +342,7 @@ async fn worker_wall_budget_steers_and_stops_during_silent_stdout() {
             tx: &tx,
             steer: Some(&steer_tx),
             control_requests: &ControlRequests::default(),
+            approval_changed: &tokio::sync::Notify::new(),
             close_stdin: close,
             stop_process: stop,
             idle_timeout: Duration::from_secs(1300),
@@ -407,6 +409,7 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
                 tx: &tx,
                 steer: Some(&steer_tx),
                 control_requests: &ControlRequests::default(),
+                approval_changed: &tokio::sync::Notify::new(),
                 close_stdin: close,
                 stop_process: stop,
                 idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
@@ -438,6 +441,7 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
                 tx: &tx,
                 steer: None,
                 control_requests: &ControlRequests::default(),
+                approval_changed: &tokio::sync::Notify::new(),
                 close_stdin: close,
                 stop_process: stop,
                 idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
@@ -465,4 +469,95 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
         }
         assert_eq!(saw_notice, expect_soft_warn, "{harness_kind:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn approval_resolution_wakes_read_events_and_resumes_wall_clock_budget() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut writer, reader) = tokio::io::duplex(512);
+    writer
+        .write_all(
+            br#"{"type":"control_request","request_id":"cli-req-wake","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"sleep 999"}}}"#,
+        )
+        .await
+        .unwrap();
+    writer.write_all(b"\n").await.unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+    let (close, _) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let control_requests = ControlRequests::default();
+    let approval_changed = Arc::new(tokio::sync::Notify::new());
+    let active = ActiveRunMap::default();
+    let run_id = Uuid::new_v4();
+    let (_released_tx, released_rx) = watch::channel(false);
+    active.lock().unwrap().insert(
+        run_id,
+        ActiveProcess {
+            #[cfg(unix)]
+            pid: 4242,
+            #[cfg(unix)]
+            released: released_rx,
+            stdin_tx: Some(steer_tx.clone()),
+            control_requests: Arc::clone(&control_requests),
+            approval_changed: Arc::clone(&approval_changed),
+            interrupted: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(unix))]
+            stop: oneshot::channel().0,
+        },
+    );
+
+    let read_fut = read_events(
+        reader,
+        StreamReadContext {
+            provider: ProviderId::Claude,
+            secret: None,
+            tx: &tx,
+            steer: Some(&steer_tx),
+            control_requests: &control_requests,
+            approval_changed: &approval_changed,
+            close_stdin: close,
+            stop_process: stop,
+            idle_timeout: Duration::from_secs(1300),
+            tool_profile: t3_core::McpToolProfile::Worker,
+            harness_kind: t3_core::HarnessKind::Standard,
+        },
+    );
+
+    let drive_fut = async {
+        let Some(StreamEvent::PendingApproval { request }) = rx.recv().await else {
+            panic!("expected PendingApproval event");
+        };
+        // Wait far beyond the worker hard wall-clock budget while approval is pending.
+        tokio::time::advance(Duration::from_secs(2000)).await;
+        tokio::task::yield_now().await;
+        assert!(steer_rx.try_recv().is_err());
+
+        let answered = send_control_response(
+            &active,
+            run_id,
+            &PendingResponse {
+                request_id: request.id,
+                approved: true,
+                payload: json!({}),
+            },
+        );
+        assert!(answered);
+        assert!(matches!(steer_rx.try_recv(), Ok(StdinMsg::RawLine(_))));
+        // Keep `writer` open and silent so only `approval_changed` can wake `read_events`.
+        writer
+    };
+
+    let (outcome, _writer) = tokio::join!(read_fut, drive_fut);
+    let outcome = outcome.unwrap();
+    assert!(
+        matches!(steer_rx.try_recv(), Ok(StdinMsg::Steer(msg)) if msg.contains("soft wall-clock"))
+    );
+    assert!(
+        matches!(steer_rx.try_recv(), Ok(StdinMsg::Steer(msg)) if msg.contains("final warning"))
+    );
+    assert!(matches!(outcome, ReadOutcome::Stopped(msg) if msg.contains("active wall-clock")));
+    stopped.await.unwrap();
 }
