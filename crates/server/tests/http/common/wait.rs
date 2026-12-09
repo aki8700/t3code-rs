@@ -199,11 +199,19 @@ pub async fn start_slow_run(
 
 pub async fn wait_for_delta(events: &mut broadcast::Receiver<WsServerMessage>, id: Uuid) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !matches!(
-            events.recv().await.unwrap(),
-            WsServerMessage::Delta { thread_id, channel, .. }
-                if thread_id == id && channel == DeltaChannel::Assistant
-        ) {}
+        loop {
+            match events.recv().await {
+                Ok(WsServerMessage::Delta {
+                    thread_id,
+                    channel: DeltaChannel::Assistant,
+                    ..
+                }) if thread_id == id => break,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("event stream closed waiting for assistant delta on {id}");
+                }
+            }
+        }
     })
     .await
     .unwrap();

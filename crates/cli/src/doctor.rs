@@ -101,7 +101,17 @@ fn check_git() -> DoctorCheck {
     }
 }
 
-fn check_data_dir(dir: &Path) -> DoctorCheck {
+pub(crate) fn check_data_dir(dir: &Path) -> DoctorCheck {
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+        && !dir.exists()
+    {
+        return DoctorCheck {
+            name: "data_dir".into(),
+            ok: false,
+            detail: format!("broken symlink ({})", dir.display()),
+        };
+    }
     if dir.exists() {
         if dir.is_dir() {
             DoctorCheck {
@@ -116,13 +126,19 @@ fn check_data_dir(dir: &Path) -> DoctorCheck {
                 detail: format!("path is not a directory ({})", dir.display()),
             }
         }
-    } else if let Some(parent) = dir.parent()
-        && parent.exists()
-    {
-        DoctorCheck {
-            name: "data_dir".into(),
-            ok: true,
-            detail: format!("will be created on first run ({})", dir.display()),
+    } else if let Some(ancestor) = dir.ancestors().skip(1).find(|p| p.exists()) {
+        if !ancestor.is_dir() {
+            DoctorCheck {
+                name: "data_dir".into(),
+                ok: false,
+                detail: format!("parent path is not a directory ({})", ancestor.display()),
+            }
+        } else {
+            DoctorCheck {
+                name: "data_dir".into(),
+                ok: true,
+                detail: format!("will be created on first run ({})", dir.display()),
+            }
         }
     } else {
         DoctorCheck {

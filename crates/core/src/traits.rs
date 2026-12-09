@@ -1,8 +1,8 @@
 use crate::protocol::StreamEvent;
 use crate::types::{
     Attachment, ContextHandoff, DbStats, HarnessKind, InteractionMode, McpInjectionSpec,
-    ModelSelection, PendingResponse, Project, ProviderHealth, ProviderId, Run, RunStatus,
-    RuntimeMode, SearchHit, Thread, ThreadStatus, TurnItem, TurnItemKind,
+    McpToolProfile, ModelSelection, PendingResponse, Project, ProviderHealth, ProviderId, Run,
+    RunStatus, RuntimeMode, SearchHit, Thread, ThreadStatus, TurnItem, TurnItemKind,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -99,6 +99,7 @@ pub struct TurnRequest {
     pub resume_session_id: Option<String>,
     pub attachments: Vec<Attachment>,
     pub mcp_injection: Option<McpInjectionSpec>,
+    pub tool_profile: McpToolProfile,
     pub harness_kind: HarnessKind,
 }
 

@@ -31,6 +31,7 @@ impl ServeArgs {
             (AuthMode::Bearer, existing) => {
                 let token = self
                     .bearer_token
+                    .filter(|v| !v.is_empty())
                     .or(match existing {
                         AuthConfig::Bearer { token } => Some(token),
                         _ => None,

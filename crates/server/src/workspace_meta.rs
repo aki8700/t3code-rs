@@ -113,8 +113,9 @@ fn read_command(
         return None;
     }
     let mut file = File::open(canonical_file).ok()?.take(MAX_METADATA_BYTES);
-    let mut contents = String::new();
-    file.read_to_string(&mut contents).ok()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).ok()?;
+    let contents = String::from_utf8_lossy(&raw);
     let (frontmatter, body) = parse_frontmatter(&contents);
     let description = frontmatter
         .and_then(|yaml| {
@@ -238,6 +239,7 @@ fn shallow_files(root: &Path) -> Vec<String> {
         };
         for entry in entries.flatten() {
             if files.len() >= MAX_FILES {
+                files.sort();
                 return files;
             }
             let path = entry.path();
@@ -350,5 +352,35 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_file(outside);
+    }
+
+    #[tokio::test]
+    async fn read_command_handles_multibyte_utf8_at_16kib_cap_and_shallow_files_sorts_at_cap() {
+        let root = std::env::temp_dir().join(format!("t3-meta-cap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join(".agents/skills/utf8-cap")).unwrap();
+
+        let mut content = String::from("---\ndescription: Boundary skill\n---\n");
+        let pad = (MAX_METADATA_BYTES as usize) - content.len() - 1;
+        content.push_str(&"a".repeat(pad));
+        content.push('あ');
+        content.push_str("tail\n");
+        fs::write(root.join(".agents/skills/utf8-cap/SKILL.md"), content).unwrap();
+
+        for i in 0..(MAX_FILES + 10) {
+            fs::write(root.join(format!("file-{:04}.txt", MAX_FILES + 10 - i)), "").unwrap();
+        }
+
+        let meta = scan_workspace(&root).await;
+        assert!(
+            meta.commands
+                .iter()
+                .any(|c| c.name == "utf8-cap" && c.desc == "Boundary skill")
+        );
+        assert_eq!(meta.files.len(), MAX_FILES);
+        let mut sorted = meta.files.clone();
+        sorted.sort();
+        assert_eq!(meta.files, sorted);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

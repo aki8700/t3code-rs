@@ -1,3 +1,4 @@
+use crate::privacy::forbidden_telemetry_domain;
 use axum::{
     extract::{ConnectInfo, Request, State},
     middleware::Next,
@@ -313,6 +314,35 @@ fn cookie_token(headers: &HeaderMap) -> Option<&str> {
         .find_map(|(name, value)| (name == "CF_Authorization").then_some(value))
 }
 
+fn is_valid_cloudflare_team_domain(domain: &str) -> bool {
+    let lower = domain.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.len() > 253
+        || lower
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+        || forbidden_telemetry_domain(&lower).is_some()
+    {
+        return false;
+    }
+    let Some(prefix) = lower.strip_suffix(".cloudflareaccess.com") else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    lower.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 pub(crate) fn cloudflare_endpoint(
     domain: &str,
     override_url: Option<&str>,
@@ -320,35 +350,47 @@ pub(crate) fn cloudflare_endpoint(
     let invalid =
         || CoreError::InvalidArgument("invalid Cloudflare Access JWKS configuration".into());
     if let Some(url) = override_url {
-        return parse_jwks_override(url)
-            .map(|parsed| (parsed, None))
-            .map_err(|_| invalid());
+        let parsed = parse_jwks_override(url).map_err(|_| invalid())?;
+        if parsed
+            .host_str()
+            .and_then(forbidden_telemetry_domain)
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        return Ok((parsed, None));
     }
     let domain = domain
         .strip_prefix("https://")
         .unwrap_or(domain)
         .trim_end_matches('/');
-    if domain.is_empty()
-        || !domain
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-    {
+    if !is_valid_cloudflare_team_domain(domain) {
         return Err(invalid());
     }
     let issuer = format!("https://{domain}");
     let url = Url::parse(&format!("{issuer}/cdn-cgi/access/certs")).map_err(|_| invalid())?;
+    if !matches!(url.host(), Some(url::Host::Domain(_))) {
+        return Err(invalid());
+    }
     Ok((url, Some(issuer)))
 }
 
 const JWKS_TTL: Duration = Duration::from_secs(15 * 60);
 const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const UNKNOWN_KID_TTL: Duration = Duration::from_secs(60);
+const MAX_UNKNOWN_KIDS: usize = 1024;
+const MAX_MISS_REFRESHES_PER_WINDOW: usize = 3;
 const MAX_JWKS_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct JwksCache {
     keys: Option<JwkSet>,
     fetched_at: Option<Instant>,
-    last_attempt: Option<Instant>,
+    last_key_load: Option<Instant>,
+    last_failed_attempt: Option<Instant>,
+    miss_window_start: Option<Instant>,
+    miss_refreshes_in_window: usize,
+    unknown_kids: HashMap<String, Instant>,
 }
 
 impl JwksCache {
@@ -356,6 +398,52 @@ impl JwksCache {
         (self.fetched_at?.elapsed() < JWKS_TTL)
             .then(|| cached_key(self, kid))
             .flatten()
+    }
+
+    fn is_unknown_kid(&self, kid: &str) -> bool {
+        self.unknown_kids
+            .get(kid)
+            .is_some_and(|seen| seen.elapsed() < UNKNOWN_KID_TTL)
+    }
+
+    fn record_unknown_kid(&mut self, kid: &str, now: Instant) {
+        if self.unknown_kids.len() >= MAX_UNKNOWN_KIDS {
+            self.unknown_kids
+                .retain(|_, seen| seen.elapsed() < UNKNOWN_KID_TTL);
+        }
+        if self.unknown_kids.len() >= MAX_UNKNOWN_KIDS
+            && let Some(oldest) = self
+                .unknown_kids
+                .iter()
+                .min_by_key(|(_, seen)| *seen)
+                .map(|(k, _)| k.clone())
+        {
+            self.unknown_kids.remove(&oldest);
+        }
+        self.unknown_kids.insert(kid.to_owned(), now);
+    }
+
+    fn can_refresh(&mut self, now: Instant) -> bool {
+        if self
+            .last_failed_attempt
+            .is_some_and(|attempt| attempt.elapsed() < JWKS_REFRESH_COOLDOWN)
+        {
+            return false;
+        }
+        if self
+            .last_key_load
+            .is_some_and(|loaded| loaded.elapsed() < JWKS_REFRESH_COOLDOWN)
+        {
+            return false;
+        }
+        if self
+            .miss_window_start
+            .is_none_or(|start| start.elapsed() >= JWKS_REFRESH_COOLDOWN)
+        {
+            self.miss_window_start = Some(now);
+            self.miss_refreshes_in_window = 0;
+        }
+        self.miss_refreshes_in_window < MAX_MISS_REFRESHES_PER_WINDOW
     }
 }
 
@@ -422,6 +510,9 @@ impl Cloudflare {
             if let Some(key) = cache.fresh_key(kid) {
                 return Some(key);
             }
+            if cache.is_unknown_kid(kid) {
+                return None;
+            }
         }
 
         // Requests that miss the cache can fail immediately while a refresh is in flight.
@@ -431,23 +522,32 @@ impl Cloudflare {
             if let Some(key) = cache.fresh_key(kid) {
                 return Some(key);
             }
-            if cache
-                .last_attempt
-                .is_some_and(|attempt| attempt.elapsed() < JWKS_REFRESH_COOLDOWN)
-            {
+            if cache.is_unknown_kid(kid) {
                 return None;
             }
-            cache.last_attempt = Some(Instant::now());
+            let now = Instant::now();
+            if !cache.can_refresh(now) {
+                return None;
+            }
         }
         let keys = self.fetch_keys().await;
         let mut cache = self.cache.write().await;
         let now = Instant::now();
-        cache.last_attempt = Some(now);
         if let Some(keys) = keys {
             cache.keys = Some(keys);
             cache.fetched_at = Some(now);
+            if let Some(key) = cache.fresh_key(kid) {
+                cache.last_key_load = Some(now);
+                cache.unknown_kids.clear();
+                return Some(key);
+            }
+            cache.record_unknown_kid(kid, now);
+            cache.miss_refreshes_in_window = cache.miss_refreshes_in_window.saturating_add(1);
+            None
+        } else {
+            cache.last_failed_attempt = Some(now);
+            None
         }
-        cache.fresh_key(kid)
     }
 
     async fn fetch_keys(&self) -> Option<JwkSet> {
@@ -787,5 +887,107 @@ mod tests {
         )
         .await;
         assert_eq!(allowed["isError"], Value::Null, "{allowed}");
+    }
+
+    #[test]
+    fn cloudflare_endpoint_rejects_ips_and_forbidden_domains() {
+        assert!(cloudflare_endpoint("team.cloudflareaccess.com", None).is_ok());
+        assert!(cloudflare_endpoint("https://team.cloudflareaccess.com/", None).is_ok());
+        for bad in [
+            "",
+            "127.0.0.1",
+            "169.254.169.254",
+            "[::1]",
+            "posthog.com",
+            "eu.posthog.com",
+            "cloudflareaccess.com",
+            "evil.example.com",
+            "-bad.cloudflareaccess.com",
+        ] {
+            assert!(
+                cloudflare_endpoint(bad, None).is_err(),
+                "expected {bad} to be rejected"
+            );
+        }
+        assert!(
+            cloudflare_endpoint(
+                "team.cloudflareaccess.com",
+                Some("https://ingest.sentry.io/certs")
+            )
+            .is_err()
+        );
+        assert!(
+            cloudflare_endpoint(
+                "team.cloudflareaccess.com",
+                Some("http://127.0.0.1:8080/certs")
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_flood_uses_negative_cache_without_locking_out_key_rotation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counter = fetches.clone();
+        let jwks = axum::Router::new().route(
+            "/certs",
+            axum::routing::get(move || {
+                let req = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let (kid, n) = if req < 2 {
+                        ("first", include_str!("../tests/fixtures/first.modulus"))
+                    } else {
+                        ("rotated", include_str!("../tests/fixtures/rotated.modulus"))
+                    };
+                    axum::Json(json!({
+                        "keys": [{
+                            "kid": kid,
+                            "kty": "RSA",
+                            "use": "sig",
+                            "alg": "RS256",
+                            "n": n,
+                            "e": "AQAB"
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/certs", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, jwks).await.unwrap() });
+
+        let config = ServerConfig {
+            auth: AuthConfig::CloudflareAccess {
+                team_domain: "team.cloudflareaccess.com".into(),
+                audience: "aud".into(),
+                allowed_emails: vec![],
+                jwks_url_override: Some(url),
+            },
+            ..Default::default()
+        };
+        let layer = AuthLayer::new(&config, McpTokens::default()).unwrap();
+        let cf = layer.cloudflare.as_ref().unwrap();
+
+        assert!(cf.key("first").await.is_some());
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        tokio::time::pause();
+        tokio::time::advance(JWKS_REFRESH_COOLDOWN).await;
+        tokio::time::resume();
+
+        // Repeated probes for an unknown kid trigger at most one fetch and then hit negative cache.
+        for _ in 0..5 {
+            assert!(cf.key("attacker-unknown").await.is_none());
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+        // Immediately after the unknown-kid probe, legitimate key rotation still succeeds.
+        assert!(cf.key("rotated").await.is_some());
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+
+        server.abort();
     }
 }

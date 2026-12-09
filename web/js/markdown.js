@@ -2,11 +2,11 @@
 import { esc, h, svg, resolveThreadId } from './util.js';
 import { highlightCode } from './highlight.js';
 
-const SAFE_URL = /^(https?:\/\/|\/(?!\/)|#|mailto:)/i;
+const SAFE_URL = /^(https?:\/\/|\/(?![/\\])|#|mailto:)/i;
 const LOCAL_PATH = /^(file:\/\/|~\/|\/(Users|home|private|tmp|var|Volumes|opt|etc)\/)/;
 const MD_MAX_DEPTH = 16;
 const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
-const INLINE_MATH = /(?<![\\$])\$(?![\s$])((?:[^\\$\n\u0000\u0001]|\\[^$\n\u0000\u0001])+?)(?<!\s)\$(?![\d$])/g;
+const INLINE_MATH = /(?<![\\$])\$(?![\s$])((?:[^\\$\n\u0000\u0001]|\\[^$\n\u0000\u0001])+?)(?<!\s)\$(?![\w$/])/g;
 const INLINE_DISPLAY_MATH = /(?<![\\$])\$\$(?!\$)([^$\n\u0000\u0001]+)\$\$(?!\$)/g;
 const ESCAPED_CHAR = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" };
 
@@ -14,20 +14,30 @@ function typstPreview(kind, source, fallback = '') {
   return `<t3-typst data-kind="${kind}" data-source="${esc(source)}">${esc(fallback)}</t3-typst>`;
 }
 
+function balancedTags(inner) {
+  let depth = 0;
+  for (const m of inner.matchAll(/<(\/?)(?:strong|em|del)>/g)) {
+    depth += m[1] ? -1 : 1;
+    if (depth < 0) return false;
+  }
+  return depth === 0;
+}
+
 function renderInline(src, literal) {
   const stash = [];
   const put = (html) => { stash.push(html); return `\u0000${stash.length - 1}\u0001`; };
+  const decode = (encoded) => encoded.replace(/&(amp|lt|gt|quot|#39);/g, (entity, name) => ESCAPED_CHAR[name]);
   let s = String(src).replace(/[\u0000\u0001]/g, '');
   s = s.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (full, _, code) =>
     put(literal ? esc(full) : `<code>${esc(code.trim())}</code>`));
   s = esc(s);
   const emph = (t) => t
-    .replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/__([^_\n]+?)__/g, '<strong>$1</strong>')
-    .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\*)/g, '$1<em>$2</em>')
-    .replace(/(^|[^\w_])_([^_\s][^_\n]*?)_(?![\w_])/g, '$1<em>$2</em>')
-    .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
-  s = s.replace(/!?\[([^\]\n]+)\]\((&lt;[^\n\u0000\u0001]*?&gt;|[^)\s\u0000\u0001]+)(?:\s+&quot;[^)\u0000\u0001]*&quot;)?\)/g, (m, t, url) => {
+    .replace(/\*\*([^*\n]+?)\*\*/g, (m, inner) => (balancedTags(inner) ? `<strong>${inner}</strong>` : m))
+    .replace(/__([^_\n]+?)__/g, (m, inner) => (balancedTags(inner) ? `<strong>${inner}</strong>` : m))
+    .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\*)/g, (m, pre, inner) => (balancedTags(inner) ? `${pre}<em>${inner}</em>` : m))
+    .replace(/(^|[^\w_])_([^_\s][^_\n]*?)_(?![\w_])/g, (m, pre, inner) => (balancedTags(inner) ? `${pre}<em>${inner}</em>` : m))
+    .replace(/~~([^~\n]+?)~~/g, (m, inner) => (balancedTags(inner) ? `<del>${inner}</del>` : m));
+  if (s.includes('](') && s.includes(')')) s = s.replace(/!?\[([^\[\]\n]+)\]\((&lt;(?:(?!&lt;|&gt;)[^\n\u0000\u0001])*&gt;|(?!&lt;)[^)\s\u0000\u0001]+)(?:\s+&quot;(?:(?!&quot;)[^)\n\u0000\u0001])*&quot;)?\)/g, (m, t, url) => {
     if (literal) return put(m);
     const u = url.startsWith('&lt;') && url.endsWith('&gt;') ? url.slice(4, -4) : url;
     if (u.startsWith('t3-thread:')) {
@@ -35,14 +45,22 @@ function renderInline(src, literal) {
       return id ? put(`<button type="button" class="thread-chip" data-thread="${id}">${emph(t)} →</button>`) : m;
     }
     if (LOCAL_PATH.test(u)) {
-      const path = esc(safeDecode(u.replace(/^file:\/\//, '').replace(/&amp;/g, '&').replace(/&#39;/g, "'")));
+      const path = esc(safeDecode(decode(u.replace(/^file:\/\//, ''))));
       return put(`<button type="button" class="path-chip" data-path="${path}" title="${path}（クリックでコピー）">${emph(t)}</button>`);
     }
     return SAFE_URL.test(u) ? put(`<a href="${u}" target="_blank" rel="noopener noreferrer">${emph(t)}</a>`) : m;
   });
-  s = s.replace(/(^|[\s(（])(https?:\/\/[^\s<>"'\u0000\u0001()（）]*[^\s<>"'\u0000\u0001()（）.,;:!?、。])/g, (m, pre, u) =>
-    pre + put(literal ? u : `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`));
-  const decode = (encoded) => encoded.replace(/&(amp|lt|gt|quot|#39);/g, (entity, name) => ESCAPED_CHAR[name]);
+  s = s.replace(/(^|[\s(（])(https?:\/\/(?:(?!&(?:gt|lt|quot|#39);)[^\s<>"'\u0000\u0001()（）])+)/g, (m, pre, rawUrl) => {
+    let u = rawUrl;
+    let trail = '';
+    while (u.length > 0 && /[.,;:!?、。]$/.test(u)) {
+      if (u.endsWith('&amp;')) break;
+      trail = u.slice(-1) + trail;
+      u = u.slice(0, -1);
+    }
+    if (!/^https?:\/\/.+/.test(u)) return m;
+    return pre + put(literal ? u : `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`) + trail;
+  });
   s = s.replace(INLINE_DISPLAY_MATH, (full, encoded) =>
     (encoded.trim() ? put(typstPreview('display', decode(encoded).trim(), decode(full))) : full));
   s = s.replace(INLINE_MATH, (full, encoded) => put(typstPreview('inline', decode(encoded), decode(full))));
@@ -63,7 +81,7 @@ export function mdCodeBlock(code, lang) {
   return `<div class="codeblock"><div class="cb-head"><span>${esc(lang || 'text')}</span><button type="button" data-copy>${svg('copy')}<span>コピー</span></button></div><pre><code${isDiff ? ' class="diffc"' : ''}>${body}</code></pre></div>`;
 }
 
-const RE_FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/;
+const RE_FENCE = /^\s*(?:(`{3,})(?=[^`\n]*$)|(~{3,}))[ \t]*([^\s`]*)/;
 const RE_DISPLAY_MATH = /^\s*(?:\$[ \t]+([^$]+?)[ \t]+\$|\$\$([^$]+)\$\$)\s*$/;
 const RE_MATH_FENCE = /^\s*(\$\$?)\s*$/;
 const RE_HR = /^\s*([-*_])(\s*\1){2,}\s*$/;
@@ -82,17 +100,18 @@ function mdBlocks(lines, depth = 0, literal = false) {
     let m = RE_FENCE.exec(line);
     if (m) {
       const start = i;
-      const f = m[1];
+      const f = m[1] || m[2];
+      const lang = m[3] || '';
       const close = new RegExp(`^\\s*${f[0] === '`' ? '`' : '~'}{${f.length},}\\s*$`);
       const buf = []; i++;
       while (i < lines.length && !close.test(lines[i])) buf.push(lines[i++]);
       const closed = i < lines.length;
       if (closed) i++;
       const code = buf.join('\n');
-      const preview = closed && m[2].toLowerCase() === 'typst' && code.trim()
+      const preview = closed && lang.toLowerCase() === 'typst' && code.trim()
         ? typstPreview('document', code)
         : '';
-      out.push(preview + (literal ? esc(lines.slice(start, i).join('\n')) : mdCodeBlock(code, m[2])));
+      out.push(preview + (literal ? esc(lines.slice(start, i).join('\n')) : mdCodeBlock(code, lang)));
       continue;
     }
     m = RE_DISPLAY_MATH.exec(line);
@@ -122,7 +141,15 @@ function mdBlocks(lines, depth = 0, literal = false) {
       continue;
     }
     if (!line.trim()) { i++; continue; }
-    if ((m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) { out.push(`<h${m[1].length}>${mdInline(m[2])}</h${m[1].length}>`); i++; continue; }
+    if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) {
+      let text = m[2].trimEnd();
+      let end = text.length;
+      while (end > 0 && text.charCodeAt(end - 1) === 35) end--;
+      text = text.slice(0, end).trimEnd();
+      out.push(`<h${m[1].length}>${mdInline(text)}</h${m[1].length}>`);
+      i++;
+      continue;
+    }
     if (RE_HR.test(line)) { out.push('<hr>'); i++; continue; }
     if (depth < MD_MAX_DEPTH && /^\s*>/.test(line)) {
       const buf = [];

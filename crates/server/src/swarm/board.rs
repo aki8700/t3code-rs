@@ -81,10 +81,12 @@ impl RunCoordinator {
         &self,
         caller: Uuid,
         spec: SwarmWorkerSpec,
+        from_agent: bool,
     ) -> CoreResult<SwarmMember> {
         let board_guard = self.lock_board(caller).await?;
         let guard = board_guard.lock_thread(caller).await;
-        self.add_worker_locked(&guard, caller, spec).await
+        self.add_worker_locked(&guard, caller, spec, from_agent)
+            .await
     }
 
     pub(super) async fn add_worker_locked(
@@ -92,6 +94,7 @@ impl RunCoordinator {
         guard: &ThreadGuard,
         caller_id: Uuid,
         spec: SwarmWorkerSpec,
+        from_agent: bool,
     ) -> CoreResult<SwarmMember> {
         debug_assert_eq!(guard.id, caller_id);
         self.ensure_accepting_runs()?;
@@ -112,6 +115,11 @@ impl RunCoordinator {
         let store = &self.0.store;
         let board = self.require_board(caller_id).await?;
         let actor = live_member(&board, caller_id)?;
+        if from_agent && actor.role != SwarmRole::Coordinator {
+            return Err(CoreError::InvalidArgument(
+                "only the swarm coordinator can add workers".into(),
+            ));
+        }
         if board.members.iter().any(|member| member.name == spec.name) {
             return Err(CoreError::InvalidArgument(
                 "swarm name is already in use".into(),

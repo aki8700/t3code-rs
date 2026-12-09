@@ -21,11 +21,11 @@ use std::{
     time::Duration,
 };
 use t3_core::{protocol::StreamEvent, types::TurnItemKind};
-use tokio::sync::mpsc;
 #[cfg(not(unix))]
 use tokio::sync::oneshot;
 #[cfg(unix)]
 use tokio::sync::watch;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 const STDERR_LIMIT: usize = 16 * 1024;
@@ -95,6 +95,7 @@ pub(crate) struct ActiveProcess {
     stdin_tx: Option<mpsc::UnboundedSender<StdinMsg>>,
     /// Keyed by the `PendingRequest::id` shown to the user.
     control_requests: ControlRequests,
+    approval_changed: Arc<Notify>,
     interrupted: Arc<AtomicBool>,
     #[cfg(not(unix))]
     stop: oneshot::Sender<()>,
