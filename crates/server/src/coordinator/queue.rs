@@ -295,19 +295,7 @@ impl RunCoordinator {
                 self.clear_user_run(id);
             }
         })?;
-        let mut next = store.next_queued_run(thread.id).await?;
-        if self.0.holds.is_paused()
-            && next.as_ref().is_some_and(|queued| {
-                !self.user_run_pending(queued.id) && queued.restart_session.is_none()
-            })
-        {
-            for run in store.list_queued_runs(thread.id).await? {
-                if self.user_run_pending(run.id) {
-                    next = store.queued_run(thread.id, run.id).await?;
-                    break;
-                }
-            }
-        }
+        let mut next = self.next_dispatchable_queued_run(thread.id).await?;
         while let Some(queued) = next {
             let run_id = queued.id;
             if !self.user_run_pending(run_id)
@@ -365,9 +353,26 @@ impl RunCoordinator {
                     }
                 }
             }
-            next = store.next_queued_run(thread.id).await?;
+            next = self.next_dispatchable_queued_run(thread.id).await?;
         }
         Ok(None)
+    }
+
+    async fn next_dispatchable_queued_run(&self, thread_id: Uuid) -> CoreResult<Option<QueuedRun>> {
+        let store = &self.0.store;
+        let next = store.next_queued_run(thread_id).await?;
+        if self.0.holds.is_paused()
+            && next
+                .as_ref()
+                .is_some_and(|queued| !self.user_run_pending(queued.id))
+        {
+            for run in store.list_queued_runs(thread_id).await? {
+                if self.user_run_pending(run.id) {
+                    return store.queued_run(thread_id, run.id).await;
+                }
+            }
+        }
+        Ok(next)
     }
 
     pub(crate) fn driver(&self, model: &ModelSelection) -> CoreResult<Arc<dyn ProviderDriver>> {

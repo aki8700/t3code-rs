@@ -7,22 +7,25 @@ import { fileURLToPath } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const webDir = path.join(rootDir, 'web');
-const jsDir = path.join(webDir, 'js');
 
 const errors = [];
 const warnings = [];
 
 function listFiles(dir, predicate) {
   if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir, { withFileTypes: true })
-    .filter((d) => d.isFile() && predicate(d.name))
-    .map((d) => path.join(dir, d.name))
-    .sort();
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listFiles(full, predicate));
+    } else if (entry.isFile() && predicate(entry.name)) {
+      results.push(full);
+    }
+  }
+  return results.sort();
 }
 
-const rootJsFiles = listFiles(webDir, (n) => n.endsWith('.js') || n.endsWith('.mjs'));
-const moduleJsFiles = listFiles(jsDir, (n) => n.endsWith('.js') || n.endsWith('.mjs'));
-const allJsFiles = [...rootJsFiles, ...moduleJsFiles];
+const allJsFiles = listFiles(webDir, (n) => n.endsWith('.js') || n.endsWith('.mjs'));
 const nonTestJsFiles = allJsFiles.filter((f) => !f.endsWith('.test.mjs') && !f.endsWith('.test.js'));
 
 const rel = (p) => path.relative(rootDir, p).split(path.sep).join('/');
@@ -40,12 +43,100 @@ for (const file of allJsFiles) {
 // 2. Relative import / export resolution
 const exportCache = new Map();
 
+function canStartRegex(prevToken) {
+  if (!prevToken) return true;
+  if ('=([,:;!&|?{}~^+-*%<>'.includes(prevToken)) return true;
+  return /^(?:return|case|throw|typeof|void|delete|in|of|instanceof|await|yield|else|do)$/.test(prevToken);
+}
+
 function stripComments(src) {
-  // Strip line and block comments while preserving string literals (including URLs like 'https://...').
-  return src.replace(
-    /('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
-    (match, str) => (str || ' '),
-  );
+  // Strip line and block comments while preserving string, template, and regex literals.
+  let out = '';
+  let i = 0;
+  let prevToken = '';
+  const n = src.length;
+
+  while (i < n) {
+    const ch = src[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      let j = i + 1;
+      while (j < n) {
+        if (src[j] === '\\') {
+          j += 2;
+        } else if (src[j] === quote) {
+          j += 1;
+          break;
+        } else {
+          j += 1;
+        }
+      }
+      out += src.slice(i, j);
+      prevToken = quote;
+      i = j;
+      continue;
+    }
+
+    if (ch === '/' && src[i + 1] === '/') {
+      let j = i + 2;
+      while (j < n && src[j] !== '\n') j += 1;
+      out += ' ';
+      i = j;
+      continue;
+    }
+
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      const j = end === -1 ? n : end + 2;
+      out += ' ';
+      i = j;
+      continue;
+    }
+
+    if (ch === '/' && canStartRegex(prevToken)) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < n) {
+        const rc = src[j];
+        if (rc === '\\') {
+          j += 2;
+        } else if (rc === '[' && !inClass) {
+          inClass = true;
+          j += 1;
+        } else if (rc === ']' && inClass) {
+          inClass = false;
+          j += 1;
+        } else if (rc === '/' && !inClass) {
+          j += 1;
+          while (j < n && /[a-z]/i.test(src[j])) j += 1;
+          break;
+        } else if (rc === '\n') {
+          break;
+        } else {
+          j += 1;
+        }
+      }
+      out += src.slice(i, j);
+      prevToken = '/';
+      i = j;
+      continue;
+    }
+
+    out += ch;
+    if (!/\s/.test(ch)) {
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j += 1;
+        out += src.slice(i + 1, j);
+        prevToken = src.slice(i, j);
+        i = j;
+        continue;
+      }
+      prevToken = ch;
+    }
+    i += 1;
+  }
+  return out;
 }
 
 function getExports(filePath) {
@@ -91,17 +182,25 @@ for (const file of allJsFiles) {
   const src = stripComments(fs.readFileSync(file, 'utf8'));
   const dir = path.dirname(file);
 
-  const importRe = /\b(?:import|export)\s+([^;'"]*?)\s+from\s+['"](\.[^'"]+)['"]/g;
+  const importRe = /\b(import|export)\s+([^;'"]*?)\s+from\s+['"](\.[^'"]+)['"]/g;
   for (const m of src.matchAll(importRe)) {
-    const clause = m[1].trim();
-    const spec = m[2];
+    const kind = m[1];
+    const clause = m[2].trim();
+    const spec = m[3];
     const target = path.resolve(dir, spec);
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
       errors.push(`[import] ${rel(file)}: unresolved relative import '${spec}'`);
       continue;
     }
     const targetExports = getExports(target);
-    if (targetExports.size === 0) continue;
+
+    if (kind === 'import') {
+      const withoutNamed = clause.replace(/\{[^}]*\}/g, '').replace(/\*\s+as\s+[A-Za-z_$][\w$]*/g, '');
+      const defaultPart = withoutNamed.replace(/,/g, '').trim();
+      if (defaultPart && !targetExports.has('default')) {
+        errors.push(`[export] ${rel(file)}: 'default' is not exported by '${spec}'`);
+      }
+    }
 
     const namedMatch = /\{([^}]+)\}/.exec(clause);
     if (namedMatch) {
@@ -131,14 +230,20 @@ for (const file of nonTestJsFiles) {
   const lines = raw.split('\n');
   lines.forEach((line, idx) => {
     const ln = idx + 1;
-    if (/\beval\s*\(/.test(line)) {
+    if (/\beval\s*\(/.test(line) || /\(\s*0\s*,\s*eval\s*\)/.test(line)) {
       errors.push(`[security] ${rel(file)}:${ln}: forbidden 'eval('`);
     }
-    if (/\bnew\s+Function\s*\(/.test(line)) {
-      errors.push(`[security] ${rel(file)}:${ln}: forbidden 'new Function('`);
+    if (/(?:^|[^\w$.])Function\s*\(/.test(line)) {
+      errors.push(`[security] ${rel(file)}:${ln}: forbidden 'Function('`);
     }
-    if (/\.innerHTML\s*=\s*(?!['"`]\s*;)/.test(line) && !line.includes('check-web-allow: innerHTML')) {
+    if (
+      (/\.innerHTML\s*=\s*(?!['"`]\s*;)/.test(line) || /\[['"`]innerHTML['"`]\]\s*=/.test(line)) &&
+      !line.includes('check-web-allow: innerHTML')
+    ) {
       errors.push(`[security] ${rel(file)}:${ln}: forbidden dynamic innerHTML assignment`);
+    }
+    if (/\.insertAdjacentHTML\s*\(/.test(line) && !line.includes('check-web-allow: insertAdjacentHTML')) {
+      errors.push(`[security] ${rel(file)}:${ln}: forbidden insertAdjacentHTML() call`);
     }
     if (/\bconsole\.log\s*\(/.test(line)) {
       warnings.push(`[quality] ${rel(file)}:${ln}: console.log() left in frontend code`);

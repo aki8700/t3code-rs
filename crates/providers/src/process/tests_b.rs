@@ -132,6 +132,7 @@ async fn run_guard_finish_false_skips_second_group_kill() {
             released: release_rx,
             stdin_tx: None,
             control_requests: ControlRequests::default(),
+            approval_changed: Arc::new(tokio::sync::Notify::new()),
             interrupted: Arc::clone(&interrupted),
         },
     );

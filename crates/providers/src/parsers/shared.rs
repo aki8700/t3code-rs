@@ -318,8 +318,29 @@ pub(super) fn retry_after(value: &Value) -> Option<u64> {
     })
 }
 
+fn ceil_non_negative_f64(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let ceiled = value.ceil();
+    if ceiled >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(ceiled as u64)
+    }
+}
+
 pub(super) fn as_u64(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    if let Some(int) = value.as_u64() {
+        return Some(int);
+    }
+    if let Some(float) = value.as_f64() {
+        return ceil_non_negative_f64(float);
+    }
+    let text = value.as_str()?.trim();
+    text.parse::<u64>()
+        .ok()
+        .or_else(|| text.parse::<f64>().ok().and_then(ceil_non_negative_f64))
 }
 
 pub(super) fn is_rate_limit(message: &str) -> bool {

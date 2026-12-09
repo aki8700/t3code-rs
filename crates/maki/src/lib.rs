@@ -51,7 +51,10 @@ pub fn cap_section_utf8(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_owned(), false);
     }
-    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    if max_bytes < SUFFIX.len() {
+        return (utf8_prefix(text, max_bytes).to_owned(), true);
+    }
+    let budget = max_bytes - SUFFIX.len();
     let prefix = utf8_prefix(text, budget);
     let mut out = String::with_capacity(prefix.len() + SUFFIX.len());
     out.push_str(prefix);

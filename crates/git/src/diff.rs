@@ -276,10 +276,11 @@ impl GitManager {
         let mut remaining_patch_bytes = max_total_patch_bytes;
         let mut files = Vec::with_capacity(entries.len());
         for entry in entries {
-            let (additions, deletions) = stats.get(&entry.path).copied().unwrap_or((0, 0));
+            let stat = stats.get(&entry.path).copied();
+            let (additions, deletions) = stat.unwrap_or((0, 0));
             let path = git_path(&entry.path);
             let patch = if remaining_patch_bytes < PATCH_TRUNCATED_MARKER.len() {
-                if ignore_whitespace && additions == 0 && deletions == 0 {
+                if ignore_whitespace && stat.is_none() && entry.status == "M" {
                     continue;
                 }
                 BUDGET_TRUNCATED_MARKER.to_owned()

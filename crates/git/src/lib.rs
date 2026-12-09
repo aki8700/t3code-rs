@@ -83,8 +83,9 @@ fn ensure_inside_repo(root: &Path, path: &Path) -> CoreResult<()> {
     let parent = path
         .parent()
         .ok_or_else(|| git_error("invalid repository-relative path"))?;
+    let canonical_root = root.canonicalize().map_err(git_error)?;
     if let Ok(parent) = parent.canonicalize()
-        && !parent.starts_with(root)
+        && !parent.starts_with(&canonical_root)
     {
         return Err(git_error("path resolves outside repository"));
     }
