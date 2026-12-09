@@ -5,6 +5,14 @@ use t3_core::{AuthConfig, ProviderId, Run, RunStatus, Store, ThreadStatus};
 use t3_server::router;
 use uuid::Uuid;
 
+struct RemoveDirGuard(std::path::PathBuf);
+
+impl Drop for RemoveDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test]
 async fn project_patch_workspace_meta_and_instructions_injection() {
     let tmp = TempDir::new();
@@ -27,6 +35,7 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
     let home = std::env::home_dir().unwrap();
     let global_name = format!("global-{}", Uuid::new_v4());
     let global_skill = home.join(".agents/skills").join(&global_name);
+    let global_skill_guard = RemoveDirGuard(global_skill.clone());
     std::fs::create_dir_all(&global_skill).unwrap();
     std::fs::write(
         global_skill.join("SKILL.md"),
@@ -91,7 +100,7 @@ async fn project_patch_workspace_meta_and_instructions_injection() {
             .iter()
             .any(|f| f == "src/main.rs")
     );
-    let _ = std::fs::remove_dir_all(global_skill);
+    drop(global_skill_guard);
 
     // First turn in a new thread receives the project instructions prefix.
     let thread = json_req(

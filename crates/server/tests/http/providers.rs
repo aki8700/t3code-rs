@@ -1247,12 +1247,17 @@ async fn gemini_app_workers_queue_and_report_full_thread_answers() {
     let mut completed = std::collections::HashSet::new();
     tokio::time::timeout(Duration::from_secs(110), async {
         while completed.len() < ids.len() {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("event stream closed: {err}"),
+            };
             if let WsServerMessage::RunStatusChanged {
                 thread_id,
                 status,
                 error,
                 ..
-            } = events.recv().await.unwrap()
+            } = event
                 && ids.contains(&thread_id)
                 && status != RunStatus::Queued
             {
@@ -1294,12 +1299,17 @@ async fn gemini_app_workers_queue_and_report_full_thread_answers() {
     .await;
     tokio::time::timeout(Duration::from_secs(65), async {
         loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("event stream closed: {err}"),
+            };
             if let WsServerMessage::RunStatusChanged {
                 thread_id,
                 status,
                 error,
                 ..
-            } = events.recv().await.unwrap()
+            } = event
                 && thread_id == ids[1]
                 && status != RunStatus::Queued
             {
