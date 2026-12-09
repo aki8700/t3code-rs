@@ -183,11 +183,15 @@ impl SqliteStore {
             immediate_tx(connection, |tx| {
             let changed = tx
                 .execute(
-                    "UPDATE runs SET prompt = ?3 WHERE id = ?1 AND thread_id = ?2 AND status = ?4",
+                    "UPDATE runs SET prompt = ?3, provider = ?4, model = ?5, effort = ?6
+                     WHERE id = ?1 AND thread_id = ?2 AND status = ?7",
                     params![
                         run_id.to_string(),
                         thread_id.to_string(),
                         prompt,
+                        encode(&input.model_selection.provider)?,
+                        &input.model_selection.model,
+                        &input.model_selection.effort,
                         encode(&RunStatus::Queued)?
                     ],
                 )
@@ -426,9 +430,10 @@ impl SqliteStore {
                 let now = timestamp(Utc::now());
                 let run = tx
                     .query_row(
-                        "UPDATE runs SET status = ?2, provider_session_id = ?3,
-                        started_at = CASE WHEN restart_resumes > 0 THEN started_at ELSE ?4 END
-                     WHERE id = ?1 AND status = ?5
+                        "UPDATE runs SET status = ?2, provider = ?3, model = ?4, effort = ?5,
+                        provider_session_id = ?6,
+                        started_at = CASE WHEN restart_resumes > 0 THEN started_at ELSE ?7 END
+                     WHERE id = ?1 AND status = ?8
                      RETURNING id, thread_id, ordinal, provider, model, effort, status, prompt,
                         provider_session_id, input_tokens, output_tokens, cache_read_tokens,
                         cache_creation_tokens, reasoning_tokens, duration_ms, error_message,
@@ -436,6 +441,9 @@ impl SqliteStore {
                         params![
                             id.to_string(),
                             encode(&RunStatus::Running)?,
+                            encode(&selection.provider)?,
+                            &selection.model,
+                            &selection.effort,
                             session,
                             now,
                             encode(&RunStatus::Queued)?
