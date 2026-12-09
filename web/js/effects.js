@@ -976,19 +976,29 @@ export function createEffects({ store }) {
           }))));
       };
       renderList();
+      let submitting = false;
+      const submitBtn = h('button', { class: 'btn primary', type: 'submit', text: '追加' });
       body.append(h('form', {
         class: 'form',
         onsubmit: async (e) => {
           e.preventDefault();
+          if (submitting) return;
+          submitting = true;
+          submitBtn.disabled = true;
           try {
             const p = await api('/api/projects', { method: 'POST', json: { title: title.value.trim(), workspace_root: root.value.trim() } });
             dispatch({ type: 'SET_SHOW_EMPTY', showEmpty: true });
             await loadProjects();
             close(); goHome(p.id); toast('プロジェクトを追加しました', 'ok');
-          } catch (err) { toast(`追加に失敗: ${err.message}`, 'err'); }
+          } catch (err) {
+            toast(`追加に失敗: ${err.message}`, 'err');
+          } finally {
+            submitting = false;
+            submitBtn.disabled = false;
+          }
         },
       }, field('名前', title), field('ワークスペースのパス', root, 'サーバーから見える絶対パス（git リポジトリ推奨）。削除してもファイルは消えません。'),
-      h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'submit', text: '追加' }))), list);
+      h('div', { class: 'actions' }, submitBtn)), list);
       setTimeout(() => title.focus(), 0);
     });
   }
@@ -1163,7 +1173,7 @@ export function createEffects({ store }) {
           const groups = groupHits(Array.isArray(r) ? r : [], terms);
           draw(groups, terms);
           note.textContent = groups.length ? `${groups.length}スレッド` : '一致なし';
-        } catch (e) { note.textContent = `検索に失敗: ${e.message}`; }
+        } catch (e) { if (my !== seq) return; note.textContent = `検索に失敗: ${e.message}`; }
       }, 120);
       inp.addEventListener('input', run);
       inp.addEventListener('keydown', (e) => {
@@ -1823,5 +1833,5 @@ export function createEffects({ store }) {
     setInterval(() => { if (!document.hidden) renderLimitSurfaces(); }, 30000);
   }
 
-  return { boot, wire, openBoard, goHome, openThread, renderAll };
+  return { boot, wire, openBoard, goHome, openThread, renderAll, projectDialog, searchDialog };
 }
