@@ -647,6 +647,8 @@ export function createTimelineView({
     const lr = latestRun();
     if (lr && !items.some((it) => it.run_id === lr.id)) { const f = runFooter(lr); if (f) frag.append(f); }
     for (const o of S.optimistic) if (o.threadId === d.thread.id) frag.append(optimisticEl(o));
+    const activeShells = same ? $$q('.shell-live', root) : [];
+    for (const sh of activeShells) frag.append(sh);
     frag.append(hFn('div', { id: 'live' }));
     if (!items.length && !isBusyFn(d.thread.status)) frag.prepend(hFn('div', { class: 'blank' }, hFn('p', { text: 'まだメッセージはありません。下の入力欄から始めてください。' })));
     $$q('.steps', frag).forEach((g) => { if (!g.closest('.work-fold') && expanded.has(g.dataset.run)) { g.classList.add('expanded'); labelSteps(g); } });

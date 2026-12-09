@@ -168,6 +168,7 @@ function makeHarness(overrides = {}) {
         const walk = (node) => {
           for (const c of node.children || []) {
             if (sel === '.run-group' && c.classList.contains('run-group')) out.push(c);
+            if (sel === '.shell-live' && c.classList.contains('shell-live')) out.push(c);
             walk(c);
           }
         };
@@ -280,4 +281,34 @@ test('renderApprovals removes a request when the server reports it is already go
   assert.equal(state.pending.has('t1'), false);
   assert.equal(els.get('#approval').children.length, 0);
   assert.equal(calls.sidebarSoon, 1);
+});
+
+test('renderTimeline preserves active .shell-live cards before #live on same-thread rerender', () => {
+  const { view, state, els } = makeHarness({
+    state: {
+      detail: {
+        thread: { id: 't1', status: 'running', title: 'Thread 1' },
+        runs: [{ id: 'r1', status: 'running', provider: 'claude', model: 'sonnet', duration_ms: 0 }],
+        items: [{ id: 'i1', run_id: 'r1', kind: 'user_message', created_at: '2026-01-01T00:00:00Z', payload: { text: 'hi' } }],
+        has_more: false,
+        total_items: 1,
+        handoffs: [],
+      },
+    },
+  });
+
+  view.renderTimeline();
+  const root = els.get('#timeline');
+  const liveBefore = root.querySelector('#live');
+  const shellCard = makeEl('div', { class: 'shell-live', dataset: { exec: 'ex-live' } });
+  liveBefore.before(shellCard);
+
+  state.detail.items.push({ id: 'i2', run_id: 'r1', kind: 'assistant_message', created_at: '2026-01-01T00:00:01Z', payload: { text: 'working' } });
+  view.renderTimeline();
+
+  const liveAfter = root.querySelector('#live');
+  const shellIdx = root.children.indexOf(shellCard);
+  const liveIdx = root.children.indexOf(liveAfter);
+  assert.ok(shellIdx >= 0, 'shell-live card must remain mounted');
+  assert.ok(shellIdx < liveIdx, 'shell-live card must appear before #live');
 });

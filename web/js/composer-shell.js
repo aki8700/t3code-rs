@@ -439,7 +439,11 @@ export function createComposerShell({
 
   function shellAppendChunk(execId, stream, chunk) {
     const s = liveShells.get(execId);
-    if (!s || !s.el.isConnected) return;
+    if (!s) return;
+    if (!s.el.isConnected && s.threadId && s.threadId === S.threadId) {
+      const live = q('#live');
+      if (live?.isConnected) live.before(s.el);
+    }
     const text = String(chunk ?? '');
     if (!text) return;
     s.out.append(elH('span', { class: stream === 'stderr' ? 'sh-err' : 'sh-out', text }));
@@ -448,7 +452,7 @@ export function createComposerShell({
       s.chars -= (s.out.firstChild.textContent || '').length;
       s.out.firstChild.remove();
     }
-    if (S.stick) scrollBottom();
+    if (s.el.isConnected && S.stick) scrollBottom();
   }
 
   function shellFinish(m) {
@@ -464,6 +468,10 @@ export function createComposerShell({
     const bad = m.timed_out || m.cancelled || (m.exit_code != null && m.exit_code !== 0);
     if (m.thread_id != null && !m.item_id && bad) {
       showToast(m.timed_out ? `タイムアウトしました: $ ${label}` : m.cancelled ? `キャンセルしました: $ ${label}` : `exit ${m.exit_code}: $ ${label}`, 'warn', 5000);
+    }
+    if (!s.el.isConnected && s.threadId && s.threadId === S.threadId) {
+      const live = q('#live');
+      if (live?.isConnected) live.before(s.el);
     }
     s.el.classList.add('done');
     s.status.replaceChildren(
@@ -808,13 +816,18 @@ export function createComposerShell({
 
     const shell = parseShellInput(text);
     if (shell) {
-      await runShellCommand(shell.command);
+      sending = true; syncSendEnabled();
+      try { await runShellCommand(shell.command); }
+      finally { sending = false; renderComposer(); }
       return;
     }
 
     const slash = parseSlashInput(text);
     if (slash) {
-      const res = await executeSlashCommand(slash);
+      let res;
+      sending = true; syncSendEnabled();
+      try { res = await executeSlashCommand(slash); }
+      finally { sending = false; renderComposer(); }
       if (res.handled) return;
       if (res.overrideText) text = res.overrideText;
     }
