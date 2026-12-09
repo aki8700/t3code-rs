@@ -7,11 +7,8 @@ use uuid::Uuid;
 
 impl RunCoordinator {
     pub async fn stored_context(&self, thread_id: Uuid) -> Option<LiveContextUsage> {
-        self.0
-            .store
-            .stored_thread_context(thread_id)
-            .await
-            .map(|ctx| LiveContextUsage {
+        match self.0.store.stored_thread_context(thread_id).await {
+            Ok(Some(ctx)) => Some(LiveContextUsage {
                 run_id: ctx.run_id,
                 provider: ctx.provider,
                 model: ctx.model,
@@ -21,7 +18,13 @@ impl RunCoordinator {
                 output_tokens: ctx.output_tokens,
                 cache_read_tokens: ctx.cache_read_tokens,
                 cache_write_tokens: ctx.cache_write_tokens,
-            })
+            }),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, %thread_id, "Could not load stored thread context");
+                None
+            }
+        }
     }
 
     pub async fn persist_context(&self, thread_id: Uuid, snap: &LiveContextUsage) {

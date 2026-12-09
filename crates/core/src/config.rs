@@ -395,7 +395,10 @@ impl ServerConfig {
                 }
             }
             AuthConfig::Bearer { token } => {
-                if token.len() < 16 {
+                if token.trim().len() < 16
+                    || token != token.trim()
+                    || token.chars().any(char::is_control)
+                {
                     return Err(ConfigError::InvalidBearerToken);
                 }
             }
@@ -405,7 +408,9 @@ impl ServerConfig {
                 jwks_url_override,
                 ..
             } => {
-                if team_domain.trim().is_empty() || audience.trim().is_empty() {
+                if validate_cloudflare_team_domain(team_domain).is_err()
+                    || audience.trim().is_empty()
+                {
                     return Err(ConfigError::InvalidCloudflareAccess);
                 }
                 if let Some(url) = jwks_url_override {
@@ -438,6 +443,32 @@ impl ServerConfig {
             _ => Vec::new(),
         }
     }
+}
+
+fn validate_cloudflare_team_domain(team_domain: &str) -> Result<(), ConfigError> {
+    if team_domain.is_empty() || team_domain.chars().any(char::is_whitespace) {
+        return Err(ConfigError::InvalidCloudflareAccess);
+    }
+    let candidate = if team_domain.contains("://") {
+        if !team_domain.starts_with("https://") {
+            return Err(ConfigError::InvalidCloudflareAccess);
+        }
+        team_domain.to_owned()
+    } else {
+        format!("https://{team_domain}")
+    };
+    let url = Url::parse(&candidate).map_err(|_| ConfigError::InvalidCloudflareAccess)?;
+    if url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(url.path().is_empty() || url.path() == "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConfigError::InvalidCloudflareAccess);
+    }
+    Ok(())
 }
 
 pub fn parse_jwks_override(value: &str) -> Result<Url, ConfigError> {
@@ -783,5 +814,64 @@ mod tests {
                 .data_dir
                 .join("runtime_settings.json")
         );
+    }
+
+    #[test]
+    fn bearer_token_rejects_whitespace_only_trimmed_or_control_tokens() {
+        for (token, allowed) in [
+            ("0123456789abcdef", true),
+            ("super-secret-token-123456", true),
+            ("test-bearer-token +!%", true),
+            ("                ", false),
+            ("  0123456789abcdef", false),
+            ("0123456789abcdef  ", false),
+            ("   short-token   ", false),
+            ("0123456789abcde\t", false),
+            ("01234567\n89abcdef", false),
+            ("short-token", false),
+        ] {
+            let cfg = ServerConfig {
+                auth: AuthConfig::Bearer {
+                    token: token.into(),
+                },
+                ..Default::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), allowed, "{token:?}");
+        }
+    }
+
+    #[test]
+    fn cloudflare_team_domain_rejects_empty_host_http_paths_and_whitespace() {
+        for (team_domain, allowed) in [
+            ("myteam.cloudflareaccess.com", true),
+            ("https://myteam.cloudflareaccess.com", true),
+            ("https://myteam.cloudflareaccess.com/", true),
+            ("https://", false),
+            ("http:///", false),
+            ("http://evil.com", false),
+            ("myteam.cloudflareaccess.com/evil", false),
+            ("https://myteam.cloudflareaccess.com/evil", false),
+            ("myteam.cloudflareaccess.com evil", false),
+            (" myteam.cloudflareaccess.com", false),
+            ("myteam.cloudflareaccess.com?foo=bar", false),
+            ("user@myteam.cloudflareaccess.com", false),
+        ] {
+            let cfg = ServerConfig {
+                auth: AuthConfig::CloudflareAccess {
+                    team_domain: team_domain.into(),
+                    audience: "aud-123".into(),
+                    allowed_emails: vec![],
+                    jwks_url_override: None,
+                },
+                ..Default::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), allowed, "{team_domain:?}");
+            if allowed {
+                assert_eq!(
+                    cfg.allowed_outbound_urls(),
+                    vec!["https://myteam.cloudflareaccess.com/cdn-cgi/access/certs"]
+                );
+            }
+        }
     }
 }

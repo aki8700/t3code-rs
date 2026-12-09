@@ -131,10 +131,10 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
             }
         }
         ProviderId::OpenCode => {
-            if lower.contains("9b")
-                || lower.contains("4b")
-                || lower.contains("7b")
-                || lower.contains("8b")
+            if has_size_token(&lower, "9b")
+                || has_size_token(&lower, "4b")
+                || has_size_token(&lower, "7b")
+                || has_size_token(&lower, "8b")
             {
                 32_768
             } else {
@@ -146,6 +146,16 @@ pub fn context_window_for(provider: ProviderId, model: &str) -> u64 {
         ProviderId::Mock => 200_000,
         _ => 0,
     }
+}
+
+fn has_size_token(haystack: &str, token: &str) -> bool {
+    haystack.match_indices(token).any(|(start, _)| {
+        let prev = haystack[..start].chars().next_back();
+        let next = haystack[start + token.len()..].chars().next();
+        let prev_ok = prev.is_none_or(|ch| !ch.is_ascii_digit());
+        let next_ok = next.is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        prev_ok && next_ok
+    })
 }
 
 fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
@@ -173,5 +183,42 @@ fn model(provider: ProviderId, id: &str, tier: ModelTier) -> ModelSpec {
         is_local: false,
         is_free: false,
         context_window: context_window_for(provider, id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_context_window_uses_token_boundaries_for_small_models() {
+        for small in [
+            "local-uncensored/uncensored-4b",
+            "local/mistral-7b-instruct",
+            "local/llama3-8b",
+            "win10-ds4p/ds4p-9b-heretic",
+            "4b",
+        ] {
+            assert_eq!(
+                context_window_for(ProviderId::OpenCode, small),
+                32_768,
+                "{small}"
+            );
+        }
+        for large in [
+            "local/qwen2.5-14b",
+            "local/mistral-24b",
+            "local/gemma3-27b",
+            "local/model-128b",
+            "local/model-4bit",
+            "opencode/flint-40b-free",
+            "local/gemma4-31b",
+        ] {
+            assert_eq!(
+                context_window_for(ProviderId::OpenCode, large),
+                128_000,
+                "{large}"
+            );
+        }
     }
 }
