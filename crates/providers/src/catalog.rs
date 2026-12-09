@@ -199,7 +199,11 @@ mod tests {
             "win10-ds4p/ds4p-9b-heretic",
             "4b",
         ] {
-            assert_eq!(context_window_for(ProviderId::OpenCode, small), 32_768, "{small}");
+            assert_eq!(
+                context_window_for(ProviderId::OpenCode, small),
+                32_768,
+                "{small}"
+            );
         }
         for large in [
             "local/qwen2.5-14b",
@@ -210,7 +214,11 @@ mod tests {
             "opencode/flint-40b-free",
             "local/gemma4-31b",
         ] {
-            assert_eq!(context_window_for(ProviderId::OpenCode, large), 128_000, "{large}");
+            assert_eq!(
+                context_window_for(ProviderId::OpenCode, large),
+                128_000,
+                "{large}"
+            );
         }
     }
 }

@@ -989,7 +989,10 @@ mod tests {
 
     #[test]
     fn inline_code_normalizes_newlines_to_prevent_span_breakout() {
-        assert_eq!(inline_code("feat/x\n\n## Forged\r\nline"), "`feat/x  ## Forged line`");
+        assert_eq!(
+            inline_code("feat/x\n\n## Forged\r\nline"),
+            "`feat/x  ## Forged line`"
+        );
         let mut thread = sample_thread("Inline Breakout");
         thread.branch = Some("feat/x\n\n## Forged".into());
         let md = render_thread_markdown(&thread, &[], &[]);
