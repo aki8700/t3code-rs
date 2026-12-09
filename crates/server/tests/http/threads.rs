@@ -369,11 +369,15 @@ printf '%s\n' '{"type":"turn.completed"}'
     .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if matches!(events.recv().await.unwrap(), WsServerMessage::Delta { thread_id, .. } if thread_id == id) {
-                break;
+            match events.recv().await {
+                Ok(WsServerMessage::Delta { thread_id, .. }) if thread_id == id => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(err) => panic!("event stream closed: {err}"),
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let token = std::fs::read_to_string(tmp.0.join("mcp-token")).unwrap();
     let call = |thread_id: Uuid| {
         request(
@@ -453,11 +457,15 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"fixture-agy","stat
     .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if matches!(events.recv().await.unwrap(), WsServerMessage::Delta { thread_id, .. } if thread_id == id) {
-                break;
+            match events.recv().await {
+                Ok(WsServerMessage::Delta { thread_id, .. }) if thread_id == id => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(err) => panic!("event stream closed: {err}"),
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let token = std::fs::read_to_string(tmp.0.join("mcp-token")).unwrap();
     let call = || {
         request(
