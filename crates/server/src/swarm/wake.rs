@@ -98,8 +98,12 @@ impl RunCoordinator {
     ) -> CoreResult<(SwarmBoardSnapshot, SwarmPostResult)> {
         let board_guard = self.lock_board(caller_id).await?;
         let guard = board_guard.lock_thread(caller_id).await;
-        let _ = self.ensure_deliveries_loaded(caller_id).await;
-        let depth = self.wake_depth(caller_id);
+        let depth = if sender_override == Some("user") {
+            0
+        } else {
+            let _ = self.ensure_deliveries_loaded(caller_id).await;
+            self.wake_depth(caller_id)
+        };
         self.post_locked(
             &guard,
             caller_id,
@@ -274,7 +278,7 @@ impl RunCoordinator {
                 } else {
                     Some(preserved.remove(0))
                 };
-                let run_id = if let Some(delivery) = queued {
+                if let Some(delivery) = queued {
                     let Some(mut run) = store.queued_run(target.id, delivery.run_id).await? else {
                         continue;
                     };
@@ -302,27 +306,34 @@ impl RunCoordinator {
                             },
                         )
                         .await?;
-                        run.id
                     } else {
                         let mut message = queued_message(prompt);
-                        message.mode_ceiling =
+                        let wake_depth = coalesced_wake_depth(delivery.wake_depth, depth);
+                        let mode_ceiling =
                             stricter_mode_ceiling(delivery.mode_ceiling, effective_ceiling);
-                        self.send_locked(
-                            guard,
-                            target.clone(),
-                            message,
-                            coalesced_wake_depth(delivery.wake_depth, depth),
-                            false,
+                        message.mode_ceiling = mode_ceiling;
+                        let run_id = self
+                            .send_locked(guard, target.clone(), message, wake_depth, false)
+                            .await?;
+                        self.record_delivery(
+                            target.id,
+                            WakeDelivery {
+                                run_id,
+                                from: cursor,
+                                to: last.seq,
+                                redeliveries: delivery.redeliveries.max(redeliveries),
+                                wake_depth,
+                                mode_ceiling,
+                            },
                         )
-                        .await?
+                        .await?;
                     }
                 } else {
                     let mut message = queued_message(prompt);
                     message.mode_ceiling = effective_ceiling;
-                    self.send_locked(guard, target.clone(), message, depth, false)
-                        .await?
-                };
-                if queued.is_none() {
+                    let run_id = self
+                        .send_locked(guard, target.clone(), message, depth, false)
+                        .await?;
                     self.record_delivery(
                         target.id,
                         WakeDelivery {

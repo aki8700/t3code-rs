@@ -453,6 +453,7 @@ async fn t3_74_measurement_fixtures() {
             resume_session_id: None,
             attachments: Vec::new(),
             mcp_injection: None,
+            tool_profile: t3_core::McpToolProfile::Base,
             harness_kind: t3_core::HarnessKind::Standard,
         };
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
