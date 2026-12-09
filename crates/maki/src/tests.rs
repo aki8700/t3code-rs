@@ -429,9 +429,26 @@ fn cap_section_utf8_preserves_multibyte_boundaries_and_marks_truncation() {
     assert_eq!(capped, "あい\n[truncated]");
     assert!(capped.len() <= 19);
 
+    let (exact_suffix, exact_truncated) = cap_section_utf8(jp, 12);
+    assert!(exact_truncated);
+    assert_eq!(exact_suffix, "\n[truncated]");
+    assert!(exact_suffix.len() <= 12);
+
     let (tiny, tiny_truncated) = cap_section_utf8(jp, 5);
     assert!(tiny_truncated);
-    assert_eq!(tiny, "\n[truncated]");
+    assert_eq!(tiny, "あ");
+    assert!(tiny.len() <= 5);
+
+    let (zero, zero_truncated) = cap_section_utf8(jp, 0);
+    assert!(zero_truncated);
+    assert_eq!(zero, "");
+    assert!(zero.is_empty());
+
+    for max_bytes in 0..=jp.len() {
+        let (out, is_truncated) = cap_section_utf8(jp, max_bytes);
+        assert!(out.len() <= max_bytes, "max_bytes={max_bytes}, out={out:?}");
+        assert_eq!(is_truncated, max_bytes < jp.len());
+    }
 }
 
 #[test]

@@ -618,3 +618,112 @@ async fn remove_worktree_recovers_from_deleted_and_corrupted_worktree() {
     .into_owned();
     assert!(!listed_after.contains(&wt_corrupt.display().to_string()));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_worktree_refuses_parent_dir_and_symlink_escape_recovery() {
+    use std::os::unix::fs::symlink;
+
+    let temp = Repo::temp_dir();
+    let repo = temp.0.join("repo");
+    Repo::init(&repo).await;
+    let worktrees_root = temp.0.join("worktrees");
+    fs::create_dir_all(&worktrees_root).unwrap();
+    let outside = temp.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "do not delete").unwrap();
+
+    let manager = GitManager::new(worktrees_root.clone());
+
+    let traversal = worktrees_root.join("..").join("outside");
+    assert!(manager.remove_worktree(&repo, &traversal).await.is_err());
+    assert!(outside.join("keep.txt").exists());
+
+    let link_outside = worktrees_root.join("symlink-outside");
+    symlink(&outside, &link_outside).unwrap();
+    assert!(manager.remove_worktree(&repo, &link_outside).await.is_err());
+    assert!(outside.join("keep.txt").exists());
+    assert!(link_outside.symlink_metadata().is_ok());
+
+    let sibling = worktrees_root.join("real-dir");
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(sibling.join("keep.txt"), "keep").unwrap();
+    let link_inside = worktrees_root.join("symlink-inside");
+    symlink(&sibling, &link_inside).unwrap();
+    assert!(manager.remove_worktree(&repo, &link_inside).await.is_err());
+    assert!(sibling.join("keep.txt").exists());
+    assert!(link_inside.symlink_metadata().is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discard_file_works_inside_symlinked_repo_and_blocks_escape() {
+    use std::os::unix::fs::symlink;
+
+    let temp = Repo::temp_dir();
+    let real_repo = temp.0.join("real-repo");
+    Repo::init(&real_repo).await;
+    let link_repo = temp.0.join("link-repo");
+    symlink(&real_repo, &link_repo).unwrap();
+
+    fs::create_dir_all(link_repo.join("sub")).unwrap();
+    fs::write(link_repo.join("sub/untracked.txt"), "temp\n").unwrap();
+    assert!(ensure_inside_repo(&link_repo, &link_repo.join("sub/untracked.txt")).is_ok());
+    GitManager::discard_file(&link_repo, "sub/untracked.txt")
+        .await
+        .unwrap();
+    assert!(!real_repo.join("sub/untracked.txt").exists());
+
+    let outside = temp.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "keep\n").unwrap();
+    symlink(&outside, real_repo.join("escape")).unwrap();
+    assert!(
+        GitManager::discard_file(&link_repo, "escape/secret.txt")
+            .await
+            .is_err()
+    );
+    assert!(outside.join("secret.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn diff_trees_exhausted_budget_ignore_whitespace_keeps_non_whitespace_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new().await;
+    fs::write(repo.0.join("ws.txt"), "hello world\n").unwrap();
+    fs::write(repo.0.join("rename_me.txt"), "same line\n".repeat(10)).unwrap();
+    fs::write(repo.0.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
+    fs::write(repo.0.join("mode.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    let tree_before = GitManager::snapshot_tree(&repo.0).await.unwrap().unwrap();
+
+    fs::write(repo.0.join("ws.txt"), "hello   world\n").unwrap();
+    fs::rename(repo.0.join("rename_me.txt"), repo.0.join("renamed.txt")).unwrap();
+    fs::write(repo.0.join("bin.dat"), [0u8, 1, 2, 4]).unwrap();
+    fs::write(repo.0.join("empty_added.txt"), "").unwrap();
+    fs::set_permissions(repo.0.join("mode.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let tree_after = GitManager::snapshot_tree(&repo.0).await.unwrap().unwrap();
+
+    let diff = GitManager::diff_trees_with_budget(&repo.0, &tree_before, &tree_after, true, 0)
+        .await
+        .unwrap();
+
+    assert!(!diff.files.iter().any(|f| f.path == "ws.txt"));
+    for expected in ["bin.dat", "renamed.txt", "empty_added.txt", "mode.sh"] {
+        let file = diff
+            .files
+            .iter()
+            .find(|f| f.path == expected)
+            .unwrap_or_else(|| panic!("missing {expected} in diff"));
+        assert_eq!(file.patch, BUDGET_TRUNCATED_MARKER);
+    }
+    let renamed = diff.files.iter().find(|f| f.path == "renamed.txt").unwrap();
+    assert!(renamed.status.starts_with('R'));
+    let added = diff
+        .files
+        .iter()
+        .find(|f| f.path == "empty_added.txt")
+        .unwrap();
+    assert_eq!(added.status, "A");
+}
