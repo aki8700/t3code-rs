@@ -449,6 +449,7 @@ impl Store for SqliteStore {
     }
 
     async fn search_fts(&self, query: &str, limit: usize) -> CoreResult<Vec<SearchHit>> {
+        let query = query.replace('\0', "");
         let query = query.trim().to_owned();
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
