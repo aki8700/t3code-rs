@@ -154,10 +154,18 @@ export const isNarrow = () => matchMedia('(max-width: 860px)').matches;
 export const hashNum = (s) => { let n = 0; for (const c of String(s)) n = (n * 31 + c.codePointAt(0)) >>> 0; return n; };
 export const compactPath = (p) => { const parts = String(p).split('/').filter(Boolean); return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : String(p); };
 export function kindLetter(k) {
-  k = String(k || 'M').toLowerCase();
-  if (/^(a|add|new|creat|untracked|\?)/.test(k)) return 'A';
-  if (/^(d|del|remov)/.test(k)) return 'D';
-  if (/^(r|ren|mov)/.test(k)) return 'R';
+  const raw = String(k || 'M').trim();
+  if (!raw) return 'M';
+  const low = raw.toLowerCase();
+  if (raw.length <= 2 && /^[madrcu?!]+$/.test(low)) {
+    if (low.includes('d')) return 'D';
+    if (low.includes('r')) return 'R';
+    if (low.includes('a') || low.includes('c') || low.includes('?')) return 'A';
+    return 'M';
+  }
+  if (/^(d|del|remov)/.test(low)) return 'D';
+  if (/^(r|ren|mov)/.test(low)) return 'R';
+  if (/^(a|add|new|creat|cop|untracked|\?)/.test(low)) return 'A';
   return 'M';
 }
 
