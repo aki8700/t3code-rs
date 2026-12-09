@@ -80,6 +80,7 @@ export function createWsClient({
     state.ws = ws;
     onStatus?.('retry', '接続中…');
     ws.onopen = () => {
+      if (state.ws !== ws) return;
       state.wsOk = true;
       backoff = 500;
       state.subscribed.clear();
@@ -90,6 +91,7 @@ export function createWsClient({
       pingTimer = setIntervalFn(() => wsSend({ type: 'ping' }), 25000);
     };
     ws.onmessage = (ev) => {
+      if (state.ws !== ws) return;
       let m;
       try {
         m = JSON.parse(ev.data);
@@ -98,13 +100,19 @@ export function createWsClient({
       }
       try {
         if (m.type === 'hello') seqTracker.reset();
-        else if (m.type === 'events_lost' || seqTracker.observe(m.seq).gap) onResync?.(m);
+        else if (m.type === 'events_lost') onResync?.(m);
+        else {
+          const obs = seqTracker.observe(m.seq);
+          if (obs.duplicate) return;
+          if (obs.gap) onResync?.(m);
+        }
         onEvent?.(m);
       } catch (e) {
         onMessageError?.(e);
       }
     };
     ws.onclose = () => {
+      if (state.ws !== ws) return;
       state.wsOk = false;
       state.subscribed.clear();
       clearIntervalFn(pingTimer);
@@ -113,6 +121,7 @@ export function createWsClient({
       scheduleReconnect();
     };
     ws.onerror = () => {
+      if (state.ws !== ws) return;
       try {
         ws.close();
       } catch { /* noop */ }

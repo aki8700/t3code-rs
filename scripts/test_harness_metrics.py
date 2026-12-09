@@ -130,6 +130,31 @@ class HarnessMetricsTests(unittest.TestCase):
                                        cache_creation_tokens=0)
         self.assertEqual(hm.summarize([claude_reasoning_example])["total_tokens"], 100)
 
+    def test_naive_and_offset_timestamps_normalize_to_utc(self):
+        # Naive --compare-before must not raise TypeError against Z-suffixed rows
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = hm.main(["--db", self.db, "--compare-before", "2026-01-03T00:00:00", "--json"])
+        self.assertEqual(result, 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["comparison"]["before"]["runs"], 2)
+        self.assertEqual(report["comparison"]["after"]["runs"], 2)
+
+        # Offset --since / --until normalize to UTC before SQL comparison
+        rows = hm.load_rows(
+            self.db,
+            since="2026-01-02T09:00:00+09:00",
+            until="2026-01-04T09:00:00+09:00",
+        )
+        self.assertEqual([r["id"] for r in rows], ["r2", "r3"])
+
+        # Naive --since / --until also normalize cleanly to UTC
+        naive_rows = hm.load_rows(
+            self.db,
+            since="2026-01-02T00:00:00",
+            until="2026-01-04T00:00:00",
+        )
+        self.assertEqual([r["id"] for r in naive_rows], ["r2", "r3"])
 
 if __name__ == "__main__":
     unittest.main()
