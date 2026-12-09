@@ -811,12 +811,18 @@ pub enum DiffFileStatus {
 impl DiffFileStatus {
     pub fn from_git_status(status: &str) -> Self {
         let trimmed = status.trim();
-        if trimmed.eq_ignore_ascii_case("A") || trimmed.eq_ignore_ascii_case("added") {
+        let is_deleted_xy = trimmed.len() == 2
+            && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+            && trimmed.bytes().any(|b| b.eq_ignore_ascii_case(&b'D'));
+        if trimmed.eq_ignore_ascii_case("D")
+            || trimmed.eq_ignore_ascii_case("deleted")
+            || is_deleted_xy
+        {
+            Self::Deleted
+        } else if trimmed.eq_ignore_ascii_case("A") || trimmed.eq_ignore_ascii_case("added") {
             Self::Added
         } else if trimmed.eq_ignore_ascii_case("M") || trimmed.eq_ignore_ascii_case("modified") {
             Self::Modified
-        } else if trimmed.eq_ignore_ascii_case("D") || trimmed.eq_ignore_ascii_case("deleted") {
-            Self::Deleted
         } else if trimmed.eq_ignore_ascii_case("??") || trimmed.eq_ignore_ascii_case("untracked") {
             Self::Untracked
         } else if trimmed.starts_with('R') || trimmed.eq_ignore_ascii_case("renamed") {
@@ -1355,6 +1361,31 @@ mod tests {
             DiffFileStatus::from_git_status("R100"),
             DiffFileStatus::Renamed
         );
+    }
+
+    #[test]
+    fn diff_file_status_treats_xy_deletion_codes_as_deleted_and_raises_risk() {
+        for code in ["MD", "AD", "DD", "UD", "DU", "RD", "CD"] {
+            assert_eq!(
+                DiffFileStatus::from_git_status(code),
+                DiffFileStatus::Deleted,
+                "expected {code} to map to Deleted"
+            );
+            let risk = classify_diff_risk(&[DiffFile {
+                path: "crates/server/src/worker.rs".into(),
+                status: code.into(),
+                additions: 0,
+                deletions: 10,
+                patch: String::new(),
+            }]);
+            assert_eq!(risk.tier, UndoTier::Cleanup, "status {code}");
+            assert!(
+                risk.reasons
+                    .iter()
+                    .any(|reason| reason.contains("non-test source file deleted")),
+                "status {code}"
+            );
+        }
     }
 }
 

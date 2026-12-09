@@ -767,14 +767,24 @@ async fn read_capped_streaming<R: AsyncRead + Unpin>(
                 });
             }
         };
-        if !pending_utf8.is_empty() {
-            emit(String::from_utf8_lossy(&pending_utf8).into_owned());
-        }
-        if let Some(marker) = &marker {
-            emit(marker.clone());
-        }
-        if !tail.is_empty() {
-            emit(String::from_utf8_lossy(tail.make_contiguous()).into_owned());
+        if raw_omitted == 0 {
+            if !pending_utf8.is_empty() || !tail.is_empty() {
+                let mut combined =
+                    Vec::with_capacity(pending_utf8.len().saturating_add(tail.len()));
+                combined.extend_from_slice(&pending_utf8);
+                combined.extend(tail.iter().copied());
+                emit(String::from_utf8_lossy(&combined).into_owned());
+            }
+        } else {
+            if !pending_utf8.is_empty() {
+                emit(String::from_utf8_lossy(&pending_utf8).into_owned());
+            }
+            if let Some(marker) = &marker {
+                emit(marker.clone());
+            }
+            if !tail.is_empty() {
+                emit(String::from_utf8_lossy(tail.make_contiguous()).into_owned());
+            }
         }
     }
 
@@ -1026,5 +1036,55 @@ mod tests {
         assert!(text.starts_with("あああ"));
         assert!(text.ends_with("🚀🚀🚀"));
         assert!(text.contains("bytes omitted"));
+    }
+
+    #[tokio::test]
+    async fn read_capped_streaming_preserves_utf8_across_head_boundary_without_truncation() {
+        let dir = std::env::temp_dir().join(format!("t3-shell-utf8-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = ServerState::new(
+            ServerConfig {
+                data_dir: dir.clone(),
+                ..Default::default()
+            },
+            "http://127.0.0.1:0".into(),
+        )
+        .unwrap();
+        let mut rx = state.coordinator.subscribe();
+        let exec_id = Uuid::new_v4();
+
+        let mut expected = "a".repeat(HEAD_STREAM_BYTES - 1);
+        expected.push('あ');
+        expected.push_str(&"b".repeat(1024));
+
+        let (out, truncated) = read_capped_streaming(
+            std::io::Cursor::new(expected.as_bytes().to_vec()),
+            Some((
+                StreamSink {
+                    coordinator: state.coordinator.clone(),
+                    exec_id,
+                    thread_id: None,
+                },
+                ShellStream::Stdout,
+            )),
+        )
+        .await;
+        assert!(!truncated);
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+
+        let mut streamed = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let WsServerMessage::ShellOutput {
+                exec_id: id, chunk, ..
+            } = event
+                && id == exec_id
+            {
+                streamed.push_str(&chunk);
+            }
+        }
+        assert!(!streamed.contains('\u{FFFD}'));
+        assert_eq!(streamed, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
