@@ -25,7 +25,7 @@ use t3_core::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     time::Instant,
 };
 
@@ -115,6 +115,7 @@ pub(super) struct StreamReadContext<'a> {
     pub(super) tx: &'a mpsc::UnboundedSender<StreamEvent>,
     pub(super) steer: Option<&'a mpsc::UnboundedSender<StdinMsg>>,
     pub(super) control_requests: &'a ControlRequests,
+    pub(super) approval_changed: &'a Notify,
     pub(super) close_stdin: oneshot::Sender<()>,
     pub(super) stop_process: oneshot::Sender<()>,
     pub(super) idle_timeout: Duration,
@@ -153,6 +154,7 @@ pub(super) async fn read_events(
         tx,
         steer,
         control_requests,
+        approval_changed,
         close_stdin,
         mut stop_process,
         idle_timeout,
@@ -180,7 +182,11 @@ pub(super) async fn read_events(
         };
         // A CLI waiting for the user's approval is silent by design, so an unanswered
         // request (or one answered during this wait) re-arms the idle limit and pauses
-        // the active wall-clock budget.
+        // the active wall-clock budget. Register the approval notification before checking
+        // `control_requests` so a concurrent approval response cannot be missed.
+        let approval_notified = approval_changed.notified();
+        tokio::pin!(approval_notified);
+        approval_notified.as_mut().enable();
         let awaiting_approval = !control_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -199,6 +205,10 @@ pub(super) async fn read_events(
         let read = tokio::select! {
             biased;
             result = tokio::time::timeout(wait.saturating_sub(elapsed), lines.fill_buf()) => result,
+            _ = &mut approval_notified, if awaiting_approval => {
+                idle_started = None;
+                continue;
+            }
             _ = tokio::time::sleep(budget.next_wall_check_in()), if watch_wall => continue,
         };
         idle_started = None;

@@ -26,7 +26,7 @@ use t3_core::{
 use tokio::sync::watch;
 use tokio::{
     process::Command,
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
 };
 use uuid::Uuid;
 
@@ -111,6 +111,7 @@ async fn run_turn_inner(
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
     let steer_supported = matches!(&input, Input::StreamJson(_));
     let control_requests = ControlRequests::default();
+    let approval_changed = Arc::new(Notify::new());
     let interrupted = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     let (released, release_rx) = watch::channel(false);
@@ -164,6 +165,7 @@ async fn run_turn_inner(
                 released: release_rx,
                 stdin_tx: matches!(input, Input::StreamJson(_)).then_some(steer_tx.clone()),
                 control_requests: Arc::clone(&control_requests),
+                approval_changed: Arc::clone(&approval_changed),
                 interrupted: Arc::clone(&interrupted),
                 #[cfg(not(unix))]
                 stop,
@@ -252,6 +254,7 @@ async fn run_turn_inner(
                     tx: &tx,
                     steer: steer_supported.then_some(&steer_tx),
                     control_requests: &control_requests,
+                    approval_changed: &approval_changed,
                     close_stdin: close_tx,
                     stop_process: reader_stop_tx,
                     idle_timeout,
