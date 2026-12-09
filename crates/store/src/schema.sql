@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS runs (
     UNIQUE (id, thread_id)
 );
 CREATE INDEX IF NOT EXISTS runs_thread_ordinal ON runs(thread_id, ordinal);
+CREATE INDEX IF NOT EXISTS runs_provider ON runs(provider);
 
 CREATE TABLE IF NOT EXISTS provider_hold_releases (
     provider TEXT PRIMARY KEY NOT NULL,

@@ -161,7 +161,7 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn thread_mcp_settings(&self, id: Uuid) -> (McpToolProfile, bool) {
+    pub async fn thread_mcp_settings(&self, id: Uuid) -> CoreResult<(McpToolProfile, bool)> {
         self.with_reader(move |connection| {
             let row: Option<(String, bool)> = connection
                 .query_row(
@@ -172,16 +172,15 @@ impl SqliteStore {
                 )
                 .optional()
                 .map_err(storage_error)?;
-            Ok(match row {
-                Some((profile_json, computer_use)) => (
-                    serde_json::from_str(&profile_json).unwrap_or(McpToolProfile::Base),
-                    computer_use,
-                ),
-                None => (McpToolProfile::Base, false),
-            })
+            match row {
+                Some((profile_json, computer_use)) => {
+                    let profile = serde_json::from_str(&profile_json).map_err(storage_error)?;
+                    Ok((profile, computer_use))
+                }
+                None => Ok((McpToolProfile::Base, false)),
+            }
         })
         .await
-        .unwrap_or((McpToolProfile::Base, false))
     }
 
     pub async fn set_thread_mcp_settings(
@@ -353,7 +352,10 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn stored_thread_context(&self, thread_id: Uuid) -> Option<StoredThreadContext> {
+    pub async fn stored_thread_context(
+        &self,
+        thread_id: Uuid,
+    ) -> CoreResult<Option<StoredThreadContext>> {
         self.with_reader(move |connection| {
             connection
                 .query_row(
@@ -364,9 +366,10 @@ impl SqliteStore {
                     |row| {
                         let run_id_s: String = row.get(0)?;
                         let prov_s: String = row.get(1)?;
-                        let run_id = Uuid::parse_str(&run_id_s).unwrap_or_default();
-                        let provider =
-                            serde_json::from_str::<ProviderId>(&prov_s).unwrap_or(ProviderId::Mock);
+                        let run_id = Uuid::parse_str(&run_id_s)
+                            .map_err(|error| conversion_error(0, Type::Text, error))?;
+                        let provider = serde_json::from_str::<ProviderId>(&prov_s)
+                            .map_err(|error| conversion_error(1, Type::Text, error))?;
                         Ok(StoredThreadContext {
                             run_id,
                             provider,
@@ -384,8 +387,6 @@ impl SqliteStore {
                 .map_err(storage_error)
         })
         .await
-        .ok()
-        .flatten()
     }
 
     pub async fn persist_thread_context(
