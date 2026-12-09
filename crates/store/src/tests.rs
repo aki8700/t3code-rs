@@ -1632,3 +1632,142 @@ async fn immediate_tx_rolls_back_and_normalizes_storage_errors() {
     );
     assert!(store.list_projects().await.unwrap().is_empty());
 }
+
+#[test]
+fn read_local_runs_uses_runs_provider_index() {
+    let dir = TempDir::new();
+    let db_path = dir.0.join("local-runs.sqlite");
+    drop(SqliteStore::open(&db_path, StorageConfig::default()).unwrap());
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT provider, thread_id, model, input_tokens, output_tokens, cache_read_tokens,
+                 cache_creation_tokens, reasoning_tokens, coalesce(completed_at, started_at)
+             FROM runs WHERE provider IN (?1, ?2, ?3, ?4)
+             AND julianday(coalesce(completed_at, started_at)) >= julianday(?5)",
+        )
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(
+            rusqlite::params![
+                r#""antigravity""#,
+                r#""unknown""#,
+                r#""open-code""#,
+                r#""mock""#,
+                Utc::now().to_rfc3339(),
+            ],
+            |row| row.get(3),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    let expected = "SEARCH runs USING INDEX runs_provider";
+    assert!(
+        plan.iter().any(|detail| detail.contains(expected)),
+        "expected runs_provider index search, got plan: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|detail| detail.contains("SCAN runs")),
+        "unexpected full table scan on runs: {plan:?}"
+    );
+}
+
+#[tokio::test]
+async fn stored_thread_context_returns_storage_error_on_corrupt_fields() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let seeded = seed(&store, "Corrupt context").await;
+    let initial = store.stored_thread_context(seeded.thread_id).await;
+    assert!(initial.unwrap().is_none());
+
+    let thread_id = seeded.thread_id;
+    store
+        .with_writer(move |connection| {
+            connection
+                .execute(
+                    r#"INSERT INTO thread_context (
+                        thread_id, run_id, provider, model, session_id,
+                        context_tokens, input_tokens, output_tokens,
+                        cache_read_tokens, cache_write_tokens, updated_at
+                     ) VALUES (
+                        ?1, 'not-a-uuid', '"claude"', 'claude-sonnet', NULL,
+                        100, 10, 20, 0, 0, '2026-12-09T00:00:00Z'
+                     )"#,
+                    [thread_id.to_string()],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let err = store
+        .stored_thread_context(seeded.thread_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)),
+        "expected Storage error for invalid run_id, got {err:?}"
+    );
+
+    let valid_run_id = Uuid::new_v4().to_string();
+    store
+        .with_writer(move |connection| {
+            connection
+                .execute(
+                    "UPDATE thread_context SET run_id = ?2, provider = 'not-json'
+                     WHERE thread_id = ?1",
+                    rusqlite::params![thread_id.to_string(), valid_run_id],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let err = store
+        .stored_thread_context(seeded.thread_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)),
+        "expected Storage error for invalid provider, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn thread_mcp_settings_returns_default_when_missing_and_errors_on_corrupt_json() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let seeded = seed(&store, "Corrupt mcp settings").await;
+    assert_eq!(
+        store.thread_mcp_settings(seeded.thread_id).await.unwrap(),
+        (t3_core::McpToolProfile::Base, false)
+    );
+
+    let thread_id = seeded.thread_id;
+    store
+        .with_writer(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO thread_mcp_settings (
+                        thread_id, mcp_tool_profile, computer_use_enabled, updated_at
+                     ) VALUES (?1, 'not-valid-json', 1, '2026-12-09T00:00:00Z')",
+                    [thread_id.to_string()],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let err = store
+        .thread_mcp_settings(seeded.thread_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Storage(_)),
+        "expected Storage error for invalid mcp_tool_profile JSON, got {err:?}"
+    );
+}
