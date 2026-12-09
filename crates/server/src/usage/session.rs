@@ -150,9 +150,22 @@ struct SessionLine {
 }
 
 fn has_session_line(path: &Path, accept: impl Fn(&SessionLine) -> bool) -> bool {
-    let Ok(file) = File::open(path) else {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(flags) = transcript_open_flags() else {
+            return false;
+        };
+        options.custom_flags(flags);
+    }
+    let Ok(file) = options.open(path) else {
         return false;
     };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
     let mut input = BufReader::new(file);
     let mut line = Vec::new();
     loop {
@@ -172,5 +185,39 @@ fn has_session_line(path: &Path, accept: impl Fn(&SessionLine) -> bool) -> bool 
         } else if serde_json::from_slice::<SessionLine>(&line).is_ok_and(|parsed| accept(&parsed)) {
             return true;
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn has_session_line_rejects_symlinks_and_nonblocking_fifos() {
+        let dir = std::env::temp_dir().join(format!("t3-session-open-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join("real.jsonl");
+        fs::write(&real, "{\"type\":\"session_meta\"}\n").unwrap();
+        assert!(has_session_line(&real, |line| {
+            line.kind.as_deref() == Some("session_meta")
+        }));
+
+        let link = dir.join("link.jsonl");
+        symlink(&real, &link).unwrap();
+        assert!(!has_session_line(&link, |line| {
+            line.kind.as_deref() == Some("session_meta")
+        }));
+
+        let fifo = dir.join("pipe.jsonl");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!has_session_line(&fifo, |_| true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
