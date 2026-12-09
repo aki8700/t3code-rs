@@ -395,7 +395,10 @@ impl ServerConfig {
                 }
             }
             AuthConfig::Bearer { token } => {
-                if token.trim().len() < 16 || token.chars().any(char::is_whitespace) {
+                if token.trim().len() < 16
+                    || token != token.trim()
+                    || token.chars().any(char::is_control)
+                {
                     return Err(ConfigError::InvalidBearerToken);
                 }
             }
@@ -814,15 +817,17 @@ mod tests {
     }
 
     #[test]
-    fn bearer_token_rejects_whitespace_only_or_whitespace_containing_tokens() {
+    fn bearer_token_rejects_whitespace_only_trimmed_or_control_tokens() {
         for (token, allowed) in [
             ("0123456789abcdef", true),
             ("super-secret-token-123456", true),
+            ("test-bearer-token +!%", true),
             ("                ", false),
             ("  0123456789abcdef", false),
             ("0123456789abcdef  ", false),
-            ("01234567 89abcdef", false),
+            ("   short-token   ", false),
             ("0123456789abcde\t", false),
+            ("01234567\n89abcdef", false),
             ("short-token", false),
         ] {
             let cfg = ServerConfig {
