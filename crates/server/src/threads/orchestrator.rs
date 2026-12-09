@@ -47,7 +47,13 @@ impl OrchestratorBackend for RunCoordinator {
         if thread.relationship.as_deref() == Some("swarm-worker") {
             return McpToolProfile::Worker;
         }
-        let (stored_profile, _) = self.thread_mcp_settings(thread_id).await;
+        let (stored_profile, _) = match self.thread_mcp_settings(thread_id).await {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::warn!(%error, %thread_id, "Could not load thread MCP settings");
+                (McpToolProfile::Base, false)
+            }
+        };
         if stored_profile == McpToolProfile::Orchestrator {
             return McpToolProfile::Orchestrator;
         }

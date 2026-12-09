@@ -1211,7 +1211,7 @@ async fn set_thread_mcp_settings_preserves_concurrent_patch_thread_updates() {
 
     set_profile.await.unwrap().unwrap();
     assert_eq!(
-        coordinator.thread_mcp_settings(thread.id).await,
+        coordinator.thread_mcp_settings(thread.id).await.unwrap(),
         (McpToolProfile::Orchestrator, true)
     );
     let _ = std::fs::remove_dir_all(&root);

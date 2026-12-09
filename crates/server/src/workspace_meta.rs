@@ -3,7 +3,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
 };
 
 const MAX_METADATA_BYTES: u64 = 16 * 1024;
@@ -179,15 +179,49 @@ fn unquote(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.0.as_mut()?.stdout.take()
+    }
+
+    fn finish(mut self, kill_first: bool) -> Option<ExitStatus> {
+        let mut child = self.0.take()?;
+        if kill_first {
+            let _ = child.kill();
+        }
+        child.wait().ok()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn git_files(root: &Path) -> Option<Vec<String>> {
-    let mut child = Command::new("git")
+    let child = Command::new("git")
         .args(["ls-files", "-z"])
         .current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take()?;
+    collect_null_delimited_paths(child)
+}
+
+fn collect_null_delimited_paths(child: Child) -> Option<Vec<String>> {
+    let mut guard = ChildGuard::new(child);
+    let stdout = guard.take_stdout()?;
     let mut reader = BufReader::new(stdout);
     let mut files = Vec::new();
     let mut bytes = Vec::new();
@@ -206,10 +240,7 @@ fn git_files(root: &Path) -> Option<Vec<String>> {
         }
     }
     let capped = files.len() == MAX_FILES;
-    if capped {
-        let _ = child.kill();
-    }
-    let status = child.wait().ok()?;
+    let status = guard.finish(capped)?;
     if !capped && !status.success() {
         return None;
     }
@@ -382,5 +413,31 @@ mod tests {
         assert_eq!(meta.files, sorted);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_null_delimited_paths_reaps_child_on_invalid_utf8() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "printf '\\377\\0'; exec sleep 30"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().to_string();
+        let started = std::time::Instant::now();
+        assert!(collect_null_delimited_paths(child).is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "child should be killed and reaped promptly on early return"
+        );
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&ps.stdout).trim().is_empty(),
+            "child process {pid} should be reaped, not left running or zombie"
+        );
     }
 }
