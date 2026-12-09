@@ -1075,3 +1075,144 @@ async fn thread_read_detects_missing_mutated_and_stale_commit_within_byte_cap() 
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn task_merge_checks_parent_plan_mode_and_no_undo_under_locks() {
+    let (root, _repo, coordinator, project) = test_coordinator().await;
+    let parent = coordinator
+        .create_thread(CreateThread {
+            project_id: project.id,
+            title: "Parent".into(),
+            model_selection: None,
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            isolation: IsolationMode::Shared,
+            base_ref: None,
+        })
+        .await
+        .unwrap();
+    let child = coordinator
+        .new_thread(
+            CreateThread {
+                project_id: project.id,
+                title: "Worker".into(),
+                model_selection: None,
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                isolation: IsolationMode::Worktree,
+                base_ref: None,
+            },
+            Some((&parent, "delegated")),
+        )
+        .await
+        .unwrap();
+    let child_wt = child.worktree_path.clone().unwrap();
+    std::fs::write(child_wt.join("change.txt"), "ok\n").unwrap();
+    run_git_cmd(&child_wt, &["add", "--", "change.txt"]).await;
+    run_git_cmd(&child_wt, &["commit", "-m", "safe change"]).await;
+
+    // Hold parent thread lock, switch parent to Plan mode, then release.
+    let parent_guard = coordinator.lock_thread(parent.id).await;
+    let coord_clone = coordinator.clone();
+    let merge_fut = tokio::spawn(async move {
+        OrchestratorBackend::task_merge(&coord_clone, parent.id, child.id, None, true).await
+    });
+    tokio::task::yield_now().await;
+    coordinator
+        .0
+        .store
+        .update_thread_modes(parent.id, RuntimeMode::FullAccess, InteractionMode::Plan)
+        .await
+        .unwrap();
+    drop(parent_guard);
+
+    let err = merge_fut.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("plan"), "got: {err:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pack_thread_read_sets_next_before_ordinal_before_clearing_oversized_item() {
+    let (root, _repo, coordinator, project) = test_coordinator().await;
+    let thread = coordinator
+        .create_thread(CreateThread {
+            project_id: project.id,
+            title: "Pack".into(),
+            model_selection: None,
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            isolation: IsolationMode::Shared,
+            base_ref: None,
+        })
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let thread_id = thread.id;
+    let make_item = |ordinal: i64| TurnItem {
+        id: Uuid::new_v4(),
+        thread_id,
+        run_id: Uuid::new_v4(),
+        ordinal,
+        kind: TurnItemKind::UserMessage,
+        summary: Some("x".repeat(40)),
+        payload: json!({"text": "y".repeat(200)}),
+        raw_bytes: 240,
+        compressed_bytes: None,
+        created_at: now,
+    };
+    let packed = super::orchestrator::pack_thread_read(
+        thread,
+        vec![make_item(4), make_item(5)],
+        true,
+        5,
+        120,
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(packed.truncated);
+    assert!(packed.items.is_empty());
+    assert_eq!(packed.next_before_ordinal, Some(6));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn set_thread_mcp_settings_preserves_concurrent_patch_thread_updates() {
+    let (root, _repo, coordinator, project) = test_coordinator().await;
+    let thread = coordinator
+        .create_thread(CreateThread {
+            project_id: project.id,
+            title: "Settings".into(),
+            model_selection: None,
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            isolation: IsolationMode::Shared,
+            base_ref: None,
+        })
+        .await
+        .unwrap();
+
+    let gate = coordinator.lock_thread(thread.id).await;
+    let coord_clone = coordinator.clone();
+    let set_profile = tokio::spawn(async move {
+        coord_clone
+            .set_thread_mcp_settings(thread.id, Some(McpToolProfile::Orchestrator), None)
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    // Simulate a concurrent PATCH updating computer_use_enabled while holding the lock.
+    coordinator
+        .0
+        .store
+        .set_thread_mcp_settings(thread.id, McpToolProfile::Base, true)
+        .await
+        .unwrap();
+    drop(gate);
+
+    set_profile.await.unwrap().unwrap();
+    assert_eq!(
+        coordinator.thread_mcp_settings(thread.id).await,
+        (McpToolProfile::Orchestrator, true)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
