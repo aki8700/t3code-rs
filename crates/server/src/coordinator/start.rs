@@ -127,7 +127,7 @@ impl RunCoordinator {
             let mut injection = self.0.injection.clone();
             injection.thread_id = thread.id;
             injection.internal_token = token.token.clone();
-            let (_, thread_computer_use) = self.thread_mcp_settings(thread.id).await;
+            let (_, thread_computer_use) = self.thread_mcp_settings(thread.id).await?;
             injection.tool_profile =
                 t3_mcp::OrchestratorBackend::tool_profile(self, thread.id).await;
             injection.computer_use_enabled = self.0.cfg.computer_use_enabled && thread_computer_use;
