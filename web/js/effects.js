@@ -74,6 +74,20 @@ export function threadFromHash(hash = typeof location !== 'undefined' ? location
   return (/^#\/t\/([0-9a-f-]{36})$/i.exec(hash || '') || [])[1] || null;
 }
 
+/** Clears thread/channel-scoped buffered deltas for a WS lifecycle event without clobbering other threads. */
+export function clearBufferedDeltasForWsEvent(deltaCoalescer, event) {
+  if (!deltaCoalescer || !event) return;
+  if (event.type === 'run_started') {
+    deltaCoalescer.clearThread(event.thread_id);
+  } else if (event.type === 'run_status_changed' && TERMINAL_RUN.has(event.status)) {
+    deltaCoalescer.clearThread(event.thread_id);
+  } else if (event.type === 'turn_item_added') {
+    const kind = event.item?.kind;
+    if (kind === 'assistant_message') deltaCoalescer.clearChannel(event.thread_id, 'assistant');
+    else if (kind === 'reasoning') deltaCoalescer.clearChannel(event.thread_id, 'reasoning');
+  }
+}
+
 export function boardFromLocation(loc = typeof location !== 'undefined' ? location : { hash: '', pathname: '' }) {
   return loc.hash === '#/board' || loc.pathname === '/board';
 }
@@ -1318,12 +1332,10 @@ export function createEffects({ store }) {
     renderContextMeters,
   } = contextPanel;
 
-  // ───────────────────────── WebSocket ─────────────────────────
+  // ───────────────────────── websocket ─────────────────────────
   function setConn(kind, text) {
-    const c = $('#conn');
-    c.className = `conn ${kind}`;
-    c.title = text;
-    $('#conn-text').textContent = text;
+    $('#conn').dataset.state = kind;
+    $('#conn-t').textContent = text;
   }
 
   const reconcilePendingSnapshot = createReconnectReconciler(
@@ -1448,7 +1460,7 @@ export function createEffects({ store }) {
         break;
       }
       case 'run_started': {
-        deltaCoalescer.clear();
+        clearBufferedDeltasForWsEvent(deltaCoalescer, m);
         dispatch({ type: 'WS_EVENT', event: m });
         renderSidebarSoon();
         if (m.thread_id === cur && S.detail) {
@@ -1461,7 +1473,7 @@ export function createEffects({ store }) {
       case 'run_status_changed': {
         dispatch({ type: 'WS_EVENT', event: m });
         if (TERMINAL_RUN.has(m.status)) {
-          if (m.thread_id === cur) deltaCoalescer.clear();
+          clearBufferedDeltasForWsEvent(deltaCoalescer, m);
           if (m.status === 'completed' || m.status === 'failed') notifyRunOutcome(m.status === 'completed' ? '実行完了' : '実行失敗', m.thread_id, m.status === 'completed' && m.followup);
           if (m.status === 'failed' && m.error) toast(`実行失敗: ${m.error}`, 'err', 6000);
           if (m.thread_id === cur) { loadDetailSoon(); refreshDiffSoon(); loadSwarm(cur); }
@@ -1476,9 +1488,9 @@ export function createEffects({ store }) {
       }
       case 'turn_item_added': {
         const it = m.item;
+        clearBufferedDeltasForWsEvent(deltaCoalescer, m);
         const live = S.live.get(m.thread_id);
         if (live) {
-          if (it.kind === 'assistant_message' || it.kind === 'reasoning') deltaCoalescer.clear();
           if (it.kind === 'assistant_message') live.assistant = '';
           if (it.kind === 'reasoning') live.reasoning = '';
         }
@@ -1754,18 +1766,22 @@ export function createEffects({ store }) {
       else if (k === 'i') toggleContext();
       else goHome();
     });
-    taskBoard.wire();
-    mobileNav.wire();
-    addEventListener('hashchange', () => {
-      if (boardFromLocation()) {
-        if (!S.boardView) openBoard({ push: false });
-        return;
-      }
+
+    window.addEventListener('hashchange', () => {
+      if (boardFromLocation()) { if (!S.boardView) openBoard({ push: false }); return; }
       const id = threadFromHash();
-      if (id && (id !== S.threadId || S.boardView)) openThread(id, { push: false });
+      if (id && id !== S.threadId) openThread(id, { push: false });
       else if (!id && (S.threadId || S.boardView)) goHome();
     });
-    matchMedia('(max-width: 860px)').addEventListener('change', () => { closeDrawer(); closePopover(); renderComposer(); });
+
+    const boardNav = $('#btn-board-nav');
+    if (boardNav) {
+      boardNav.addEventListener('click', (e) => {
+        e.preventDefault();
+        openBoard({ push: true });
+      });
+    }
+    mobileNav.wire();
   }
 
   // ───────────────────────── boot ─────────────────────────

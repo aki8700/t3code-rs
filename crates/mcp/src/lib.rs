@@ -7,7 +7,7 @@ mod idempotency;
 mod tool_catalog;
 
 use async_trait::async_trait;
-use idempotency::{IdempotencyCache, IdempotencyKey, canonical_fingerprint};
+use idempotency::{IdempotencyCache, IdempotencyKey, ReserveOutcome, canonical_fingerprint};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -338,6 +338,8 @@ fn swarm_unsupported<T>() -> CoreResult<T> {
     ))
 }
 
+const MAX_JSONRPC_BATCH_LEN: usize = 64;
+
 pub struct McpServer<B> {
     backend: B,
     idempotency: IdempotencyCache,
@@ -438,6 +440,13 @@ impl<B: OrchestratorBackend> McpServer<B> {
             if requests.is_empty() {
                 return Some(rpc_error(Value::Null, -32600, "Invalid request"));
             }
+            if requests.len() > MAX_JSONRPC_BATCH_LEN {
+                return Some(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Batch request exceeds maximum allowed size",
+                ));
+            }
             let mut responses = Vec::new();
             for request in requests {
                 responses.extend(self.handle_one(request, context).await);
@@ -509,26 +518,24 @@ impl<B: OrchestratorBackend> McpServer<B> {
         }
         registration.validate_arguments(&args)?;
 
-        let idempotency = if supports_idempotency(registration.id) {
-            extract_idempotency_key(&mut args)?.map(|key| {
+        let reservation = if supports_idempotency(registration.id) {
+            if let Some(key) = extract_idempotency_key(&mut args)? {
                 let cache_key = IdempotencyKey::new(name, context.thread_id, key);
                 let fingerprint = canonical_fingerprint(&args);
-                (cache_key, fingerprint)
-            })
+                match self.idempotency.reserve(cache_key, fingerprint)? {
+                    ReserveOutcome::Replayed(cached) => return Ok(cached),
+                    ReserveOutcome::Reserved(guard) => Some(guard),
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        if let Some((ref cache_key, ref fingerprint)) = idempotency
-            && let Some(cached) = self.idempotency.check(cache_key, fingerprint)?
-        {
-            return Ok(cached);
-        }
-
         let result = self.execute_tool(registration.id, args, context).await;
-        if let (Ok(response), Some((cache_key, fingerprint))) = (&result, idempotency) {
-            self.idempotency
-                .insert(cache_key, fingerprint, response.clone());
+        if let (Ok(response), Some(guard)) = (&result, reservation) {
+            guard.complete(response.clone());
         }
         result
     }
@@ -544,6 +551,14 @@ impl<B: OrchestratorBackend> McpServer<B> {
         match tool_id {
             ToolId::OrchestratorCapabilities => encode(backend.capabilities().await?),
             ToolId::PauseAll => {
+                if let Some(caller) = caller
+                    && (caller.interaction_mode == InteractionMode::Plan
+                        || caller.runtime_mode < RuntimeMode::FullAccess)
+                {
+                    return Err(CoreError::Auth(
+                        "pause_all requires full access and non-plan interaction mode".into(),
+                    ));
+                }
                 let args: PauseAllInput = decode(args)?;
                 encode(backend.pause_all(args.paused).await?)
             }
@@ -557,9 +572,21 @@ impl<B: OrchestratorBackend> McpServer<B> {
             }
             ToolId::SwarmAddWorker => {
                 let args: SwarmArgs<SwarmWorkerSpec> = decode(args)?;
+                let target_thread_id = swarm_thread(args.thread_id, context)?;
+                if let Some(caller) = caller {
+                    if caller.interaction_mode == InteractionMode::Plan
+                        && args.input.isolation == IsolationMode::Worktree
+                    {
+                        return Err(CoreError::InvalidArgument(
+                            "a plan thread cannot delegate to a worktree".into(),
+                        ));
+                    }
+                    self.check_target_permissions(target_thread_id, Some(caller))
+                        .await?;
+                }
                 encode(
                     backend
-                        .swarm_add_worker(swarm_thread(args.thread_id, context)?, args.input)
+                        .swarm_add_worker(target_thread_id, args.input)
                         .await?,
                 )
             }
@@ -631,14 +658,15 @@ impl<B: OrchestratorBackend> McpServer<B> {
                 }
                 encode(backend.delegate(spec, args.mode).await?)
             }
-            ToolId::TaskStatus | ToolId::TaskCancel => {
+            ToolId::TaskStatus => {
                 let id = decode::<TaskArgs>(args)?.task_id;
                 self.scoped_thread(id, caller).await?;
-                if matches!(tool_id, ToolId::TaskStatus) {
-                    encode(backend.task_status(id).await?)
-                } else {
-                    encode(backend.task_cancel(id).await?)
-                }
+                encode(backend.task_status(id).await?)
+            }
+            ToolId::TaskCancel => {
+                let id = decode::<TaskArgs>(args)?.task_id;
+                self.check_target_permissions(id, caller).await?;
+                encode(backend.task_cancel(id).await?)
             }
             ToolId::TaskDiff => {
                 let args: TaskDiffArgs = decode(args)?;

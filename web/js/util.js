@@ -82,7 +82,7 @@ export const svgNode = (tag, attrs) => {
   return el;
 };
 export const iconEl = (n, cls = '') => { const s = h('span', { class: `iw ${cls}` }); s.innerHTML = svg(n); return s; }; // check-web-allow: innerHTML (svg() only emits the static ICONS table)
-export const hydrateIcons = (root = document) => $$('[data-icon]', root).forEach((el) => { if (!el.querySelector('svg')) el.insertAdjacentHTML('afterbegin', svg(el.dataset.icon)); });
+export const hydrateIcons = (root = document) => $$('[data-icon]', root).forEach((el) => { if (!el.querySelector('svg')) el.insertAdjacentHTML('afterbegin', svg(el.dataset.icon)); }); // check-web-allow: insertAdjacentHTML (svg() only emits the static ICONS table)
 export const ibtn = (ic, title, onclick, cls = '') => {
   const b = h('button', { class: `ibtn ${cls}`, type: 'button', title, 'aria-label': title, onclick });
   b.innerHTML = svg(ic); // check-web-allow: innerHTML (svg() only emits the static ICONS table)
@@ -164,7 +164,7 @@ export function kindLetter(k) {
 export function cleanTitle(src) {
   const raw = String(src ?? '');
   let s = raw.replace(/<(command-name|command-message|command-args|system-reminder|local-command-caveat)\b[^<>]*>[\s\S]*?(<\/\1>|$)/gi, ' ');
-  if (/<user_action\b/i.test(s)) s = s.replace(/<\/?[a-z][\w-]*[^<>]*(>|$)/gi, ' ');
+  if (/<user_action\b/i.test(s)) s = s.replace(/<\/?[a-z][^<>]*(>|$)/gi, ' ');
   s = s.replace(/<\/?[a-z]+(?:[-_][a-z]+)+(?:\s[^<>]*)?(>|$)/gi, ' ')
     .replace(/\s+/g, ' ').trim()
     .replace(/^(?:#{1,6}(?:\s+|$)|>\s*)+/, '').trim();

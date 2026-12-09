@@ -111,7 +111,7 @@ if test -e limited-once; then
     printf '%s\n' '{"type":"result","subtype":"success","result":"done"}'
 else
     touch limited-once
-    reset=$(( $(date +%s) + 3 ))
+    reset=$(( $(date +%s) + 5 ))
     printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%s,"rateLimitType":"five_hour"}}\n' "$reset"
 fi
 "#,

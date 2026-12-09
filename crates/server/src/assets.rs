@@ -54,11 +54,19 @@ fn asset(name: &str) -> Response {
     response
 }
 
+fn is_safe_csp_authority(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
 pub(crate) async fn security_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let csp = crate::auth::request_authority(req.headers(), req.uri())
+        .filter(|host| is_safe_csp_authority(host.as_str()))
         .and_then(|host| {
             HeaderValue::from_str(&CSP.replace(
                 "connect-src 'self'",
@@ -82,4 +90,56 @@ pub(crate) async fn security_headers(
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, body::Body, middleware, routing::get};
+    use http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn security_headers_rejects_semicolon_csp_injection_in_host() {
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(middleware::from_fn(security_headers));
+
+        let safe_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:3000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let safe_csp = safe_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(safe_csp.contains("connect-src 'self' ws://127.0.0.1:3000 wss://127.0.0.1:3000"));
+
+        let injected_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "localhost;script-src-elem")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let injected_csp = injected_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(injected_csp, CSP);
+    }
 }

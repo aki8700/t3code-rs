@@ -122,6 +122,10 @@ impl Parser {
                 false,
             );
         }
+        if assistant {
+            self.partial_text = false;
+            self.partial_reasoning = false;
+        }
     }
 
     fn claude_control_request(event: &Value, out: &mut Vec<StreamEvent>) {

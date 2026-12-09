@@ -97,6 +97,33 @@ describe('DeltaCoalescer', () => {
     assert.equal(flushed.length, 1);
   });
 
+  it('clearThread() removes only chunks for the given thread', () => {
+    let scheduled = null;
+    const flushed = [];
+    const coalescer = createDeltaCoalescer((cb) => { scheduled = cb; }, (chunks) => flushed.push(chunks));
+    coalescer.push({ threadId: 't1', channel: 'assistant', text: 'a' });
+    coalescer.push({ threadId: 't2', channel: 'assistant', text: 'b' });
+    coalescer.push({ threadId: 't1', channel: 'reasoning', text: 'r' });
+    coalescer.clearThread('t1');
+    scheduled();
+    assert.deepEqual(flushed, [[{ threadId: 't2', channel: 'assistant', text: 'b' }]]);
+  });
+
+  it('clearChannel() removes only chunks for the given thread and channel', () => {
+    let scheduled = null;
+    const flushed = [];
+    const coalescer = createDeltaCoalescer((cb) => { scheduled = cb; }, (chunks) => flushed.push(chunks));
+    coalescer.push({ threadId: 't1', channel: 'assistant', text: 'a' });
+    coalescer.push({ threadId: 't1', channel: 'reasoning', text: 'r' });
+    coalescer.push({ threadId: 't2', channel: 'assistant', text: 'b' });
+    coalescer.clearChannel('t1', 'assistant');
+    scheduled();
+    assert.deepEqual(flushed, [[
+      { threadId: 't1', channel: 'reasoning', text: 'r' },
+      { threadId: 't2', channel: 'assistant', text: 'b' },
+    ]]);
+  });
+
   it('flushNow() on an empty buffer is a no-op', () => {
     let frames = 0;
     const flushed = [];

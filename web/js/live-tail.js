@@ -4,6 +4,7 @@ const workingLabel = (thread) => thread.status === 'rate-limited' ? '制限中 �
 export function createLiveTail({ $, h, iconEl, fmtNum, md, tickTimer, renderLive, now = () => performance.now(), schedule = setTimeout }) {
   let lastMarkdownAt = 0;
   let markdownTimer = 0;
+  const renderedText = new WeakMap();
 
   function scheduleMarkdown() {
     if (markdownTimer) return;
@@ -27,6 +28,7 @@ export function createLiveTail({ $, h, iconEl, fmtNum, md, tickTimer, renderLive
     else {
       el.firstChild.innerHTML = md(text); // check-web-allow: innerHTML (md() escapes before building HTML)
       el.dataset.len = String(text.length);
+      renderedText.set(el, text);
       lastMarkdownAt = at;
     }
     return el;
@@ -45,13 +47,14 @@ export function createLiveTail({ $, h, iconEl, fmtNum, md, tickTimer, renderLive
     const asst = $('.msg.assistant', host);
     if (live?.assistant && asst) {
       const text = live.assistant;
-      if (asst.dataset.len !== String(text.length)) {
+      if (renderedText.get(asst) !== text) {
         const at = now();
         if (text.length > 4000 && at - lastMarkdownAt < 120) scheduleMarkdown();
         else {
           lastMarkdownAt = at;
           asst.firstChild.innerHTML = md(text); // check-web-allow: innerHTML (md() escapes before building HTML)
           asst.dataset.len = String(text.length);
+          renderedText.set(asst, text);
         }
       }
     }

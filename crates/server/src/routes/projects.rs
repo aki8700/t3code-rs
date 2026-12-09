@@ -71,8 +71,8 @@ fn deserialize_double_model_selection_input<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    Option::<Option<ModelSelectionInput>>::deserialize(deserializer)
-        .map(|value| value.map(|selection| selection.map(Into::into)))
+    Option::<ModelSelectionInput>::deserialize(deserializer)
+        .map(|value| Some(value.map(Into::into)))
 }
 
 #[derive(Deserialize)]
@@ -128,4 +128,89 @@ async fn delete_project(
 ) -> ApiResult<StatusCode> {
     state.coordinator.delete_project(id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use http::{Method, Request};
+    use t3_core::{ProviderId, ServerConfig};
+    use tower::ServiceExt;
+
+    #[test]
+    fn patch_project_distinguishes_omitted_null_and_some_default_model() {
+        let omitted: PatchProject = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.default_model, None);
+
+        let cleared: PatchProject = serde_json::from_str(r#"{"default_model":null}"#).unwrap();
+        assert_eq!(cleared.default_model, Some(None));
+
+        let updated: PatchProject =
+            serde_json::from_str(r#"{"default_model":{"provider":"mock","model":"mock"}}"#)
+                .unwrap();
+        assert_eq!(
+            updated.default_model,
+            Some(Some(ModelSelection {
+                provider: ProviderId::Mock,
+                model: "mock".into(),
+                effort: None,
+                agent: None,
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_project_null_default_model_clears_stored_selection() {
+        let dir = std::env::temp_dir().join(format!("t3-project-patch-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig {
+            data_dir: dir.clone(),
+            ..Default::default()
+        };
+        let state = ServerState::new(cfg, "http://127.0.0.1:0".into()).unwrap();
+        let project = state
+            .store
+            .create_project("demo".into(), dir.clone())
+            .await
+            .unwrap();
+        let app = crate::router(state);
+
+        let set_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/projects/{}", project.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"default_model":{"provider":"mock","model":"mock"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_res.status(), StatusCode::OK);
+        let set_body = to_bytes(set_res.into_body(), usize::MAX).await.unwrap();
+        let set_proj: Project = serde_json::from_slice(&set_body).unwrap();
+        assert!(set_proj.default_model.is_some());
+
+        let clear_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/projects/{}", project.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"default_model":null}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_res.status(), StatusCode::OK);
+        let clear_body = to_bytes(clear_res.into_body(), usize::MAX).await.unwrap();
+        let clear_proj: Project = serde_json::from_slice(&clear_body).unwrap();
+        assert_eq!(clear_proj.default_model, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
