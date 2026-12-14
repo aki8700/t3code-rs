@@ -253,6 +253,17 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
             keep_dir,
             no_serve,
         } => return demo::run_demo(host, port, keep_dir, no_serve).await,
+        Command::Acp { provider, config } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_writer(std::io::stderr)
+                .init();
+            let provider = match provider.as_str() {
+                "gemini-web" => t3_core::ProviderId::GeminiWeb,
+                _ => t3_core::ProviderId::GeminiApp,
+            };
+            t3_server::acp::serve(read_config(config.as_deref())?, provider).await?;
+        }
         Command::Gemini {
             prompt,
             prompt_file,

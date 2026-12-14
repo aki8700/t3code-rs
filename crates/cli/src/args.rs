@@ -201,6 +201,15 @@ pub(super) enum Command {
         #[arg(long)]
         no_serve: bool,
     },
+    /// Serve one Gemini driver over the Agent Client Protocol on stdin/stdout.
+    Acp {
+        /// Driver to expose: gemini-web or gemini-app.
+        #[arg(value_parser = ["gemini-web", "gemini-app"])]
+        provider: String,
+        /// Config file path (data_dir, ego-browser and cua binaries).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Ask Gemini for Mac directly via deterministic code-based accessibility automation.
     Gemini {
         /// Prompt text to send (omit when using --prompt-file).
