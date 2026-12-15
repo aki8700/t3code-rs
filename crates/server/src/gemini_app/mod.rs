@@ -578,11 +578,11 @@ impl Desktop<'_> {
             }
             if !complete
                 && !retry_truncated_primary
-                && let Some(sidebar) = button(&controls, "sidebar_toggle")
+                && button(&controls, "sidebar_toggle").is_some()
                 && button(&controls, "sidebar_header_search").is_some()
             {
                 // An expanded history can exhaust SwiftCUA's snapshot deadline.
-                self.press_node(sidebar).await?;
+                self.sidebar(false).await?;
                 return self.wait_for(chat_controls).await;
             }
         }
@@ -593,6 +593,19 @@ impl Desktop<'_> {
         } else {
             Err(failure("Gemini のチャット画面を開いてください"))
         }
+    }
+
+    /// Picks the window for reading the history only. An open sidebar often hides the
+    /// chat from SwiftCUA; closing it on every read would race its own animation.
+    async fn history_window(&mut self) -> CoreResult<()> {
+        let state = self.snapshot().await?;
+        if button(&nodes(&state), "sidebar_header_search").is_some() {
+            self.window = state
+                .pointer("/state/info/window/id")
+                .and_then(Value::as_u64);
+            return Ok(());
+        }
+        self.chat_window().await.map(drop)
     }
 
     async fn wait_for(&self, ready: impl Fn(&[&Value]) -> bool) -> CoreResult<Value> {
@@ -619,16 +632,38 @@ impl Desktop<'_> {
         )))
     }
 
-    async fn wait_for_new_chat(&self) -> CoreResult<Value> {
+    /// Opens an empty chat. The app ignores presses while the sidebar moves, so a
+    /// press without effect is repeated.
+    async fn open_new_chat(&self) -> CoreResult<()> {
         let mut last = String::new();
-        for _ in 0..UI_WAIT_ATTEMPTS {
-            let state = self.snapshot_query(Some("AXButton")).await?;
-            let controls = nodes(&state);
-            if is_new_chat_ready(&state, &controls) {
-                return Ok(state);
+        for _ in 0..PRESS_ATTEMPTS {
+            let current = self.sidebar(false).await?;
+            let controls = nodes(&current);
+            if is_new_chat_ready(&current, &controls) {
+                return Ok(());
             }
-            last = describe(&state, &controls);
-            sleep(Duration::from_millis(250)).await;
+            if let Some(new) = new_chat_button(&controls) {
+                self.press_node(new).await?;
+            } else if let Ok(sidebar) = self.sidebar(true).await {
+                let new = new_chat_button(&nodes(&sidebar))
+                    .cloned()
+                    .ok_or_else(|| failure("新規チャットのボタンが見つかりません"))?;
+                self.press_node(&new).await?;
+                self.sidebar(false).await?;
+            } else if !snapshot_complete(&current) {
+                self.press_key("Command+n").await?;
+            } else {
+                return Err(failure("新規チャットのボタンが見つかりません"));
+            }
+            for _ in 0..UI_WAIT_ATTEMPTS / PRESS_ATTEMPTS {
+                let state = self.snapshot().await?;
+                let controls = nodes(&state);
+                if is_new_chat_ready(&state, &controls) {
+                    return Ok(());
+                }
+                last = describe(&state, &controls);
+                sleep(Duration::from_millis(250)).await;
+            }
         }
         Err(failure(&format!(
             "Gemini の新規チャット画面を確認できません（最後の画面: {last}）"
@@ -657,14 +692,32 @@ impl Desktop<'_> {
             if let Some(toggle) = toggle {
                 self.press_node(toggle).await?;
             }
+            let mut last = String::new();
+            let mut ignored = 0;
             for _ in 0..UI_WAIT_ATTEMPTS {
                 let state = self.snapshot().await?;
                 if settled(&state) {
                     return Ok(state);
                 }
+                let controls = nodes(&state);
+                last = describe(&state, &controls);
+                // The app drops a press that arrives while the sidebar still moves.
+                // Press again only after several reads agree that nothing changed.
+                let shown = button(&controls, "sidebar_header_search").is_some();
+                let toggle = button(&controls, "sidebar_toggle")
+                    .filter(|_| shown != open && (shown || snapshot_complete(&state)));
+                ignored = if toggle.is_some() { ignored + 1 } else { 0 };
+                if let Some(toggle) = toggle
+                    && ignored == READS_BEFORE_REPRESS
+                {
+                    self.press_node(toggle).await?;
+                    ignored = 0;
+                }
                 sleep(Duration::from_millis(250)).await;
             }
-            return Err(failure("サイドバーの開閉を確認できません"));
+            return Err(failure(&format!(
+                "サイドバーの開閉を確認できません（最後の画面: {last}）"
+            )));
         }
         if !snapshot_complete(&state) {
             for key in ["Control+Command+s", "Command+Option+s"] {
@@ -956,6 +1009,10 @@ fn answer(nodes: &[&Value], prompt: &str) -> Option<String> {
 /// Snapshots taken 250 ms apart while the app redraws. On a machine busy with a
 /// build, the new-chat screen took longer than one second to appear.
 const UI_WAIT_ATTEMPTS: usize = if cfg!(test) { 6 } else { 40 };
+/// How often an ignored press is repeated before giving up.
+const PRESS_ATTEMPTS: usize = 3;
+/// Unchanged reads after which a sidebar press counts as ignored.
+const READS_BEFORE_REPRESS: usize = 3;
 
 struct Options<'a> {
     prompt: &'a str,
@@ -1275,31 +1332,7 @@ async fn send(
         select_conversation(desktop, conversation).await?;
         desktop.sidebar(false).await?;
     } else {
-        let current = desktop.sidebar(false).await?;
-        let controls = nodes(&current);
-        if !is_new_chat_ready(&current, &controls) {
-            if let Some(new) = new_chat_button(&controls) {
-                desktop.press_node(new).await?;
-            } else if let Ok(sidebar) = desktop.sidebar(true).await {
-                let sidebar_controls = nodes(&sidebar);
-                let new = new_chat_button(&sidebar_controls);
-                if let Some(new) = new {
-                    desktop.press_node(new).await?;
-                } else {
-                    let queried = desktop.snapshot_query(Some("AXButton")).await?;
-                    let queried_controls = nodes(&queried);
-                    let new = new_chat_button(&queried_controls)
-                        .ok_or_else(|| failure("新規チャットのボタンが見つかりません"))?;
-                    desktop.press_node(new).await?;
-                }
-                desktop.sidebar(false).await?;
-            } else if !snapshot_complete(&current) {
-                desktop.press_key("Command+n").await?;
-            } else {
-                return Err(failure("新規チャットのボタンが見つかりません"));
-            }
-            desktop.wait_for_new_chat().await?;
-        }
+        desktop.open_new_chat().await?;
     }
     desktop.choose_model(model, effort).await?;
     let headings = desktop.snapshot_query(Some("AXHeading")).await?;
@@ -1903,6 +1936,52 @@ mod tests {
         result.unwrap();
         assert_eq!(state["submitted"], json!(["直して"]));
         assert_eq!(state.get("conv_folders"), None, "{state}");
+    }
+
+    /// The app ignores presses while its sidebar moves. That must neither stop a task
+    /// from starting nor lose one that is already running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_survives_presses_that_the_app_ignores() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gemini-task-flaky-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("cua.py");
+        let state_file = bin.with_extension("json");
+        std::fs::write(&bin, include_bytes!("../../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &state_file,
+            json!({
+                "scenario": "task_parallel", "flaky_ui": true, "busy": 1,
+                "sidebar": false, "chat": 0, "draft": "", "sent": "前の依頼", "menu": false,
+                "retried": true, "model": "hydrogen", "task_mode": true,
+                "submitted": [], "conversations": [["前の依頼"]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let result = ask_direct(GeminiCliRequest {
+            cua_bin: &bin,
+            prompt: "直して",
+            model: Some("hydrogen"),
+            effort: Some("app"),
+            conversation: None,
+            task: true,
+            folder: None,
+            mcp_github: false,
+            auto_approve: true,
+        })
+        .await;
+        let state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            result.unwrap().conversation,
+            "sidebar.conversation.1",
+            "{state}"
+        );
+        assert_eq!(state["submitted"], json!(["直して"]), "sent exactly once");
+        assert!(state["ignored_total"].as_u64().unwrap() >= 6, "{state}");
     }
 
     #[cfg(unix)]
