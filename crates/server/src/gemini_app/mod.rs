@@ -573,7 +573,7 @@ impl Desktop<'_> {
         ready: impl Fn(&[&Value]) -> bool,
     ) -> CoreResult<Value> {
         let mut last = String::new();
-        for _ in 0..6 {
+        for _ in 0..UI_WAIT_ATTEMPTS {
             let state = self.snapshot_query(Some(query)).await?;
             let controls = nodes(&state);
             if ready(&controls) {
@@ -589,7 +589,7 @@ impl Desktop<'_> {
 
     async fn wait_for_new_chat(&self) -> CoreResult<Value> {
         let mut last = String::new();
-        for _ in 0..4 {
+        for _ in 0..UI_WAIT_ATTEMPTS {
             let state = self.snapshot_query(Some("AXButton")).await?;
             let controls = nodes(&state);
             if is_new_chat_ready(&state, &controls) {
@@ -905,6 +905,10 @@ fn answer(nodes: &[&Value], prompt: &str) -> Option<String> {
     }
     None
 }
+
+/// Snapshots taken 250 ms apart while the app redraws. On a machine busy with a
+/// build, the new-chat screen took longer than one second to appear.
+const UI_WAIT_ATTEMPTS: usize = if cfg!(test) { 6 } else { 40 };
 
 struct Options<'a> {
     prompt: &'a str,
