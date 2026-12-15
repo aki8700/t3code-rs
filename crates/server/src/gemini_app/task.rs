@@ -135,14 +135,14 @@ pub(super) async fn ask_app_task(
     };
 
     // Phase B: poll sidebar status under short-lived DesktopLock so other tasks can run in parallel.
-    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    let deadline = Instant::now() + TASK_LIMIT;
     let poll_interval = task_poll_interval();
     let mut retries = 0usize;
-    let mut consecutive_poll_errors = 0usize;
+    let mut unreadable_since: Option<Instant> = None;
     let mut unanswered_since = None;
     loop {
         if Instant::now() >= deadline {
-            return Err(failure("回答が15分以内に完了しませんでした"));
+            return Err(failure("タスクが60分以内に完了しませんでした"));
         }
         sleep(poll_interval).await;
 
@@ -168,11 +168,12 @@ pub(super) async fn ask_app_task(
                 });
             }
             Ok(None) => {
-                consecutive_poll_errors = 0;
+                unreadable_since = None;
             }
-            Err(error) if is_transient_ax_error(&error) && consecutive_poll_errors < 5 => {
-                consecutive_poll_errors += 1;
-            }
+            Err(error)
+                if is_transient_ax_error(&error)
+                    && unreadable_since.get_or_insert_with(Instant::now).elapsed()
+                        < UNREADABLE_LIMIT => {}
             Err(error) => return Err(error),
         }
     }
@@ -187,6 +188,13 @@ fn is_transient_ax_error(error: &CoreError) -> bool {
         || text.contains("画面を完全に取得できません")
         || text.contains("入力欄または操作ボタンを確認できません")
 }
+
+/// Longest a task may run. Multi-file work has taken more than 15 minutes.
+const TASK_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// How long the window may be unreadable (closed, minimized, redrawing) while the
+/// task itself keeps running in the app.
+const UNREADABLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// How long a task may wait on a question that auto-approval cannot answer.
 const UNANSWERED_LIMIT: Duration = Duration::from_secs(60);
