@@ -168,6 +168,7 @@ pub(crate) async fn ask(
 pub(crate) struct Driver {
     config: ServerConfig,
     store: SqliteStore,
+    always_task: bool,
 }
 
 impl Driver {
@@ -175,8 +176,46 @@ impl Driver {
         Self {
             config: config.clone(),
             store,
+            always_task: false,
         }
     }
+
+    /// Runs every turn in Gemini's Task mode, where it can read files and run commands.
+    pub(crate) fn always_task(mut self, on: bool) -> Self {
+        self.always_task = on;
+        self
+    }
+}
+
+/// Task mode without `--folder` never opens the folder dialog, which would take
+/// the foreground. `always_task` therefore names the workspace in the prompt only.
+fn turn_options<'a>(
+    prompt: &'a str,
+    selection: &'a ModelSelection,
+    workspace_dir: &Path,
+    always_task: bool,
+) -> CoreResult<Options<'a>> {
+    if !always_task && is_task_prompt(prompt) {
+        let mut parsed = Options::parse(prompt)?;
+        parsed.task = true;
+        parsed.auto_approve = true;
+        if parsed.folder.is_none() && workspace_dir.is_dir() {
+            parsed.folder = Some(workspace_dir.to_path_buf());
+        }
+        parsed.model = parsed.model.or(Some(&selection.model));
+        parsed.effort = parsed.effort.or(selection.effort.as_deref());
+        return Ok(parsed);
+    }
+    Ok(Options {
+        prompt,
+        model: Some(&selection.model),
+        effort: selection.effort.as_deref(),
+        new: false,
+        task: always_task,
+        folder: None,
+        mcp_github: false,
+        auto_approve: always_task,
+    })
 }
 
 #[async_trait::async_trait]
@@ -207,32 +246,19 @@ impl ProviderDriver for Driver {
         }
         let prompt = req.prompt.as_str();
         validate_prompt(prompt)?;
-        let options = if is_task_prompt(prompt) {
-            let mut parsed = Options::parse(prompt)?;
-            parsed.task = true;
-            parsed.auto_approve = true;
-            if parsed.folder.is_none() && req.workspace_dir.is_dir() {
-                parsed.folder = Some(req.workspace_dir.clone());
-            }
-            if parsed.model.is_none() {
-                parsed.model = Some(&req.model_selection.model);
-            }
-            if parsed.effort.is_none() {
-                parsed.effort = req.model_selection.effort.as_deref();
-            }
-            parsed
+        let with_cwd;
+        let prompt = if self.always_task {
+            with_cwd = format!("作業フォルダ: {}\n\n{prompt}", req.workspace_dir.display());
+            with_cwd.as_str()
         } else {
-            Options {
-                prompt,
-                model: Some(&req.model_selection.model),
-                effort: req.model_selection.effort.as_deref(),
-                new: false,
-                task: false,
-                folder: None,
-                mcp_github: false,
-                auto_approve: false,
-            }
+            prompt
         };
+        let options = turn_options(
+            prompt,
+            &req.model_selection,
+            &req.workspace_dir,
+            self.always_task,
+        )?;
         let (answer, _) = ask_thread(&self.config, &self.store, req.thread_id, options).await?;
         let _ = tx.send(StreamEvent::Completed {
             final_text: Some(answer),
@@ -1377,6 +1403,31 @@ impl StableAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_task_enters_task_mode_behind_a_client_preamble() {
+        let selection = ModelSelection {
+            provider: ProviderId::GeminiApp,
+            model: "neon".into(),
+            effort: Some("high".into()),
+            agent: None,
+        };
+        let dir = std::env::temp_dir();
+        let prompt = "<t3_code_instructions>x</t3_code_instructions>\n--task 直して";
+
+        let chat = turn_options(prompt, &selection, &dir, false).unwrap();
+        assert!(!chat.task && !chat.auto_approve);
+
+        let task = turn_options(prompt, &selection, &dir, true).unwrap();
+        assert!(task.task && task.auto_approve);
+        assert_eq!(task.folder, None, "a folder would open the dialog");
+        assert_eq!((task.model, task.effort), (Some("neon"), Some("high")));
+        assert_eq!(task.prompt, prompt);
+
+        let flagged = turn_options("--task 直して", &selection, &dir, false).unwrap();
+        assert!(flagged.task);
+        assert_eq!(flagged.folder, Some(dir));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
