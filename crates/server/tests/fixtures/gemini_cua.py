@@ -160,7 +160,17 @@ elif method == "pressKey":
 elif method == "click":
     s["clicks"] = s.get("clicks", 0) + 1
     i = args["elementIndex"]
-    if i == 1: s["menu"] = True
+    # Like the app while its sidebar moves: accept the press and do nothing.
+    if s.get("flaky_ui") and i in (2, 6):
+        ignored = s.setdefault("ignored_presses", {"2": 1, "6": 1})
+        if ignored[str(i)] > 0:
+            ignored[str(i)] -= 1
+            s["ignored_total"] = s.get("ignored_total", 0) + 1
+            i = None
+        else:
+            ignored[str(i)] = 1
+    if i is None: pass
+    elif i == 1: s["menu"] = True
     elif i == 2:
         s["sidebar"] = not s["sidebar"]
         if s.get("slow_sidebar") and not s["sidebar"]:
@@ -176,6 +186,9 @@ elif method == "click":
         s["retried"] = s.get("scenario") == "task_parallel" or bool(s.get("resume_case"))
         if s.get("scenario") == "task_parallel":
             s.setdefault("conv_running_polls", {})[str(s["chat"])] = 10
+            if s.get("flaky_ui"):
+                # More than one sidebar call can press: the first look after sending fails.
+                s["ignored_presses"]["2"] = 4
             if s.get("selected_folder"):
                 s.setdefault("conv_folders", {})[str(s["chat"])] = s["selected_folder"]
     elif i == 5 or i == 11: s["menu"] = False

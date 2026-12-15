@@ -76,50 +76,38 @@ pub(super) async fn ask_app_task(
                 .map(|entry| entry.0.as_str()),
         };
         let mut desktop = Desktop::new(bin);
-        if dismiss_open_panel_if_present(bin).await {
-            sleep(Duration::from_millis(500)).await;
-        }
-        desktop.chat_window().await?;
-        let known = match resume {
-            Some(_) => HashSet::new(),
-            None => known_conversations(&desktop).await?,
-        };
-        desktop.sidebar(false).await?;
-        if auto_approve {
-            let _ = auto_approve_if_present(&desktop).await;
-        }
-        composer_without_foreign_draft(&desktop).await?;
-
-        if let Some(existing) = resume {
-            select_conversation(&desktop, existing).await?;
-            desktop.sidebar(false).await?;
-        } else {
-            ensure_new_chat(&desktop).await?;
-            ensure_task_mode(&desktop).await?;
-            if let Some(dir) = folder.as_deref() {
-                select_folder(&desktop, dir, auto_approve).await?;
-            } else {
-                clear_folder(&desktop).await?;
+        let mut attempt = 1;
+        let draft = loop {
+            let prepared = prepare(
+                &mut desktop,
+                &prompt,
+                resume,
+                folder.as_deref(),
+                mcp_github,
+                auto_approve,
+                &model,
+                &effort,
+            )
+            .await;
+            match prepared {
+                Ok(draft) => break draft,
+                // Nothing has been sent yet, so starting over is safe.
+                Err(error) if attempt < PREPARE_ATTEMPTS => {
+                    tracing::warn!(%error, attempt, "preparing the Gemini task again");
+                    attempt += 1;
+                    sleep(task_poll_interval()).await;
+                }
+                Err(error) => return Err(error),
             }
-        }
-        choose_task_model(&desktop, &model, &effort).await?;
-        let headings = desktop.snapshot_query(Some("AXHeading")).await?;
-        let prior_matches = prompt_count(&nodes(&headings), &prompt);
-        enter_task_prompt(&desktop, &prompt, mcp_github).await?;
-        let drafted = desktop
-            .wait_for_query("send_button", |controls| {
-                button(controls, "send_button").is_some()
-            })
-            .await?;
-        let drafted_nodes = nodes(&drafted);
-        let submit = button(&drafted_nodes, "send_button")
-            .ok_or_else(|| failure("送信ボタンが見つかりません"))?;
-        desktop.press_node(submit).await?;
+        };
+        // A reported error does not mean that the press missed. From here on the
+        // prompt may be running, so it is never sent again.
+        let _ = desktop.press_node(&draft.submit).await;
 
         let conversation_id = if let Some(existing) = resume {
             existing.to_owned()
         } else {
-            new_conversation(&desktop, &known).await?
+            submitted_conversation(&desktop, &draft.known).await?
         };
         if let Conversation::Thread { store, id } = &conversation {
             store
@@ -131,7 +119,7 @@ pub(super) async fn ask_app_task(
                 )
                 .await?;
         }
-        (conversation_id, prior_matches, model, effort)
+        (conversation_id, draft.prior_matches, model, effort)
     };
 
     // Phase B: poll sidebar status under short-lived DesktopLock so other tasks can run in parallel.
@@ -159,7 +147,7 @@ pub(super) async fn ask_app_task(
         .await;
         deadline += Duration::from_millis(desktop.hidden_ms.load(Ordering::Relaxed));
         match tick {
-            Ok(Some(answer)) => {
+            Ok(Tick::Done(answer)) => {
                 return Ok(GeminiCliResponse {
                     answer,
                     conversation: conversation_id,
@@ -167,37 +155,124 @@ pub(super) async fn ask_app_task(
                     effort,
                 });
             }
-            Ok(None) => {
+            Ok(Tick::Failed(error)) => return Err(error),
+            Ok(Tick::Pending) => {
                 unreadable_since = None;
             }
-            Err(error)
-                if is_transient_ax_error(&error)
-                    && unreadable_since.get_or_insert_with(Instant::now).elapsed()
-                        < UNREADABLE_LIMIT => {}
-            Err(error) => return Err(error),
+            // The task keeps running in the app whether or not its window can be read.
+            Err(error) => {
+                if unreadable_since.get_or_insert_with(Instant::now).elapsed() >= UNREADABLE_LIMIT {
+                    return Err(error);
+                }
+                tracing::warn!(%error, "could not read the Gemini task; trying again");
+            }
         }
     }
 }
 
-fn is_transient_ax_error(error: &CoreError) -> bool {
-    let text = error.to_string();
-    text.contains("(エラー 1005)")
-        || text.contains("(エラー 1006)")
-        || text.contains("(エラー 1007)")
-        || text.contains("(エラー 1008)")
-        || text.contains("画面を完全に取得できません")
-        || text.contains("入力欄または操作ボタンを確認できません")
+struct Draft {
+    known: HashSet<String>,
+    prior_matches: usize,
+    submit: Value,
 }
+
+/// Everything up to, but not including, the press on the send button.
+#[allow(clippy::too_many_arguments)]
+async fn prepare(
+    desktop: &mut Desktop<'_>,
+    prompt: &str,
+    resume: Option<&str>,
+    folder: Option<&Path>,
+    mcp_github: bool,
+    auto_approve: bool,
+    model: &str,
+    effort: &str,
+) -> CoreResult<Draft> {
+    desktop.window = None;
+    if dismiss_open_panel_if_present(desktop.bin).await {
+        sleep(Duration::from_millis(500)).await;
+    }
+    desktop.chat_window().await?;
+    let known = match resume {
+        Some(_) => HashSet::new(),
+        None => known_conversations(desktop).await?,
+    };
+    desktop.sidebar(false).await?;
+    if auto_approve {
+        let _ = auto_approve_if_present(desktop).await;
+    }
+    composer_without_foreign_draft(desktop).await?;
+
+    if let Some(existing) = resume {
+        select_conversation(desktop, existing).await?;
+        desktop.sidebar(false).await?;
+    } else {
+        desktop.open_new_chat().await?;
+        ensure_task_mode(desktop).await?;
+        if let Some(dir) = folder {
+            select_folder(desktop, dir, auto_approve).await?;
+        } else {
+            clear_folder(desktop).await?;
+        }
+    }
+    choose_task_model(desktop, model, effort).await?;
+    let headings = desktop.snapshot_query(Some("AXHeading")).await?;
+    let prior_matches = prompt_count(&nodes(&headings), prompt);
+    enter_task_prompt(desktop, prompt, mcp_github).await?;
+    let drafted = desktop
+        .wait_for_query("send_button", |controls| {
+            button(controls, "send_button").is_some()
+        })
+        .await?;
+    let submit = button(&nodes(&drafted), "send_button")
+        .cloned()
+        .ok_or_else(|| failure("送信ボタンが見つかりません"))?;
+    Ok(Draft {
+        known,
+        prior_matches,
+        submit,
+    })
+}
+
+/// Finds the conversation of a prompt that was already sent. Failing here would
+/// lose a running task, so a window that cannot be read is tried again.
+async fn submitted_conversation(
+    desktop: &Desktop<'_>,
+    known: &HashSet<String>,
+) -> CoreResult<String> {
+    let mut attempt = 1;
+    loop {
+        match new_conversation(desktop, known).await {
+            Err(error) if attempt < PREPARE_ATTEMPTS => {
+                tracing::warn!(%error, attempt, "looking for the sent Gemini task again");
+                attempt += 1;
+                sleep(task_poll_interval()).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// How often the steps around sending are tried before the turn fails.
+const PREPARE_ATTEMPTS: usize = 3;
 
 /// Longest a task may run. Multi-file work has taken more than 15 minutes.
 const TASK_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// How long the window may be unreadable (closed, minimized, redrawing) while the
 /// task itself keeps running in the app.
-const UNREADABLE_LIMIT: Duration = Duration::from_secs(5 * 60);
+const UNREADABLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// How long a task may wait on a question that auto-approval cannot answer.
 const UNANSWERED_LIMIT: Duration = Duration::from_secs(60);
+
+/// What one look at a running task found. An `Err` beside it means only that the
+/// window could not be read this time.
+enum Tick {
+    Pending,
+    Done(String),
+    Failed(CoreError),
+}
 
 async fn poll_task_once(
     desktop: &mut Desktop<'_>,
@@ -207,26 +282,26 @@ async fn poll_task_once(
     auto_approve: bool,
     retries: &mut usize,
     unanswered_since: &mut Option<Instant>,
-) -> CoreResult<Option<String>> {
+) -> CoreResult<Tick> {
     if desktop.window.is_none() {
-        desktop.chat_window().await?;
+        desktop.history_window().await?;
     }
     let sb = desktop.sidebar(true).await?;
     let sb_nodes = nodes(&sb);
     if auto_approve && let Some(sheet_ok) = approve_sheet_button(&sb_nodes) {
         desktop.press_node(sheet_ok).await?;
         sleep(Duration::from_millis(400)).await;
-        return Ok(None);
+        return Ok(Tick::Pending);
     }
     let Some(row) = button(&sb_nodes, conversation_id) else {
-        return Ok(None);
+        return Ok(Tick::Pending);
     };
     let status = sidebar_row_status(row["description"].as_str().unwrap_or_default());
     if status != TaskRowStatus::NeedsApproval {
         *unanswered_since = None;
     }
     match status {
-        TaskRowStatus::Running => Ok(None),
+        TaskRowStatus::Running => Ok(Tick::Pending),
         TaskRowStatus::NeedsApproval => {
             switch_to_conversation(desktop, row, conversation_id).await?;
             desktop.sidebar(false).await?;
@@ -236,19 +311,19 @@ async fn poll_task_once(
                 } else if unanswered_since.get_or_insert_with(Instant::now).elapsed()
                     > UNANSWERED_LIMIT
                 {
-                    return Err(failure(
+                    return Ok(Tick::Failed(failure(
                         "Gemini が自動で答えられない確認を待っています。アプリで該当チャットを確認してください",
-                    ));
+                    )));
                 }
             }
-            Ok(None)
+            Ok(Tick::Pending)
         }
         TaskRowStatus::Idle => {
             switch_to_conversation(desktop, row, conversation_id).await?;
             let chat_state = desktop.sidebar(false).await?;
             let controls = nodes(&chat_state);
             if auto_approve && auto_approve_if_present(desktop).await? {
-                return Ok(None);
+                return Ok(Tick::Pending);
             }
             let reply_slice = controls
                 .iter()
@@ -261,21 +336,26 @@ async fn poll_task_once(
                 && let Some(retry) = retry_card(reply_slice)
             {
                 if *retries >= 5 {
-                    return Err(failure("Gemini で回答の生成に5回再試行しても失敗しました"));
+                    return Ok(Tick::Failed(failure(
+                        "Gemini で回答の生成に5回再試行しても失敗しました",
+                    )));
                 }
-                let retry =
-                    retry.ok_or_else(|| failure("Gemini のエラーに再試行ボタンがありません"))?;
+                let Some(retry) = retry else {
+                    return Ok(Tick::Failed(failure(
+                        "Gemini のエラーに再試行ボタンがありません",
+                    )));
+                };
                 desktop.press_node(retry).await?;
                 *retries += 1;
-                return Ok(None);
+                return Ok(Tick::Pending);
             }
             if button(&controls, "stop_button").is_some() {
-                return Ok(None);
+                return Ok(Tick::Pending);
             }
             if let Some(copied) = copy_answer(desktop).await {
-                return Ok(Some(copied));
+                return Ok(Tick::Done(copied));
             }
-            Ok(answer(&controls, prompt))
+            Ok(answer(&controls, prompt).map_or(Tick::Pending, Tick::Done))
         }
     }
 }
@@ -285,49 +365,20 @@ async fn switch_to_conversation(
     row: &Value,
     conversation_id: &str,
 ) -> CoreResult<()> {
-    if !has_state(row, "selected") {
+    if has_state(row, "selected") {
+        return Ok(());
+    }
+    for _ in 0..PRESS_ATTEMPTS {
         let _ = desktop.press_node(row).await;
-        if desktop
-            .wait_for(|rows| selected_conversation(rows) == Some(conversation_id))
-            .await
-            .is_err()
-        {
-            if !cfg!(test)
-                && let Some(win_id) = desktop.window
-            {
-                let sidebar = desktop.sidebar(true).await?;
-                let rows = nodes(&sidebar);
-                if let Some(target) = button(&rows, conversation_id) {
-                    let target_idx = index(target)?.to_string();
-                    let _ = run_cua_cli(
-                        desktop.bin,
-                        &[
-                            "--activate",
-                            "click",
-                            "--app",
-                            APP,
-                            "--window",
-                            &win_id.to_string(),
-                            "--element",
-                            &target_idx,
-                            "--strategy",
-                            "auto",
-                        ],
-                    )
-                    .await;
-                    desktop
-                        .wait_for(|rows| selected_conversation(rows) == Some(conversation_id))
-                        .await?;
-                } else {
-                    return Err(failure("Gemini の会話を切り替えられません"));
-                }
-            } else {
-                return Err(failure("Gemini の会話を切り替えられません"));
+        for _ in 0..READS_BEFORE_REPRESS {
+            sleep(Duration::from_millis(300)).await;
+            let state = desktop.snapshot().await?;
+            if selected_conversation(&nodes(&state)) == Some(conversation_id) {
+                return Ok(());
             }
         }
-        sleep(Duration::from_millis(300)).await;
     }
-    Ok(())
+    Err(failure("Gemini の会話を切り替えられません"))
 }
 
 fn task_poll_interval() -> Duration {
@@ -340,35 +391,6 @@ fn task_poll_interval() -> Duration {
         .filter(|ms| *ms > 0)
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(3))
-}
-
-async fn ensure_new_chat(desktop: &Desktop<'_>) -> CoreResult<()> {
-    let current = desktop.sidebar(false).await?;
-    let controls = nodes(&current);
-    if is_new_chat_ready(&current, &controls) {
-        return Ok(());
-    }
-    if let Some(new) = new_chat_button(&controls) {
-        desktop.press_node(new).await?;
-    } else if let Ok(sidebar) = desktop.sidebar(true).await {
-        let sidebar_controls = nodes(&sidebar);
-        if let Some(new) = new_chat_button(&sidebar_controls) {
-            desktop.press_node(new).await?;
-        } else {
-            let queried = desktop.snapshot_query(Some("AXButton")).await?;
-            let queried_controls = nodes(&queried);
-            let new = new_chat_button(&queried_controls)
-                .ok_or_else(|| failure("新規チャットのボタンが見つかりません"))?;
-            desktop.press_node(new).await?;
-        }
-        desktop.sidebar(false).await?;
-    } else if !snapshot_complete(&current) {
-        desktop.press_key("Command+n").await?;
-    } else {
-        return Err(failure("新規チャットのボタンが見つかりません"));
-    }
-    desktop.wait_for_new_chat().await?;
-    Ok(())
 }
 
 async fn ensure_task_mode(desktop: &Desktop<'_>) -> CoreResult<()> {
