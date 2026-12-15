@@ -168,6 +168,7 @@ pub(crate) async fn ask(
 pub(crate) struct Driver {
     config: ServerConfig,
     store: SqliteStore,
+    always_task: bool,
 }
 
 impl Driver {
@@ -175,8 +176,46 @@ impl Driver {
         Self {
             config: config.clone(),
             store,
+            always_task: false,
         }
     }
+
+    /// Runs every turn in Gemini's Task mode, where it can read files and run commands.
+    pub(crate) fn always_task(mut self, on: bool) -> Self {
+        self.always_task = on;
+        self
+    }
+}
+
+/// Task mode without `--folder` never opens the folder dialog, which would take
+/// the foreground. `always_task` therefore names the workspace in the prompt only.
+fn turn_options<'a>(
+    prompt: &'a str,
+    selection: &'a ModelSelection,
+    workspace_dir: &Path,
+    always_task: bool,
+) -> CoreResult<Options<'a>> {
+    if !always_task && is_task_prompt(prompt) {
+        let mut parsed = Options::parse(prompt)?;
+        parsed.task = true;
+        parsed.auto_approve = true;
+        if parsed.folder.is_none() && workspace_dir.is_dir() {
+            parsed.folder = Some(workspace_dir.to_path_buf());
+        }
+        parsed.model = parsed.model.or(Some(&selection.model));
+        parsed.effort = parsed.effort.or(selection.effort.as_deref());
+        return Ok(parsed);
+    }
+    Ok(Options {
+        prompt,
+        model: Some(&selection.model),
+        effort: selection.effort.as_deref(),
+        new: false,
+        task: always_task,
+        folder: None,
+        mcp_github: false,
+        auto_approve: always_task,
+    })
 }
 
 #[async_trait::async_trait]
@@ -207,32 +246,19 @@ impl ProviderDriver for Driver {
         }
         let prompt = req.prompt.as_str();
         validate_prompt(prompt)?;
-        let options = if is_task_prompt(prompt) {
-            let mut parsed = Options::parse(prompt)?;
-            parsed.task = true;
-            parsed.auto_approve = true;
-            if parsed.folder.is_none() && req.workspace_dir.is_dir() {
-                parsed.folder = Some(req.workspace_dir.clone());
-            }
-            if parsed.model.is_none() {
-                parsed.model = Some(&req.model_selection.model);
-            }
-            if parsed.effort.is_none() {
-                parsed.effort = req.model_selection.effort.as_deref();
-            }
-            parsed
+        let with_cwd;
+        let prompt = if self.always_task {
+            with_cwd = format!("作業フォルダ: {}\n\n{prompt}", req.workspace_dir.display());
+            with_cwd.as_str()
         } else {
-            Options {
-                prompt,
-                model: Some(&req.model_selection.model),
-                effort: req.model_selection.effort.as_deref(),
-                new: false,
-                task: false,
-                folder: None,
-                mcp_github: false,
-                auto_approve: false,
-            }
+            prompt
         };
+        let options = turn_options(
+            prompt,
+            &req.model_selection,
+            &req.workspace_dir,
+            self.always_task,
+        )?;
         let (answer, _) = ask_thread(&self.config, &self.store, req.thread_id, options).await?;
         let _ = tx.send(StreamEvent::Completed {
             final_text: Some(answer),
@@ -547,7 +573,7 @@ impl Desktop<'_> {
         ready: impl Fn(&[&Value]) -> bool,
     ) -> CoreResult<Value> {
         let mut last = String::new();
-        for _ in 0..6 {
+        for _ in 0..UI_WAIT_ATTEMPTS {
             let state = self.snapshot_query(Some(query)).await?;
             let controls = nodes(&state);
             if ready(&controls) {
@@ -563,7 +589,7 @@ impl Desktop<'_> {
 
     async fn wait_for_new_chat(&self) -> CoreResult<Value> {
         let mut last = String::new();
-        for _ in 0..4 {
+        for _ in 0..UI_WAIT_ATTEMPTS {
             let state = self.snapshot_query(Some("AXButton")).await?;
             let controls = nodes(&state);
             if is_new_chat_ready(&state, &controls) {
@@ -879,6 +905,10 @@ fn answer(nodes: &[&Value], prompt: &str) -> Option<String> {
     }
     None
 }
+
+/// Snapshots taken 250 ms apart while the app redraws. On a machine busy with a
+/// build, the new-chat screen took longer than one second to appear.
+const UI_WAIT_ATTEMPTS: usize = if cfg!(test) { 6 } else { 40 };
 
 struct Options<'a> {
     prompt: &'a str,
@@ -1378,6 +1408,42 @@ impl StableAnswer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn always_task_enters_task_mode_behind_a_client_preamble() {
+        let selection = ModelSelection {
+            provider: ProviderId::GeminiApp,
+            model: "neon".into(),
+            effort: Some("high".into()),
+            agent: None,
+        };
+        let dir = std::env::temp_dir();
+        let prompt = "<t3_code_instructions>x</t3_code_instructions>\n--task 直して";
+
+        let chat = turn_options(prompt, &selection, &dir, false).unwrap();
+        assert!(!chat.task && !chat.auto_approve);
+
+        let task = turn_options(prompt, &selection, &dir, true).unwrap();
+        assert!(task.task && task.auto_approve);
+        assert_eq!(task.folder, None, "a folder would open the dialog");
+        assert_eq!((task.model, task.effort), (Some("neon"), Some("high")));
+        assert_eq!(task.prompt, prompt);
+
+        let flagged = turn_options("--task 直して", &selection, &dir, false).unwrap();
+        assert!(flagged.task);
+        assert_eq!(flagged.folder, Some(dir));
+    }
+
+    #[test]
+    fn continue_is_pressed_only_on_the_backup_card() {
+        let heading = json!({"role": "AXHeading", "description": "Backup can’t be completed"});
+        let proceed = json!({
+            "role": "AXButton", "identifier": "tab_stop_Continue",
+            "description": "Continue", "states": ["enabled"],
+        });
+        assert!(task::continue_without_backup_button(&[&heading, &proceed]).is_some());
+        assert!(task::continue_without_backup_button(&[&proceed]).is_none());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn incomplete_scoped_window_is_read_again_before_clicking() {
@@ -1715,17 +1781,20 @@ mod tests {
             task::TaskRowStatus::Running
         );
         assert_eq!(
-            task::sidebar_row_status("Task in progress"),
+            task::sidebar_row_status("Task, in progress"),
             task::TaskRowStatus::Running
         );
         assert_eq!(
-            task::sidebar_row_status("フォルダへのアクセス確認待ち"),
+            task::sidebar_row_status("Function Count Analysis、要確認"),
             task::TaskRowStatus::NeedsApproval
         );
         assert_eq!(
             task::sidebar_row_status("hello.txtファイルの内容確認"),
             task::TaskRowStatus::Idle
         );
+        for done in ["承認処理の修正", "Working tree cleanup、準備完了"] {
+            assert_eq!(task::sidebar_row_status(done), task::TaskRowStatus::Idle);
+        }
     }
 
     #[cfg(unix)]

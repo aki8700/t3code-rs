@@ -209,6 +209,9 @@ pub(super) enum Command {
         /// Config file path (data_dir, ego-browser and cua binaries).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Run every gemini-app turn in Task mode (files and shell, auto-approved).
+        #[arg(long)]
+        task: bool,
     },
     /// Ask Gemini for Mac directly via deterministic code-based accessibility automation.
     Gemini {
