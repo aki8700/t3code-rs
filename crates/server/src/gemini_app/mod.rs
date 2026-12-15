@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use t3_core::{
@@ -39,7 +40,6 @@ pub(super) struct DesktopLock {
 }
 
 pub(super) async fn acquire_desktop_lock() -> CoreResult<DesktopLock> {
-    screen::wait_until_readable().await;
     let in_process = SESSION.lock().await;
     let file = if cfg!(test) {
         None
@@ -356,7 +356,7 @@ async fn ask_app(
             .filter(|_| !options.new)
             .map(|entry| entry.0.as_str()),
     };
-    let mut desktop = Desktop { bin, window: None };
+    let mut desktop = Desktop::new(bin);
     let (conversation_id, prior_matches) =
         send(&mut desktop, prompt, resume, model, effort).await?;
     if let Conversation::Thread { store, id } = conversation {
@@ -440,6 +440,18 @@ fn failure(message: &str) -> CoreError {
 struct Desktop<'a> {
     bin: &'a Path,
     window: Option<u64>,
+    /// Time spent waiting for a sleeping or locked display.
+    hidden_ms: AtomicU64,
+}
+
+impl<'a> Desktop<'a> {
+    fn new(bin: &'a Path) -> Self {
+        Self {
+            bin,
+            window: None,
+            hidden_ms: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Desktop<'_> {
@@ -470,6 +482,14 @@ impl Desktop<'_> {
                 .strip_prefix('[')
                 .and_then(|s| s.split_once(']'))
                 .and_then(|(n, _)| n.parse::<i32>().ok());
+            if code == Some(1006) && method == "getAppState" {
+                let hidden = screen::wait_until_readable().await;
+                if !hidden.is_zero() {
+                    self.hidden_ms
+                        .fetch_add(hidden.as_millis() as u64, Ordering::Relaxed);
+                    continue;
+                }
+            }
             // 1007: the app is busy (AX -25204). 1006: SwiftUI briefly retracts the
             // window from the accessibility tree while it changes views.
             // A click that reports 1007 often took effect anyway; retrying a toggle
@@ -1525,6 +1545,7 @@ mod tests {
             let mut desktop = Desktop {
                 bin: &bin,
                 window: None,
+                ..Desktop::new(&bin)
             };
             let result = desktop.chat_window().await;
             let persisted: Value =

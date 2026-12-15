@@ -75,7 +75,7 @@ pub(super) async fn ask_app_task(
                 .filter(|_| !new)
                 .map(|entry| entry.0.as_str()),
         };
-        let mut desktop = Desktop { bin, window: None };
+        let mut desktop = Desktop::new(bin);
         if dismiss_open_panel_if_present(bin).await {
             sleep(Duration::from_millis(500)).await;
         }
@@ -145,16 +145,8 @@ pub(super) async fn ask_app_task(
             return Err(failure("タスクが60分以内に完了しませんでした"));
         }
         sleep(poll_interval).await;
-        let hidden = screen::wait_until_readable().await;
-        if !hidden.is_zero() {
-            // Nobody could read or approve anything meanwhile.
-            deadline += hidden;
-            unreadable_since = None;
-            unanswered_since = None;
-        }
-
         let _guard = acquire_desktop_lock().await?;
-        let mut desktop = Desktop { bin, window: None };
+        let mut desktop = Desktop::new(bin);
         let tick = poll_task_once(
             &mut desktop,
             &conversation_id,
@@ -165,6 +157,7 @@ pub(super) async fn ask_app_task(
             &mut unanswered_since,
         )
         .await;
+        deadline += Duration::from_millis(desktop.hidden_ms.load(Ordering::Relaxed));
         match tick {
             Ok(Some(answer)) => {
                 return Ok(GeminiCliResponse {
@@ -696,6 +689,7 @@ async fn pick_folder_in_open_panel_inner(
     let open_desktop = Desktop {
         bin: desktop.bin,
         window: Some(open_id),
+        ..Desktop::new(desktop.bin)
     };
     let panel_state = open_desktop
         .call(
@@ -727,6 +721,7 @@ async fn dismiss_open_panel_if_present(bin: &Path) -> bool {
         let panel = Desktop {
             bin,
             window: Some(id),
+            ..Desktop::new(bin)
         };
         if let Ok(state) = panel
             .call(
