@@ -67,7 +67,15 @@ if method == "getAppState":
         if resume_case == "truncated":
             s["resume_reads"] = s.get("resume_reads", 0) + 1
             resume_truncated = s["resume_reads"] <= 2
+        # Like the app: an unsent chat is not listed, and just after the first
+        # message the previous conversation stays highlighted for a moment.
+        highlighted = s["chat"]
+        if s.get("stale_reads", 0) > 0:
+            s["stale_reads"] -= 1
+            highlighted = s.get("previous_chat")
         for chat in range(len(s["conversations"])):
+            if not s["conversations"][chat]:
+                continue
             label = f"task-{chat}"
             identifier = f"sidebar.conversation.{chat}"
             if resume_case:
@@ -80,7 +88,7 @@ if method == "getAppState":
                 if rem > 0:
                     s["conv_running_polls"][str(chat)] = rem - 1
                     label = f"{label}、処理中"
-            controls.append(button(100 + chat, identifier, label, selected=chat == s["chat"]))
+            controls.append(button(100 + chat, identifier, label, selected=chat == highlighted))
     history = s["conversations"][s["chat"]]
     for turn, prompt in enumerate(history):
         controls.append(dict(role="AXHeading", description=prompt))
@@ -134,6 +142,7 @@ elif method == "pressKey":
     if key == "Control+Command+s":
         s["sidebar"] = not s["sidebar"]
     elif key == "Command+n":
+        s["previous_chat"] = s["chat"]
         s["chat"] = len(s["conversations"])
         s["conversations"].append([])
         s["sent"], s["retried"] = "", False
@@ -149,6 +158,8 @@ elif method == "click":
         if any(v > 0 for v in s.get("conv_running_polls", {}).values()):
             s["dispatch_while_running"] = True
         s["sent"], s["draft"] = s["draft"], ""
+        if not s["conversations"][s["chat"]]:
+            s["stale_reads"] = 3
         s["submitted"].append(s["sent"])
         s["conversations"][s["chat"]].append(s["sent"])
         s["retried"] = s.get("scenario") == "task_parallel" or bool(s.get("resume_case"))
@@ -158,6 +169,7 @@ elif method == "click":
                 s.setdefault("conv_folders", {})[str(s["chat"])] = s["selected_folder"]
     elif i == 5 or i == 11: s["menu"] = False
     elif i == 6:
+        s["previous_chat"] = s["chat"]
         s["chat"] = len(s["conversations"])
         s["conversations"].append([])
         s["sent"], s["retried"] = "", False

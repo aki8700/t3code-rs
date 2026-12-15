@@ -8,6 +8,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -1085,6 +1086,29 @@ fn effort_option<'a>(nodes: &[&'a Value], effort: &str) -> Option<&'a Value> {
     })
 }
 
+/// Conversations listed before a prompt is sent.
+async fn known_conversations(desktop: &Desktop<'_>) -> CoreResult<HashSet<String>> {
+    let state = desktop.sidebar(true).await?;
+    Ok(nodes(&state)
+        .iter()
+        .filter_map(|node| node["identifier"].as_str())
+        .filter(|id| id.starts_with("sidebar.conversation."))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The conversation a prompt just created. Right after sending, the sidebar can
+/// still highlight the previous conversation, so one in `known` is never accepted.
+async fn new_conversation(desktop: &Desktop<'_>, known: &HashSet<String>) -> CoreResult<String> {
+    desktop.sidebar(true).await?;
+    let is_new =
+        |rows: &[&Value]| selected_conversation(rows).is_some_and(|id| !known.contains(id));
+    let linked = desktop.wait_for(is_new).await?;
+    selected_conversation(&nodes(&linked))
+        .map(str::to_owned)
+        .ok_or_else(|| failure("送信した Gemini 会話を特定できません"))
+}
+
 fn selected_conversation<'a>(nodes: &[&'a Value]) -> Option<&'a str> {
     nodes
         .iter()
@@ -1193,6 +1217,10 @@ async fn send(
     effort: &str,
 ) -> CoreResult<(String, usize)> {
     desktop.chat_window().await?;
+    let known = match resume {
+        Some(_) => HashSet::new(),
+        None => known_conversations(desktop).await?,
+    };
     // An open history sidebar makes SwiftCUA's snapshot hit its deadline before the
     // chat pane (122 nodes, truncated, no composer; closed: 47 nodes in 0.2 s).
     desktop.sidebar(false).await?;
@@ -1260,14 +1288,7 @@ async fn send(
     if let Some(conversation) = resume {
         return Ok((conversation.to_owned(), prior_matches));
     }
-    desktop.sidebar(true).await?;
-    let linked = desktop
-        .wait_for(|rows| selected_conversation(rows).is_some())
-        .await?;
-    let conversation = selected_conversation(&nodes(&linked))
-        .ok_or_else(|| failure("送信した Gemini 会話を特定できません"))?
-        .to_owned();
-    Ok((conversation, prior_matches))
+    Ok((new_conversation(desktop, &known).await?, prior_matches))
 }
 
 async fn wait_for_answer(
