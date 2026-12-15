@@ -75,7 +75,7 @@ pub(super) async fn ask_app_task(
                 .filter(|_| !new)
                 .map(|entry| entry.0.as_str()),
         };
-        let mut desktop = Desktop { bin, window: None };
+        let mut desktop = Desktop::new(bin);
         if dismiss_open_panel_if_present(bin).await {
             sleep(Duration::from_millis(500)).await;
         }
@@ -98,6 +98,8 @@ pub(super) async fn ask_app_task(
             ensure_task_mode(&desktop).await?;
             if let Some(dir) = folder.as_deref() {
                 select_folder(&desktop, dir, auto_approve).await?;
+            } else {
+                clear_folder(&desktop).await?;
             }
         }
         choose_task_model(&desktop, &model, &effort).await?;
@@ -133,19 +135,18 @@ pub(super) async fn ask_app_task(
     };
 
     // Phase B: poll sidebar status under short-lived DesktopLock so other tasks can run in parallel.
-    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    let mut deadline = Instant::now() + TASK_LIMIT;
     let poll_interval = task_poll_interval();
     let mut retries = 0usize;
-    let mut consecutive_poll_errors = 0usize;
+    let mut unreadable_since: Option<Instant> = None;
     let mut unanswered_since = None;
     loop {
         if Instant::now() >= deadline {
-            return Err(failure("回答が15分以内に完了しませんでした"));
+            return Err(failure("タスクが60分以内に完了しませんでした"));
         }
         sleep(poll_interval).await;
-
         let _guard = acquire_desktop_lock().await?;
-        let mut desktop = Desktop { bin, window: None };
+        let mut desktop = Desktop::new(bin);
         let tick = poll_task_once(
             &mut desktop,
             &conversation_id,
@@ -156,6 +157,7 @@ pub(super) async fn ask_app_task(
             &mut unanswered_since,
         )
         .await;
+        deadline += Duration::from_millis(desktop.hidden_ms.load(Ordering::Relaxed));
         match tick {
             Ok(Some(answer)) => {
                 return Ok(GeminiCliResponse {
@@ -166,11 +168,12 @@ pub(super) async fn ask_app_task(
                 });
             }
             Ok(None) => {
-                consecutive_poll_errors = 0;
+                unreadable_since = None;
             }
-            Err(error) if is_transient_ax_error(&error) && consecutive_poll_errors < 5 => {
-                consecutive_poll_errors += 1;
-            }
+            Err(error)
+                if is_transient_ax_error(&error)
+                    && unreadable_since.get_or_insert_with(Instant::now).elapsed()
+                        < UNREADABLE_LIMIT => {}
             Err(error) => return Err(error),
         }
     }
@@ -185,6 +188,13 @@ fn is_transient_ax_error(error: &CoreError) -> bool {
         || text.contains("画面を完全に取得できません")
         || text.contains("入力欄または操作ボタンを確認できません")
 }
+
+/// Longest a task may run. Multi-file work has taken more than 15 minutes.
+const TASK_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// How long the window may be unreadable (closed, minimized, redrawing) while the
+/// task itself keeps running in the app.
+const UNREADABLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// How long a task may wait on a question that auto-approval cannot answer.
 const UNANSWERED_LIMIT: Duration = Duration::from_secs(60);
@@ -440,15 +450,20 @@ fn normalize_folder_candidates(folder: &Path) -> Vec<String> {
     out
 }
 
-async fn select_folder(desktop: &Desktop<'_>, folder: &Path, auto_approve: bool) -> CoreResult<()> {
+/// A new task starts with the previous task's folder still connected.
+async fn clear_folder(desktop: &Desktop<'_>) -> CoreResult<()> {
     let state = desktop.snapshot().await?;
-    let controls = nodes(&state);
-    if let Some(clear) = clear_folder_button(&controls) {
+    if let Some(clear) = clear_folder_button(&nodes(&state)) {
         desktop.press_node(clear).await?;
-        let _ = desktop
-            .wait_for(|controls| folder_button(controls).is_some())
-            .await;
+        desktop
+            .wait_for(|controls| clear_folder_button(controls).is_none())
+            .await?;
     }
+    Ok(())
+}
+
+async fn select_folder(desktop: &Desktop<'_>, folder: &Path, auto_approve: bool) -> CoreResult<()> {
+    clear_folder(desktop).await?;
     let mut menu_state = None;
     for attempt in 0..2 {
         let state = desktop.snapshot().await?;
@@ -674,6 +689,7 @@ async fn pick_folder_in_open_panel_inner(
     let open_desktop = Desktop {
         bin: desktop.bin,
         window: Some(open_id),
+        ..Desktop::new(desktop.bin)
     };
     let panel_state = open_desktop
         .call(
@@ -705,6 +721,7 @@ async fn dismiss_open_panel_if_present(bin: &Path) -> bool {
         let panel = Desktop {
             bin,
             window: Some(id),
+            ..Desktop::new(bin)
         };
         if let Ok(state) = panel
             .call(

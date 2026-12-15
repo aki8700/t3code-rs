@@ -212,6 +212,9 @@ pub(super) enum Command {
         /// Run every gemini-app turn in Task mode (files and shell, auto-approved).
         #[arg(long)]
         task: bool,
+        /// File whose text is sent with every task.
+        #[arg(long, requires = "task")]
+        instructions: Option<PathBuf>,
     },
     /// Ask Gemini for Mac directly via deterministic code-based accessibility automation.
     Gemini {
