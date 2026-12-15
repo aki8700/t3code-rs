@@ -9,22 +9,18 @@ pub(crate) enum TaskRowStatus {
     Idle,
 }
 
+/// Gemini appends the status to the title ("タイトル、処理中"). Only that suffix
+/// counts: a title may itself contain words such as "承認" or "working".
 pub(crate) fn sidebar_row_status(description: &str) -> TaskRowStatus {
-    let lower = description.to_ascii_lowercase();
-    if description.contains("処理中")
-        || lower.contains("running")
-        || lower.contains("working")
-        || lower.contains("in progress")
-    {
-        TaskRowStatus::Running
-    } else if description.contains("確認待ち")
-        || description.contains("承認")
-        || lower.contains("waiting")
-        || lower.contains("approval")
-    {
-        TaskRowStatus::NeedsApproval
-    } else {
-        TaskRowStatus::Idle
+    let Some((_, status)) = description.rsplit_once(['、', ',']) else {
+        return TaskRowStatus::Idle;
+    };
+    match status.trim().to_ascii_lowercase().as_str() {
+        "処理中" | "running" | "working" | "in progress" => TaskRowStatus::Running,
+        "要確認" | "確認待ち" | "承認待ち" | "needs attention" | "waiting for approval" => {
+            TaskRowStatus::NeedsApproval
+        }
+        _ => TaskRowStatus::Idle,
     }
 }
 
@@ -143,6 +139,7 @@ pub(super) async fn ask_app_task(
     let poll_interval = task_poll_interval();
     let mut retries = 0usize;
     let mut consecutive_poll_errors = 0usize;
+    let mut unanswered_since = None;
     loop {
         if Instant::now() >= deadline {
             return Err(failure("回答が15分以内に完了しませんでした"));
@@ -158,6 +155,7 @@ pub(super) async fn ask_app_task(
             prior_matches,
             auto_approve,
             &mut retries,
+            &mut unanswered_since,
         )
         .await;
         match tick {
@@ -190,6 +188,9 @@ fn is_transient_ax_error(error: &CoreError) -> bool {
         || text.contains("入力欄または操作ボタンを確認できません")
 }
 
+/// How long a task may wait on a question that auto-approval cannot answer.
+const UNANSWERED_LIMIT: Duration = Duration::from_secs(60);
+
 async fn poll_task_once(
     desktop: &mut Desktop<'_>,
     conversation_id: &str,
@@ -197,6 +198,7 @@ async fn poll_task_once(
     prior_matches: usize,
     auto_approve: bool,
     retries: &mut usize,
+    unanswered_since: &mut Option<Instant>,
 ) -> CoreResult<Option<String>> {
     if desktop.window.is_none() {
         desktop.chat_window().await?;
@@ -212,13 +214,24 @@ async fn poll_task_once(
         return Ok(None);
     };
     let status = sidebar_row_status(row["description"].as_str().unwrap_or_default());
+    if status != TaskRowStatus::NeedsApproval {
+        *unanswered_since = None;
+    }
     match status {
         TaskRowStatus::Running => Ok(None),
         TaskRowStatus::NeedsApproval => {
             switch_to_conversation(desktop, row, conversation_id).await?;
             desktop.sidebar(false).await?;
             if auto_approve {
-                let _ = auto_approve_if_present(desktop).await?;
+                if auto_approve_if_present(desktop).await? {
+                    *unanswered_since = None;
+                } else if unanswered_since.get_or_insert_with(Instant::now).elapsed()
+                    > UNANSWERED_LIMIT
+                {
+                    return Err(failure(
+                        "Gemini が自動で答えられない確認を待っています。アプリで該当チャットを確認してください",
+                    ));
+                }
             }
             Ok(None)
         }
@@ -923,11 +936,31 @@ fn approve_sheet_button<'a>(controls: &[&'a Value]) -> Option<&'a Value> {
     })
 }
 
+/// The card shown when the connected folder is too large for Gemini to back up.
+pub(super) fn continue_without_backup_button<'a>(controls: &[&'a Value]) -> Option<&'a Value> {
+    controls
+        .iter()
+        .any(|node| {
+            node["role"] == "AXHeading"
+                && node["description"]
+                    .as_str()
+                    .is_some_and(|label| label.starts_with("Backup can"))
+        })
+        .then(|| button(controls, "tab_stop_Continue"))
+        .flatten()
+}
+
 pub(super) async fn auto_approve_if_present(desktop: &Desktop<'_>) -> CoreResult<bool> {
     let state = desktop.snapshot().await?;
     let controls = nodes(&state);
     if let Some(sheet_ok) = approve_sheet_button(&controls) {
         desktop.press_node(sheet_ok).await?;
+        sleep(Duration::from_millis(400)).await;
+        return Ok(true);
+    }
+
+    if let Some(proceed) = continue_without_backup_button(&controls) {
+        desktop.press_node(proceed).await?;
         sleep(Duration::from_millis(400)).await;
         return Ok(true);
     }

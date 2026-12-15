@@ -1429,6 +1429,17 @@ mod tests {
         assert_eq!(flagged.folder, Some(dir));
     }
 
+    #[test]
+    fn continue_is_pressed_only_on_the_backup_card() {
+        let heading = json!({"role": "AXHeading", "description": "Backup can’t be completed"});
+        let proceed = json!({
+            "role": "AXButton", "identifier": "tab_stop_Continue",
+            "description": "Continue", "states": ["enabled"],
+        });
+        assert!(task::continue_without_backup_button(&[&heading, &proceed]).is_some());
+        assert!(task::continue_without_backup_button(&[&proceed]).is_none());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn incomplete_scoped_window_is_read_again_before_clicking() {
@@ -1766,17 +1777,20 @@ mod tests {
             task::TaskRowStatus::Running
         );
         assert_eq!(
-            task::sidebar_row_status("Task in progress"),
+            task::sidebar_row_status("Task, in progress"),
             task::TaskRowStatus::Running
         );
         assert_eq!(
-            task::sidebar_row_status("フォルダへのアクセス確認待ち"),
+            task::sidebar_row_status("Function Count Analysis、要確認"),
             task::TaskRowStatus::NeedsApproval
         );
         assert_eq!(
             task::sidebar_row_status("hello.txtファイルの内容確認"),
             task::TaskRowStatus::Idle
         );
+        for done in ["承認処理の修正", "Working tree cleanup、準備完了"] {
+            assert_eq!(task::sidebar_row_status(done), task::TaskRowStatus::Idle);
+        }
     }
 
     #[cfg(unix)]
