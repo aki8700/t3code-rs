@@ -80,6 +80,10 @@ pub(super) async fn ask_app_task(
             sleep(Duration::from_millis(500)).await;
         }
         desktop.chat_window().await?;
+        let known = match resume {
+            Some(_) => HashSet::new(),
+            None => known_conversations(&desktop).await?,
+        };
         desktop.sidebar(false).await?;
         if auto_approve {
             let _ = auto_approve_if_present(&desktop).await;
@@ -113,13 +117,7 @@ pub(super) async fn ask_app_task(
         let conversation_id = if let Some(existing) = resume {
             existing.to_owned()
         } else {
-            desktop.sidebar(true).await?;
-            let linked = desktop
-                .wait_for(|rows| selected_conversation(rows).is_some())
-                .await?;
-            selected_conversation(&nodes(&linked))
-                .ok_or_else(|| failure("送信した Gemini タスクを特定できません"))?
-                .to_owned()
+            new_conversation(&desktop, &known).await?
         };
         if let Conversation::Thread { store, id } = &conversation {
             store
