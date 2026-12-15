@@ -1,7 +1,10 @@
 //! Direct, accessibility-only access to Gemini for Mac chats and tasks.
+mod brief;
 #[cfg(all(test, unix))]
 mod resume_tests;
 mod task;
+
+pub(crate) use brief::Instructions;
 
 use crate::{ServerState, shell};
 use chrono::Utc;
@@ -170,6 +173,7 @@ pub(crate) struct Driver {
     config: ServerConfig,
     store: SqliteStore,
     always_task: bool,
+    instructions: Option<Instructions>,
 }
 
 impl Driver {
@@ -178,12 +182,14 @@ impl Driver {
             config: config.clone(),
             store,
             always_task: false,
+            instructions: None,
         }
     }
 
     /// Runs every turn in Gemini's Task mode, where it can read files and run commands.
-    pub(crate) fn always_task(mut self, on: bool) -> Self {
-        self.always_task = on;
+    pub(crate) fn always_task(mut self, instructions: Option<Instructions>) -> Self {
+        self.always_task = true;
+        self.instructions = instructions;
         self
     }
 }
@@ -245,15 +251,18 @@ impl ProviderDriver for Driver {
                 "Gemini app accepts text only".into(),
             ));
         }
-        let prompt = req.prompt.as_str();
-        validate_prompt(prompt)?;
-        let with_cwd;
+        let composed;
         let prompt = if self.always_task {
-            with_cwd = format!("作業フォルダ: {}\n\n{prompt}", req.workspace_dir.display());
-            with_cwd.as_str()
+            composed = brief::compose(
+                req.prompt.as_str(),
+                &req.workspace_dir,
+                self.instructions.as_ref(),
+            );
+            composed.as_str()
         } else {
-            prompt
+            req.prompt.as_str()
         };
+        validate_prompt(prompt)?;
         let options = turn_options(
             prompt,
             &req.model_selection,
@@ -609,16 +618,31 @@ impl Desktop<'_> {
     }
 
     async fn sidebar(&self, open: bool) -> CoreResult<Value> {
+        // While the sidebar moves, a truncated snapshot can miss both the sidebar and
+        // the chat. Only a visible composer proves that the sidebar is closed.
+        let settled = |state: &Value| {
+            let shown = button(&nodes(state), "sidebar_header_search").is_some();
+            shown == open && (open || snapshot_complete(state) || composer(state).is_some())
+        };
         let state = self.snapshot().await?;
-        let controls = nodes(&state);
-        if button(&controls, "sidebar_header_search").is_some() == open {
+        if settled(&state) {
             return Ok(state);
         }
-        if let Some(toggle) = button(&controls, "sidebar_toggle") {
-            self.press_node(toggle).await?;
-            return self
-                .wait_for(|controls| button(controls, "sidebar_header_search").is_some() == open)
-                .await;
+        let controls = nodes(&state);
+        let shown = button(&controls, "sidebar_header_search").is_some();
+        let toggle = button(&controls, "sidebar_toggle").filter(|_| shown != open);
+        if shown == open || toggle.is_some() {
+            if let Some(toggle) = toggle {
+                self.press_node(toggle).await?;
+            }
+            for _ in 0..UI_WAIT_ATTEMPTS {
+                let state = self.snapshot().await?;
+                if settled(&state) {
+                    return Ok(state);
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+            return Err(failure("サイドバーの開閉を確認できません"));
         }
         if !snapshot_complete(&state) {
             for key in ["Control+Command+s", "Command+Option+s"] {
@@ -1816,6 +1840,46 @@ mod tests {
         for done in ["承認処理の修正", "Working tree cleanup、準備完了"] {
             assert_eq!(task::sidebar_row_status(done), task::TaskRowStatus::Idle);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_drops_the_remembered_folder_and_waits_for_a_slow_sidebar() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gemini-task-folder-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("cua.py");
+        let state_file = bin.with_extension("json");
+        std::fs::write(&bin, include_bytes!("../../tests/fixtures/gemini_cua.py")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            &state_file,
+            json!({
+                "scenario": "task_parallel", "slow_sidebar": true, "busy": 1,
+                "sidebar": true, "chat": 0, "draft": "", "sent": "", "menu": false,
+                "retried": true, "model": "hydrogen", "task_mode": true,
+                "selected_folder": "/old/Claude", "submitted": [], "conversations": [[]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let result = ask_direct(GeminiCliRequest {
+            cua_bin: &bin,
+            prompt: "直して",
+            model: Some("hydrogen"),
+            effort: Some("app"),
+            conversation: None,
+            task: true,
+            folder: None,
+            mcp_github: false,
+            auto_approve: true,
+        })
+        .await;
+        let state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+        assert_eq!(state["submitted"], json!(["直して"]));
+        assert_eq!(state.get("conv_folders"), None, "{state}");
     }
 
     #[cfg(unix)]

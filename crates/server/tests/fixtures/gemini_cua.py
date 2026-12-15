@@ -120,12 +120,20 @@ if method == "getAppState":
     )
     if long_chat_truncated:
         controls = [node for node in controls if node.get("identifier") != "sidebar_toggle"]
+    # A closing sidebar yields truncated trees: first without the sidebar and the
+    # chat, then with the sidebar back, and only then the settled window.
+    moving = s.get("sidebar_moving", 0)
+    if moving:
+        s["sidebar_moving"] = moving - 1
+        controls = [button(2, "sidebar_toggle")]
+        if moving == 1:
+            controls.append(button(7, "sidebar_header_search"))
     q = args.get("query")
     if q:
         controls = [item for node in controls if (item := filtered(node, q))]
     window_id = 2 if scoped_reads > 1 and s.get("scenario") == "scoped_truncated_window_changed" else 1
     state = {"info":{"window":{"id":window_id}},"accessibility":{"nodes":controls}}
-    if scoped_truncated or long_chat_truncated or resume_truncated:
+    if scoped_truncated or long_chat_truncated or resume_truncated or moving:
         state["accessibility"]["truncated"] = True
     print(json.dumps({"state":state}))
 elif method == "setValue":
@@ -153,7 +161,10 @@ elif method == "click":
     s["clicks"] = s.get("clicks", 0) + 1
     i = args["elementIndex"]
     if i == 1: s["menu"] = True
-    elif i == 2: s["sidebar"] = not s["sidebar"]
+    elif i == 2:
+        s["sidebar"] = not s["sidebar"]
+        if s.get("slow_sidebar") and not s["sidebar"]:
+            s["sidebar_moving"] = 2
     elif i == 4:
         if any(v > 0 for v in s.get("conv_running_polls", {}).values()):
             s["dispatch_while_running"] = True

@@ -257,6 +257,7 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
             provider,
             config,
             task,
+            instructions,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -266,7 +267,13 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
                 "gemini-web" => t3_core::ProviderId::GeminiWeb,
                 _ => t3_core::ProviderId::GeminiApp,
             };
-            t3_server::acp::serve(read_config(config.as_deref())?, provider, task).await?;
+            t3_server::acp::serve(
+                read_config(config.as_deref())?,
+                provider,
+                task,
+                instructions,
+            )
+            .await?;
         }
         Command::Gemini {
             prompt,

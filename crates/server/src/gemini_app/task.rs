@@ -98,6 +98,8 @@ pub(super) async fn ask_app_task(
             ensure_task_mode(&desktop).await?;
             if let Some(dir) = folder.as_deref() {
                 select_folder(&desktop, dir, auto_approve).await?;
+            } else {
+                clear_folder(&desktop).await?;
             }
         }
         choose_task_model(&desktop, &model, &effort).await?;
@@ -440,15 +442,20 @@ fn normalize_folder_candidates(folder: &Path) -> Vec<String> {
     out
 }
 
-async fn select_folder(desktop: &Desktop<'_>, folder: &Path, auto_approve: bool) -> CoreResult<()> {
+/// A new task starts with the previous task's folder still connected.
+async fn clear_folder(desktop: &Desktop<'_>) -> CoreResult<()> {
     let state = desktop.snapshot().await?;
-    let controls = nodes(&state);
-    if let Some(clear) = clear_folder_button(&controls) {
+    if let Some(clear) = clear_folder_button(&nodes(&state)) {
         desktop.press_node(clear).await?;
-        let _ = desktop
-            .wait_for(|controls| folder_button(controls).is_some())
-            .await;
+        desktop
+            .wait_for(|controls| clear_folder_button(controls).is_none())
+            .await?;
     }
+    Ok(())
+}
+
+async fn select_folder(desktop: &Desktop<'_>, folder: &Path, auto_approve: bool) -> CoreResult<()> {
+    clear_folder(desktop).await?;
     let mut menu_state = None;
     for attempt in 0..2 {
         let state = desktop.snapshot().await?;

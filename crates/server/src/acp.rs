@@ -54,19 +54,37 @@ struct Bridge {
 /// Serves ACP over stdin/stdout until stdin closes.
 ///
 /// `task` runs every Gemini app turn in Task mode, with its file and shell tools.
-pub async fn serve(config: ServerConfig, provider: ProviderId, task: bool) -> CoreResult<()> {
+/// `instructions` is a file whose text is sent with every task.
+pub async fn serve(
+    config: ServerConfig,
+    provider: ProviderId,
+    task: bool,
+    instructions: Option<PathBuf>,
+) -> CoreResult<()> {
     if task && provider != ProviderId::GeminiApp {
         return Err(CoreError::InvalidArgument(
             "--task is only supported by gemini-app".into(),
         ));
     }
+    let instructions = instructions
+        .map(|path| {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| CoreError::InvalidArgument(format!("{}: {e}", path.display())))?;
+            Ok::<_, CoreError>(crate::gemini_app::Instructions { path, text })
+        })
+        .transpose()?;
     let acp_dir = config.data_dir.join("acp");
     std::fs::create_dir_all(&acp_dir).map_err(|e| CoreError::Storage(e.to_string()))?;
     let store = SqliteStore::open(acp_dir.join("state.sqlite"), config.storage.clone())?;
     let driver: Arc<dyn ProviderDriver> = match provider {
         ProviderId::GeminiWeb => Arc::new(crate::gemini_web::Driver::new(&config, store.clone())),
         ProviderId::GeminiApp => {
-            Arc::new(crate::gemini_app::Driver::new(&config, store.clone()).always_task(task))
+            let driver = crate::gemini_app::Driver::new(&config, store.clone());
+            Arc::new(if task {
+                driver.always_task(instructions)
+            } else {
+                driver
+            })
         }
         other => {
             return Err(CoreError::InvalidArgument(format!(
