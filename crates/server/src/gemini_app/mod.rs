@@ -2,6 +2,7 @@
 mod brief;
 #[cfg(all(test, unix))]
 mod resume_tests;
+mod screen;
 mod task;
 
 pub(crate) use brief::Instructions;
@@ -38,6 +39,7 @@ pub(super) struct DesktopLock {
 }
 
 pub(super) async fn acquire_desktop_lock() -> CoreResult<DesktopLock> {
+    screen::wait_until_readable().await;
     let in_process = SESSION.lock().await;
     let file = if cfg!(test) {
         None

@@ -135,7 +135,7 @@ pub(super) async fn ask_app_task(
     };
 
     // Phase B: poll sidebar status under short-lived DesktopLock so other tasks can run in parallel.
-    let deadline = Instant::now() + TASK_LIMIT;
+    let mut deadline = Instant::now() + TASK_LIMIT;
     let poll_interval = task_poll_interval();
     let mut retries = 0usize;
     let mut unreadable_since: Option<Instant> = None;
@@ -145,6 +145,13 @@ pub(super) async fn ask_app_task(
             return Err(failure("タスクが60分以内に完了しませんでした"));
         }
         sleep(poll_interval).await;
+        let hidden = screen::wait_until_readable().await;
+        if !hidden.is_zero() {
+            // Nobody could read or approve anything meanwhile.
+            deadline += hidden;
+            unreadable_since = None;
+            unanswered_since = None;
+        }
 
         let _guard = acquire_desktop_lock().await?;
         let mut desktop = Desktop { bin, window: None };
