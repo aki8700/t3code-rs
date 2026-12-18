@@ -75,3 +75,10 @@ async fn resume_never_sends_to_similar_or_unconfirmed_conversation() {
         }
     }
 }
+
+#[tokio::test]
+async fn resumed_task_reports_provider_failure_without_resending() {
+    let (result, state) = run_resume(true, "offline").await;
+    assert!(result.unwrap_err().to_string().contains("回答できません"));
+    assert_eq!(state["submitted"], json!([PROMPT]));
+}

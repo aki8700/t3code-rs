@@ -3,6 +3,7 @@ mod brief;
 mod exchange;
 mod native;
 mod pool;
+mod response;
 pub use pool::prepare_pool;
 #[cfg(all(test, unix))]
 mod resume_tests;
@@ -340,7 +341,9 @@ async fn ask_app(
     conversation: Conversation<'_>,
 ) -> CoreResult<GeminiCliResponse> {
     if options.task {
-        return task::ask_app_task(bin, options, conversation).await;
+        let result = task::ask_app_task(bin, options, conversation).await?;
+        response::validate(&result.answer)?;
+        return Ok(result);
     }
     let _guard = acquire_desktop_lock().await?;
     let prompt = options.prompt;

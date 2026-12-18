@@ -334,6 +334,38 @@ impl SqliteStore {
         })
     }
 
+    pub async fn gemini_acp_session(
+        &self,
+        host_thread: String,
+        requested: Option<Uuid>,
+    ) -> CoreResult<Uuid> {
+        self.with_writer(move |connection| {
+            let proposed = requested.unwrap_or_else(Uuid::new_v4);
+            connection
+                .execute(
+                    "INSERT INTO gemini_acp_bindings (host_thread, session_id) VALUES (?1, ?2)
+                     ON CONFLICT(host_thread) DO NOTHING",
+                    params![host_thread, proposed.to_string()],
+                )
+                .map_err(storage_error)?;
+            let stored: String = connection
+                .query_row(
+                    "SELECT session_id FROM gemini_acp_bindings WHERE host_thread = ?1",
+                    [host_thread],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            let id = Uuid::parse_str(&stored).map_err(storage_error)?;
+            if requested.is_some_and(|explicit| explicit != id) {
+                return Err(CoreError::InvalidArgument(
+                    "Gemini session belongs to another thread".into(),
+                ));
+            }
+            Ok(id)
+        })
+        .await
+    }
+
     pub async fn gemini_app_session(
         &self,
         thread: Uuid,
