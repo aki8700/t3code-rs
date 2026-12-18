@@ -487,3 +487,44 @@ async fn import_history_rejects_source_as_destination() {
     );
     assert_eq!(fs::read(source).unwrap(), b"source fixture");
 }
+
+#[tokio::test]
+async fn gemini_task_follows_the_t3_thread_across_acp_processes() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("config.toml");
+    fs::write(&config, format!("data_dir = '{}'\n", fixture.0.display())).unwrap();
+    let start = |host: Option<&'static str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_t3d"));
+        cmd.args(["acp", "gemini-app", "--task", "--config"])
+            .arg(&config)
+            .env_remove("T3CODE_THREAD_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(id) = host {
+            cmd.env("T3CODE_THREAD_ID", id);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let msg = json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":fixture.0,"mcpServers":[]}});
+        async move {
+            let mut input = child.stdin.take().unwrap();
+            input
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(input);
+            let output = timeout(Duration::from_secs(15), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(output.status.success());
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            reply["result"]["sessionId"].as_str().unwrap().to_owned()
+        }
+    };
+    let first = start(Some("thread:worker:alpha")).await;
+    let other = start(Some("thread:worker:beta")).await;
+    assert_ne!(first, other);
+    assert_eq!(first, start(Some("thread:worker:alpha")).await);
+    assert_ne!(start(None).await, start(None).await);
+}
