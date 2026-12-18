@@ -12,7 +12,7 @@ pub(crate) struct Instructions {
 
 /// T3 wraps the request in notes about tools that Gemini does not have. They are
 /// longer than most requests and can push the prompt past the size limit.
-fn user_request(prompt: &str) -> &str {
+pub(super) fn user_request(prompt: &str) -> &str {
     prompt
         .split_once("<user_request>")
         .and_then(|(_, rest)| rest.rsplit_once("</user_request>"))
@@ -36,7 +36,7 @@ fn absolute_paths(text: &str) -> impl Iterator<Item = PathBuf> + '_ {
 /// session folder when it is a repository, or the first repository named in the
 /// request. A folder that merely holds many projects is the last resort, because
 /// Gemini stops to ask when a connected folder is too large to back up.
-fn project_folder(request: &str, cwd: &Path) -> PathBuf {
+pub(super) fn project_folder(request: &str, cwd: &Path) -> PathBuf {
     let labelled = request
         .lines()
         .filter(|line| line.contains(FOLDER_LABEL))

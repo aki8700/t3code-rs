@@ -851,6 +851,7 @@ fn parse_gemini_command_defaults_and_flags() {
     let basic = Cli::try_parse_from(["t3d", "gemini", "hello"]).unwrap();
     match basic.command {
         Command::Gemini {
+            prepare_pool,
             prompt,
             prompt_file,
             model,
@@ -864,6 +865,7 @@ fn parse_gemini_command_defaults_and_flags() {
             mcp_github,
             no_auto_approve,
         } => {
+            assert!(prepare_pool.is_none());
             assert_eq!(prompt.as_deref(), Some("hello"));
             assert!(prompt_file.is_none());
             assert_eq!(model, "hydrogen");
@@ -947,4 +949,13 @@ fn resolve_gemini_prompt_validates_sources() {
         "from file"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gemini_preparation_is_bounded_and_never_swallows_a_prompt() {
+    for count in 0..=255 {
+        let parsed = Cli::try_parse_from(["t3d", "gemini", "--prepare-pool", &count.to_string()]);
+        assert_eq!(parsed.is_ok(), (1..=8).contains(&count));
+    }
+    assert!(Cli::try_parse_from(["t3d", "gemini", "--prepare-pool", "1", "work"]).is_err());
 }

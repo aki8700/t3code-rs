@@ -1,5 +1,9 @@
 //! Direct, accessibility-only access to Gemini for Mac chats and tasks.
 mod brief;
+mod exchange;
+mod native;
+mod pool;
+pub use pool::prepare_pool;
 #[cfg(all(test, unix))]
 mod resume_tests;
 mod screen;
@@ -107,6 +111,7 @@ pub async fn ask_direct(req: GeminiCliRequest<'_>) -> CoreResult<GeminiCliRespon
     ask_app(
         req.cua_bin,
         Options {
+            exchange_dir: None,
             prompt: req.prompt,
             model: req.model,
             effort: req.effort,
@@ -216,6 +221,7 @@ fn turn_options<'a>(
         return Ok(parsed);
     }
     Ok(Options {
+        exchange_dir: None,
         prompt,
         model: Some(&selection.model),
         effort: selection.effort.as_deref(),
@@ -264,13 +270,28 @@ impl ProviderDriver for Driver {
         } else {
             req.prompt.as_str()
         };
-        validate_prompt(prompt)?;
-        let options = turn_options(
+        if !self.always_task {
+            validate_prompt(prompt)?;
+        } else if prompt.len() > 1024 * 1024
+            || prompt.contains('\0')
+            || brief::user_request(req.prompt.as_str()).is_empty()
+        {
+            return Err(CoreError::InvalidArgument(
+                "Gemini Task の依頼が空か不正、または1 MiBを超えています".into(),
+            ));
+        }
+        let mut options = turn_options(
             prompt,
             &req.model_selection,
             &req.workspace_dir,
             self.always_task,
         )?;
+        if self.always_task {
+            options.exchange_dir = Some(brief::project_folder(
+                brief::user_request(req.prompt.as_str()),
+                &req.workspace_dir,
+            ));
+        }
         let (answer, _) = ask_thread(&self.config, &self.store, req.thread_id, options).await?;
         let _ = tx.send(StreamEvent::Completed {
             final_text: Some(answer),
@@ -1015,6 +1036,7 @@ const PRESS_ATTEMPTS: usize = 3;
 const READS_BEFORE_REPRESS: usize = 3;
 
 struct Options<'a> {
+    exchange_dir: Option<PathBuf>,
     prompt: &'a str,
     model: Option<&'a str>,
     effort: Option<&'a str>,
@@ -1028,6 +1050,7 @@ struct Options<'a> {
 impl<'a> Options<'a> {
     fn parse(raw: &'a str) -> CoreResult<Self> {
         let mut options = Self {
+            exchange_dir: None,
             prompt: raw.trim(),
             model: None,
             effort: None,
