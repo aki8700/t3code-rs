@@ -102,7 +102,6 @@ pub(super) async fn ask_app_task(
                 mcp_github,
                 auto_approve,
                 &model,
-                &effort,
             )
             .await;
             match prepared {
@@ -240,7 +239,6 @@ async fn prepare(
     mcp_github: bool,
     auto_approve: bool,
     model: &str,
-    effort: &str,
 ) -> CoreResult<Draft> {
     desktop.window = None;
     if dismiss_open_panel_if_present(desktop.bin).await {
@@ -260,16 +258,17 @@ async fn prepare(
     if let Some(existing) = resume {
         select_conversation(desktop, existing).await?;
         desktop.sidebar(false).await?;
+        choose_task_model(desktop, model).await?;
     } else {
         desktop.open_new_chat().await?;
         ensure_task_mode(desktop).await?;
+        choose_task_model(desktop, model).await?;
         if let Some(dir) = folder {
             select_folder(desktop, dir, auto_approve).await?;
         } else {
             clear_folder(desktop).await?;
         }
     }
-    choose_task_model(desktop, model, effort).await?;
     let headings = desktop.snapshot_query(Some("AXHeading")).await?;
     let prior_matches = prompt_count(&nodes(&headings), prompt);
     enter_task_prompt(desktop, prompt, mcp_github).await?;
@@ -624,26 +623,15 @@ async fn select_folder(desktop: &Desktop<'_>, folder: &Path, auto_approve: bool)
     ))
 }
 
-async fn choose_task_model(desktop: &Desktop<'_>, model: &str, effort: &str) -> CoreResult<()> {
-    if cfg!(test) {
-        return desktop.choose_model(model, effort).await;
-    }
-    let switched = native::model(model).await;
-    if switched && effort == "app" {
+/// Task mode offers no automatic choice, so `auto` keeps the app's model. It offers
+/// no thinking level either, so the requested effort is not applied here. Storing High
+/// in the app's preference showed no measurable effect (2026-12-21, app 1.159.4, 6 runs
+/// each: median 181 s against 184 s for Low).
+async fn choose_task_model(desktop: &Desktop<'_>, model: &str) -> CoreResult<()> {
+    if model == "auto" || native::model(model).await {
         return Ok(());
     }
-    let state = desktop.snapshot().await?;
-    let controls = nodes(&state);
-    let Some(selector) = button(&controls, "tab_stop_model_selector") else {
-        return Ok(());
-    };
-    let _ = desktop.press_node(selector).await;
-    sleep(Duration::from_millis(300)).await;
-    let after = desktop.snapshot().await?;
-    if nodes(&after).iter().any(|node| node["role"] == "AXPopover") {
-        let _ = desktop.choose_model(model, effort).await;
-    }
-    Ok(())
+    desktop.choose_model(model, "app").await
 }
 
 async fn pick_folder_in_open_panel(desktop: &Desktop<'_>, folder: &Path) -> CoreResult<()> {

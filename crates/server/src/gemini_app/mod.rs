@@ -1181,7 +1181,10 @@ fn by_label<'a>(nodes: &[&'a Value], test: impl Fn(&str) -> bool) -> Option<&'a 
 
 fn model_label(node: &Value, model: &str) -> bool {
     node["description"].as_str().is_some_and(|label| {
-        label.to_ascii_lowercase().contains(model) || model == "auto" && label.contains("自動")
+        label.to_ascii_lowercase().contains(model)
+            || model == "auto" && label.contains("自動")
+            // The Japanese app names 4 Hydrogen "ヘリウム".
+            || model == "hydrogen" && label.contains("ヘリウム")
     })
 }
 
@@ -1921,6 +1924,47 @@ mod tests {
         );
         for done in ["承認処理の修正", "Working tree cleanup、準備完了"] {
             assert_eq!(task::sidebar_row_status(done), task::TaskRowStatus::Idle);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_finds_hydrogen_by_its_japanese_name_and_never_sends_with_another_model() {
+        use std::os::unix::fs::PermissionsExt;
+        for (model, submitted) in [("hydrogen", json!(["直して"])), ("neon", json!([]))] {
+            let dir = std::env::temp_dir().join(format!("gemini-task-model-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("cua.py");
+            let state_file = bin.with_extension("json");
+            std::fs::write(&bin, include_bytes!("../../tests/fixtures/gemini_cua.py")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                &state_file,
+                json!({
+                    "scenario": "task_parallel", "busy": 1, "sidebar": false, "chat": 0,
+                    "draft": "", "sent": "", "menu": false, "retried": true,
+                    "model": "ヘリウム", "submitted": [], "conversations": [[]]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let result = ask_direct(GeminiCliRequest {
+                cua_bin: &bin,
+                prompt: "直して",
+                model: Some(model),
+                effort: Some("high"),
+                conversation: None,
+                task: true,
+                folder: None,
+                mcp_github: false,
+                auto_approve: true,
+            })
+            .await;
+            let state: Value =
+                serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(result.is_ok(), model == "hydrogen", "{model}");
+            assert_eq!(state["submitted"], submitted, "{model}");
         }
     }
 

@@ -33,6 +33,7 @@ func model() -> String? {
     guard let selector = control("tab_stop_model_selector"),
           let label = attr(selector, "AXDescription") as? String else { return nil }
     if label.contains("自動") || label.contains("自动") { return "auto" }
+    if label.contains("ヘリウム") { return "hydrogen" }  // Japanese name of 4 Hydrogen
     return ["hydrogen", "argon", "neon", "carbon", "auto"].first { label.lowercased().contains($0) }
 }
 
