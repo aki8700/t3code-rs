@@ -50,7 +50,7 @@ pub fn compaction_econ(input: CompactionEconInput) -> CompactionEconResult {
     let saving_per_turn = (input.replaced as f64 - input.summary as f64) * prices.cache_read;
     let break_even_turns =
         (saving_per_turn > 0.0 && saving_per_turn.is_finite() && one_time_cost.is_finite())
-            .then(|| one_time_cost / saving_per_turn);
+            .then_some(one_time_cost / saving_per_turn);
     let worth_compacting = input
         .remaining_turns
         .map(|remaining| break_even_turns.is_some_and(|turns| turns <= remaining));
