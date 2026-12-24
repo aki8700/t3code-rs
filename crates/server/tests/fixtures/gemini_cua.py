@@ -151,6 +151,8 @@ elif method == "pressKey":
     key = args.get("key")
     if key == "Control+Command+s":
         s["sidebar"] = not s["sidebar"]
+    elif key == "Escape":
+        s["menu"] = False
     elif key == "Command+n":
         s["previous_chat"] = s["chat"]
         s["chat"] = len(s["conversations"])
@@ -172,7 +174,7 @@ elif method == "click":
         else:
             ignored[str(i)] = 1
     if i is None: pass
-    elif i == 1: s["menu"] = True
+    elif i == 1: s["menu"] = not s["menu"]
     elif i == 2:
         s["sidebar"] = not s["sidebar"]
         if s.get("slow_sidebar") and not s["sidebar"]:

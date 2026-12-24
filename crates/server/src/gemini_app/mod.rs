@@ -772,8 +772,14 @@ impl Desktop<'_> {
             .wait_for(|controls| controls.iter().any(|node| node["role"] == "AXPopover"))
             .await?;
         let menu_controls = nodes(&menu);
-        let choice = model_option(&menu_controls, model)
-            .ok_or_else(|| failure("指定モデルはこの Gemini アカウントで選べません"))?;
+        let Some(choice) = model_option(&menu_controls, model) else {
+            // Left open, the menu would be closed by the press of the next attempt.
+            let _ = self.press_key("Escape").await;
+            return Err(failure(&format!(
+                "指定モデル {model} はこの Gemini アカウントで選べません（表示中: {}）",
+                popover_labels(&menu_controls).join(" / ")
+            )));
+        };
         if !has_state(choice, "selected") {
             self.press_node(choice).await?;
             let selected = self
@@ -1183,9 +1189,25 @@ fn model_label(node: &Value, model: &str) -> bool {
     node["description"].as_str().is_some_and(|label| {
         label.to_ascii_lowercase().contains(model)
             || model == "auto" && label.contains("自動")
-            // The Japanese app names 4 Hydrogen "ヘリウム".
-            || model == "hydrogen" && label.contains("ヘリウム")
+            // The app has shown 4 Hydrogen as "ヘリウム" and, since 1.159.5, "Helium".
+            || model == "hydrogen"
+                && (label.contains("ヘリウム") || label.to_ascii_lowercase().contains("helium"))
     })
+}
+
+/// The buttons in the open menu, so that an error shows what the app offers.
+fn popover_labels<'a>(controls: &[&'a Value]) -> Vec<&'a str> {
+    let mut children = Vec::new();
+    for popover in controls.iter().filter(|node| node["role"] == "AXPopover") {
+        if let Some(nodes) = popover["children"].as_array() {
+            walk(nodes, &mut children);
+        }
+    }
+    children
+        .into_iter()
+        .filter(|node| node["role"] == "AXButton")
+        .filter_map(|node| node["description"].as_str())
+        .collect()
 }
 
 fn model_option<'a>(nodes: &[&'a Value], model: &str) -> Option<&'a Value> {
@@ -1929,9 +1951,17 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn task_finds_hydrogen_by_its_japanese_name_and_never_sends_with_another_model() {
+    async fn task_finds_hydrogen_by_its_app_names_and_never_sends_with_another_model() {
         use std::os::unix::fs::PermissionsExt;
-        for (model, submitted) in [("hydrogen", json!(["直して"])), ("neon", json!([]))] {
+        for (shown, model, submitted) in [
+            ("ヘリウム", "hydrogen", json!(["直して"])),
+            (
+                "日々の暮らしをサポート、Helium",
+                "hydrogen",
+                json!(["直して"]),
+            ),
+            ("日々の暮らしをサポート、Helium", "neon", json!([])),
+        ] {
             let dir = std::env::temp_dir().join(format!("gemini-task-model-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("cua.py");
@@ -1943,7 +1973,7 @@ mod tests {
                 json!({
                     "scenario": "task_parallel", "busy": 1, "sidebar": false, "chat": 0,
                     "draft": "", "sent": "", "menu": false, "retried": true,
-                    "model": "ヘリウム", "submitted": [], "conversations": [[]]
+                    "model": shown, "submitted": [], "conversations": [[]]
                 })
                 .to_string(),
             )
@@ -1963,8 +1993,15 @@ mod tests {
             let state: Value =
                 serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
             std::fs::remove_dir_all(dir).unwrap();
-            assert_eq!(result.is_ok(), model == "hydrogen", "{model}");
-            assert_eq!(state["submitted"], submitted, "{model}");
+            assert_eq!(state["submitted"], submitted, "{shown} {model}");
+            match result {
+                Ok(_) => assert_eq!(model, "hydrogen", "{shown}"),
+                Err(error) => {
+                    assert_eq!(model, "neon", "{shown}: {error}");
+                    assert!(error.to_string().contains("Helium"), "{error}");
+                    assert_eq!(state["menu"], false, "the model menu stays open");
+                }
+            }
         }
     }
 
