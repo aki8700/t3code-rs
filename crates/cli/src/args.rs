@@ -218,6 +218,9 @@ pub(super) enum Command {
     },
     /// Ask Gemini for Mac directly via deterministic code-based accessibility automation.
     Gemini {
+        /// Create fresh, single-use background conversations for upcoming ACP tasks.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8), conflicts_with_all = ["prompt","prompt_file","conversation","folder","mcp_github","json"])]
+        prepare_pool: Option<u8>,
         /// Prompt text to send (omit when using --prompt-file).
         prompt: Option<String>,
         /// Read prompt text from a file path, or '-' for stdin.

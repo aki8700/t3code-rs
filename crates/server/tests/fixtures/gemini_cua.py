@@ -95,6 +95,8 @@ if method == "getAppState":
         if s.get("scenario") == "task_parallel" and not s.get("conv_approved", {}).get(str(s["chat"]), False):
             controls.append(button(41, None, "実行を許可"))
             children = []
+        elif s.get("resume_case") == "offline" and turn == len(history) - 1:
+            children = [dict(role="AXStaticText", value="現在、Gemini は回答できません。しばらくしてからもう一度お試しください。")]
         elif turn < len(history) - 1 or s["retried"]:
             children = [dict(role="AXStaticText", value="回答" * 4000 + " @all")]
         else:
@@ -149,6 +151,8 @@ elif method == "pressKey":
     key = args.get("key")
     if key == "Control+Command+s":
         s["sidebar"] = not s["sidebar"]
+    elif key == "Escape":
+        s["menu"] = False
     elif key == "Command+n":
         s["previous_chat"] = s["chat"]
         s["chat"] = len(s["conversations"])
@@ -170,7 +174,7 @@ elif method == "click":
         else:
             ignored[str(i)] = 1
     if i is None: pass
-    elif i == 1: s["menu"] = True
+    elif i == 1: s["menu"] = not s["menu"]
     elif i == 2:
         s["sidebar"] = not s["sidebar"]
         if s.get("slow_sidebar") and not s["sidebar"]:

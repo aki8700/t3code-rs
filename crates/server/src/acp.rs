@@ -43,6 +43,7 @@ struct Session {
 }
 
 struct Bridge {
+    host_thread: Option<String>,
     provider: ProviderId,
     driver: Arc<dyn ProviderDriver>,
     store: SqliteStore,
@@ -105,7 +106,16 @@ pub async fn serve(
         }
     });
 
+    // T3 starts a fresh ACP subprocess with session/new on every delegated turn.
+    let host_thread = if task && provider == ProviderId::GeminiApp {
+        std::env::var("T3CODE_THREAD_ID")
+            .ok()
+            .filter(|id| !id.trim().is_empty())
+    } else {
+        None
+    };
     let bridge = Arc::new(Bridge {
+        host_thread,
         choices: model_choices(&provider),
         provider,
         driver,
@@ -234,10 +244,15 @@ impl Bridge {
                 .as_str()
                 .ok_or((-32602, "cwd is required".into()))?,
         );
-        let thread = self
-            .ensure_thread(id.unwrap_or_else(Uuid::new_v4), &cwd)
-            .await
-            .map_err(internal)?;
+        let id = match &self.host_thread {
+            Some(host) => self
+                .store
+                .gemini_acp_session(host.clone(), id)
+                .await
+                .map_err(internal)?,
+            None => id.unwrap_or_else(Uuid::new_v4),
+        };
+        let thread = self.ensure_thread(id, &cwd).await.map_err(internal)?;
         let choice = self
             .choices
             .iter()
@@ -248,7 +263,11 @@ impl Bridge {
             .cloned()
             .ok_or((-32603, "no models available".into()))?;
         let models = self.models_value(&choice);
-        self.sessions.lock().await.insert(
+        let mut sessions = self.sessions.lock().await;
+        if sessions.get(&id).is_some_and(|s| s.active_run.is_some()) {
+            return Err((-32602, "a prompt is already running in this session".into()));
+        }
+        sessions.insert(
             thread.id,
             Session {
                 thread_id: thread.id,

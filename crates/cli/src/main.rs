@@ -276,6 +276,7 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
             .await?;
         }
         Command::Gemini {
+            prepare_pool,
             prompt,
             prompt_file,
             model,
@@ -290,6 +291,7 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
             no_auto_approve,
         } => {
             run_gemini(GeminiCliArgs {
+                prepare_pool,
                 prompt,
                 prompt_file,
                 model,
@@ -310,6 +312,7 @@ async fn run(cli: Cli) -> CliResult<ExitCode> {
 }
 
 struct GeminiCliArgs {
+    prepare_pool: Option<u8>,
     prompt: Option<String>,
     prompt_file: Option<PathBuf>,
     model: String,
@@ -325,7 +328,6 @@ struct GeminiCliArgs {
 }
 
 async fn run_gemini(args: GeminiCliArgs) -> CliResult<()> {
-    let prompt_text = resolve_gemini_prompt(args.prompt, args.prompt_file.as_deref())?;
     let bin = match args.cua_bin {
         Some(path) => path,
         None => read_config(args.config_path.as_deref())?
@@ -343,6 +345,12 @@ async fn run_gemini(args: GeminiCliArgs) -> CliResult<()> {
             bin.display()
         )));
     }
+    if let Some(count) = args.prepare_pool {
+        t3_server::gemini_app::prepare_pool(&bin, count, &args.model, args.effort.as_deref())
+            .await?;
+        return Ok(());
+    }
+    let prompt_text = resolve_gemini_prompt(args.prompt, args.prompt_file.as_deref())?;
     let resp = t3_server::gemini_app::ask_direct(t3_server::gemini_app::GeminiCliRequest {
         cua_bin: &bin,
         prompt: &prompt_text,

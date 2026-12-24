@@ -60,7 +60,7 @@ pub(crate) async fn get(
     }
     let offset = query
         .tz_offset_mins
-        .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)
+        .unwrap_or(Local::now().offset().local_minus_utc() / 60)
         .clamp(-720, 840);
     let response = UsageScanCache::report_singleflight(
         &state.usage_cache,

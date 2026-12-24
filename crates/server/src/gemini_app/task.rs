@@ -29,15 +29,26 @@ pub(super) async fn ask_app_task(
     options: Options<'_>,
     conversation: Conversation<'_>,
 ) -> CoreResult<GeminiCliResponse> {
-    let prompt = options.prompt.to_owned();
+    let exchange = options
+        .exchange_dir
+        .as_deref()
+        .map(|dir| exchange::Exchange::create(dir, options.prompt))
+        .transpose()?;
+    let prompt = exchange
+        .as_ref()
+        .map_or_else(|| options.prompt.to_owned(), exchange::Exchange::prompt);
+    validate_prompt(&prompt)?;
     let folder = options.folder.clone();
     let mcp_github = options.mcp_github;
     let auto_approve = options.auto_approve;
     let new = options.new;
 
+    let _display = screen::keep_on();
+    let _lease;
     // Phase A: hold SESSION only for task creation, folder selection, and submission.
     let (conversation_id, prior_matches, model, effort) = {
         let _guard = acquire_desktop_lock().await?;
+        _lease = native::task_lease().await?;
         let saved = match &conversation {
             Conversation::Direct(_) => None,
             Conversation::Thread { store, id } => store.gemini_app_session(*id).await?,
@@ -76,6 +87,12 @@ pub(super) async fn ask_app_task(
                 .map(|entry| entry.0.as_str()),
         };
         let mut desktop = Desktop::new(bin);
+        let ready = if resume.is_none() && exchange.is_some() && !new {
+            pool::take(&mut desktop).await?
+        } else {
+            None
+        };
+        let resume = resume.or(ready.as_deref());
         let mut attempt = 1;
         let draft = loop {
             let prepared = prepare(
@@ -86,7 +103,6 @@ pub(super) async fn ask_app_task(
                 mcp_github,
                 auto_approve,
                 &model,
-                &effort,
             )
             .await;
             match prepared {
@@ -95,19 +111,31 @@ pub(super) async fn ask_app_task(
                 Err(error) if attempt < PREPARE_ATTEMPTS => {
                     tracing::warn!(%error, attempt, "preparing the Gemini task again");
                     attempt += 1;
-                    sleep(task_poll_interval()).await;
+                    sleep(task_poll_interval() * (attempt - 1)).await;
                 }
                 Err(error) => return Err(error),
             }
         };
         // A reported error does not mean that the press missed. From here on the
         // prompt may be running, so it is never sent again.
-        let _ = desktop.press_node(&draft.submit).await;
+        if mcp_github || matches!(native::submit(&prompt).await?, native::Press::Unavailable) {
+            if !mcp_github {
+                confirm_draft(&desktop, &prompt).await?;
+            }
+            // Generic button handling can press again after an AX error.
+            let _ = desktop.press(index(&draft.submit)?).await;
+        }
 
         let conversation_id = if let Some(existing) = resume {
             existing.to_owned()
         } else {
-            submitted_conversation(&desktop, &draft.known).await?
+            submitted_conversation(&desktop, &draft.known)
+                .await
+                .map_err(|err| {
+                    failure(&format!(
+                        "MAYBE_SENT: 再送せず Gemini の履歴を確認してください ({err})"
+                    ))
+                })?
         };
         if let Conversation::Thread { store, id } = &conversation {
             store
@@ -125,6 +153,7 @@ pub(super) async fn ask_app_task(
     // Phase B: poll sidebar status under short-lived DesktopLock so other tasks can run in parallel.
     let mut deadline = Instant::now() + TASK_LIMIT;
     let poll_interval = task_poll_interval();
+    let mut next_ui_check = Instant::now() + Duration::from_secs(12);
     let mut retries = 0usize;
     let mut unreadable_since: Option<Instant> = None;
     let mut unanswered_since = None;
@@ -133,7 +162,28 @@ pub(super) async fn ask_app_task(
             return Err(failure("タスクが60分以内に完了しませんでした"));
         }
         sleep(poll_interval).await;
-        let _guard = acquire_desktop_lock().await?;
+        if let Some(job) = &exchange
+            && let Some(answer) = job.answer()?
+        {
+            return Ok(GeminiCliResponse {
+                answer,
+                conversation: conversation_id,
+                model,
+                effort,
+            });
+        }
+        if exchange.is_some() && Instant::now() < next_ui_check {
+            continue;
+        }
+        next_ui_check = Instant::now() + Duration::from_secs(12);
+        let _guard = if exchange.is_some() {
+            let Ok(guard) = timeout(poll_interval, acquire_desktop_lock()).await else {
+                continue;
+            };
+            guard?
+        } else {
+            acquire_desktop_lock().await?
+        };
         let mut desktop = Desktop::new(bin);
         let tick = poll_task_once(
             &mut desktop,
@@ -148,6 +198,10 @@ pub(super) async fn ask_app_task(
         deadline += Duration::from_millis(desktop.hidden_ms.load(Ordering::Relaxed));
         match tick {
             Ok(Tick::Done(answer)) => {
+                let answer = match &exchange {
+                    Some(job) => job.answer()?.unwrap_or(answer),
+                    None => answer,
+                };
                 return Ok(GeminiCliResponse {
                     answer,
                     conversation: conversation_id,
@@ -186,7 +240,6 @@ async fn prepare(
     mcp_github: bool,
     auto_approve: bool,
     model: &str,
-    effort: &str,
 ) -> CoreResult<Draft> {
     desktop.window = None;
     if dismiss_open_panel_if_present(desktop.bin).await {
@@ -206,16 +259,17 @@ async fn prepare(
     if let Some(existing) = resume {
         select_conversation(desktop, existing).await?;
         desktop.sidebar(false).await?;
+        choose_task_model(desktop, model).await?;
     } else {
         desktop.open_new_chat().await?;
         ensure_task_mode(desktop).await?;
+        choose_task_model(desktop, model).await?;
         if let Some(dir) = folder {
             select_folder(desktop, dir, auto_approve).await?;
         } else {
             clear_folder(desktop).await?;
         }
     }
-    choose_task_model(desktop, model, effort).await?;
     let headings = desktop.snapshot_query(Some("AXHeading")).await?;
     let prior_matches = prompt_count(&nodes(&headings), prompt);
     enter_task_prompt(desktop, prompt, mcp_github).await?;
@@ -246,7 +300,7 @@ async fn submitted_conversation(
             Err(error) if attempt < PREPARE_ATTEMPTS => {
                 tracing::warn!(%error, attempt, "looking for the sent Gemini task again");
                 attempt += 1;
-                sleep(task_poll_interval()).await;
+                sleep(task_poll_interval() * (attempt - 1)).await;
             }
             result => return result,
         }
@@ -254,7 +308,7 @@ async fn submitted_conversation(
 }
 
 /// How often the steps around sending are tried before the turn fails.
-const PREPARE_ATTEMPTS: usize = 3;
+const PREPARE_ATTEMPTS: u32 = 3;
 
 /// Longest a task may run. Multi-file work has taken more than 15 minutes.
 const TASK_LIMIT: Duration = Duration::from_secs(60 * 60);
@@ -352,8 +406,8 @@ async fn poll_task_once(
             if button(&controls, "stop_button").is_some() {
                 return Ok(Tick::Pending);
             }
-            if let Some(copied) = copy_answer(desktop).await {
-                return Ok(Tick::Done(copied));
+            if prompt_count(&controls, prompt) <= prior_matches {
+                return Ok(Tick::Pending);
             }
             Ok(answer(&controls, prompt).map_or(Tick::Pending, Tick::Done))
         }
@@ -570,22 +624,15 @@ async fn select_folder(desktop: &Desktop<'_>, folder: &Path, auto_approve: bool)
     ))
 }
 
-async fn choose_task_model(desktop: &Desktop<'_>, model: &str, effort: &str) -> CoreResult<()> {
-    if cfg!(test) {
-        return desktop.choose_model(model, effort).await;
-    }
-    let state = desktop.snapshot().await?;
-    let controls = nodes(&state);
-    let Some(selector) = button(&controls, "tab_stop_model_selector") else {
+/// Task mode offers no automatic choice, so `auto` keeps the app's model. It offers
+/// no thinking level either, so the requested effort is not applied here. Storing High
+/// in the app's preference showed no measurable effect (2026-12-21, app 1.159.4, 6 runs
+/// each: median 181 s against 184 s for Low).
+async fn choose_task_model(desktop: &Desktop<'_>, model: &str) -> CoreResult<()> {
+    if model == "auto" || native::model(model).await {
         return Ok(());
-    };
-    let _ = desktop.press_node(selector).await;
-    sleep(Duration::from_millis(300)).await;
-    let after = desktop.snapshot().await?;
-    if nodes(&after).iter().any(|node| node["role"] == "AXPopover") {
-        let _ = desktop.choose_model(model, effort).await;
     }
-    Ok(())
+    desktop.choose_model(model, "app").await
 }
 
 async fn pick_folder_in_open_panel(desktop: &Desktop<'_>, folder: &Path) -> CoreResult<()> {
@@ -818,9 +865,11 @@ async fn enter_task_prompt(
 ) -> CoreResult<()> {
     let field = empty_composer(desktop).await?;
     if !mcp_github {
-        desktop
-            .action("setValue", json!({"elementIndex": field, "value": prompt}))
-            .await?;
+        if !native::type_prompt(prompt).await? {
+            desktop
+                .action("setValue", json!({"elementIndex": field, "value": prompt}))
+                .await?;
+        }
         return confirm_draft(desktop, prompt).await;
     }
 

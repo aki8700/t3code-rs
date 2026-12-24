@@ -1,5 +1,10 @@
 //! Direct, accessibility-only access to Gemini for Mac chats and tasks.
 mod brief;
+mod exchange;
+mod native;
+mod pool;
+mod response;
+pub use pool::prepare_pool;
 #[cfg(all(test, unix))]
 mod resume_tests;
 mod screen;
@@ -107,6 +112,7 @@ pub async fn ask_direct(req: GeminiCliRequest<'_>) -> CoreResult<GeminiCliRespon
     ask_app(
         req.cua_bin,
         Options {
+            exchange_dir: None,
             prompt: req.prompt,
             model: req.model,
             effort: req.effort,
@@ -216,6 +222,7 @@ fn turn_options<'a>(
         return Ok(parsed);
     }
     Ok(Options {
+        exchange_dir: None,
         prompt,
         model: Some(&selection.model),
         effort: selection.effort.as_deref(),
@@ -264,13 +271,28 @@ impl ProviderDriver for Driver {
         } else {
             req.prompt.as_str()
         };
-        validate_prompt(prompt)?;
-        let options = turn_options(
+        if !self.always_task {
+            validate_prompt(prompt)?;
+        } else if prompt.len() > 1024 * 1024
+            || prompt.contains('\0')
+            || brief::user_request(req.prompt.as_str()).is_empty()
+        {
+            return Err(CoreError::InvalidArgument(
+                "Gemini Task の依頼が空か不正、または1 MiBを超えています".into(),
+            ));
+        }
+        let mut options = turn_options(
             prompt,
             &req.model_selection,
             &req.workspace_dir,
             self.always_task,
         )?;
+        if self.always_task {
+            options.exchange_dir = Some(brief::project_folder(
+                brief::user_request(req.prompt.as_str()),
+                &req.workspace_dir,
+            ));
+        }
         let (answer, _) = ask_thread(&self.config, &self.store, req.thread_id, options).await?;
         let _ = tx.send(StreamEvent::Completed {
             final_text: Some(answer),
@@ -319,7 +341,9 @@ async fn ask_app(
     conversation: Conversation<'_>,
 ) -> CoreResult<GeminiCliResponse> {
     if options.task {
-        return task::ask_app_task(bin, options, conversation).await;
+        let result = task::ask_app_task(bin, options, conversation).await?;
+        response::validate(&result.answer)?;
+        return Ok(result);
     }
     let _guard = acquire_desktop_lock().await?;
     let prompt = options.prompt;
@@ -748,8 +772,14 @@ impl Desktop<'_> {
             .wait_for(|controls| controls.iter().any(|node| node["role"] == "AXPopover"))
             .await?;
         let menu_controls = nodes(&menu);
-        let choice = model_option(&menu_controls, model)
-            .ok_or_else(|| failure("指定モデルはこの Gemini アカウントで選べません"))?;
+        let Some(choice) = model_option(&menu_controls, model) else {
+            // Left open, the menu would be closed by the press of the next attempt.
+            let _ = self.press_key("Escape").await;
+            return Err(failure(&format!(
+                "指定モデル {model} はこの Gemini アカウントで選べません（表示中: {}）",
+                popover_labels(&menu_controls).join(" / ")
+            )));
+        };
         if !has_state(choice, "selected") {
             self.press_node(choice).await?;
             let selected = self
@@ -1015,6 +1045,7 @@ const PRESS_ATTEMPTS: usize = 3;
 const READS_BEFORE_REPRESS: usize = 3;
 
 struct Options<'a> {
+    exchange_dir: Option<PathBuf>,
     prompt: &'a str,
     model: Option<&'a str>,
     effort: Option<&'a str>,
@@ -1028,6 +1059,7 @@ struct Options<'a> {
 impl<'a> Options<'a> {
     fn parse(raw: &'a str) -> CoreResult<Self> {
         let mut options = Self {
+            exchange_dir: None,
             prompt: raw.trim(),
             model: None,
             effort: None,
@@ -1155,8 +1187,27 @@ fn by_label<'a>(nodes: &[&'a Value], test: impl Fn(&str) -> bool) -> Option<&'a 
 
 fn model_label(node: &Value, model: &str) -> bool {
     node["description"].as_str().is_some_and(|label| {
-        label.to_ascii_lowercase().contains(model) || model == "auto" && label.contains("自動")
+        label.to_ascii_lowercase().contains(model)
+            || model == "auto" && label.contains("自動")
+            // The app has shown 4 Hydrogen as "ヘリウム" and, since 1.159.5, "Helium".
+            || model == "hydrogen"
+                && (label.contains("ヘリウム") || label.to_ascii_lowercase().contains("helium"))
     })
+}
+
+/// The buttons in the open menu, so that an error shows what the app offers.
+fn popover_labels<'a>(controls: &[&'a Value]) -> Vec<&'a str> {
+    let mut children = Vec::new();
+    for popover in controls.iter().filter(|node| node["role"] == "AXPopover") {
+        if let Some(nodes) = popover["children"].as_array() {
+            walk(nodes, &mut children);
+        }
+    }
+    children
+        .into_iter()
+        .filter(|node| node["role"] == "AXButton")
+        .filter_map(|node| node["description"].as_str())
+        .collect()
 }
 
 fn model_option<'a>(nodes: &[&'a Value], model: &str) -> Option<&'a Value> {
@@ -1895,6 +1946,62 @@ mod tests {
         );
         for done in ["承認処理の修正", "Working tree cleanup、準備完了"] {
             assert_eq!(task::sidebar_row_status(done), task::TaskRowStatus::Idle);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_finds_hydrogen_by_its_app_names_and_never_sends_with_another_model() {
+        use std::os::unix::fs::PermissionsExt;
+        for (shown, model, submitted) in [
+            ("ヘリウム", "hydrogen", json!(["直して"])),
+            (
+                "日々の暮らしをサポート、Helium",
+                "hydrogen",
+                json!(["直して"]),
+            ),
+            ("日々の暮らしをサポート、Helium", "neon", json!([])),
+        ] {
+            let dir = std::env::temp_dir().join(format!("gemini-task-model-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("cua.py");
+            let state_file = bin.with_extension("json");
+            std::fs::write(&bin, include_bytes!("../../tests/fixtures/gemini_cua.py")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                &state_file,
+                json!({
+                    "scenario": "task_parallel", "busy": 1, "sidebar": false, "chat": 0,
+                    "draft": "", "sent": "", "menu": false, "retried": true,
+                    "model": shown, "submitted": [], "conversations": [[]]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let result = ask_direct(GeminiCliRequest {
+                cua_bin: &bin,
+                prompt: "直して",
+                model: Some(model),
+                effort: Some("high"),
+                conversation: None,
+                task: true,
+                folder: None,
+                mcp_github: false,
+                auto_approve: true,
+            })
+            .await;
+            let state: Value =
+                serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(state["submitted"], submitted, "{shown} {model}");
+            match result {
+                Ok(_) => assert_eq!(model, "hydrogen", "{shown}"),
+                Err(error) => {
+                    assert_eq!(model, "neon", "{shown}: {error}");
+                    assert!(error.to_string().contains("Helium"), "{error}");
+                    assert_eq!(state["menu"], false, "the model menu stays open");
+                }
+            }
         }
     }
 

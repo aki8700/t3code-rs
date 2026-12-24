@@ -257,6 +257,14 @@ if [[ "$("$pending" --version)" != *" ($rev)" ]]; then
     echo "Build revision is not the clean commit $rev. Retry from a clean worktree." >&2
     exit 1
 fi
+if [[ -f scripts/gemini-ax.swift ]]; then
+    helper="$(mktemp "$dest.ax.XXXXXXXX")"
+    trap 'rm -f -- "$pending" "$staged" "$staged.previous" "$helper"' EXIT
+    /usr/bin/swiftc -O scripts/gemini-ax.swift -o "$helper"
+    /usr/bin/codesign --force --sign "$identity" --identifier t3-gemini-ax --timestamp=none "$helper"
+    /usr/bin/codesign --verify --strict "$helper"
+    mv -f -- "$helper" "$(dirname -- "$dest")/t3-gemini-ax"
+fi
 with_install_lock publish_staged "$pending"
 
 if launchctl print "$target" > /dev/null 2>&1 && [[ -x "$dest" ]] && "$dest" status > /dev/null 2>&1; then

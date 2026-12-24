@@ -182,3 +182,29 @@ See also [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOLS.md](docs/
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### Gemini for Mac のバックグラウンド実行
+
+`scripts/install-t3d.sh` は macOS 用の `t3-gemini-ax` もビルドして署名します。
+`t3-gemini-ax probe` でモデル名、「次のモデル」の有無、Gemini が最前面かを確認できます。
+アクセシビリティ権限がない場合は SwiftCUA で操作します。思考レベルの指定と履歴の操作にも SwiftCUA を使います。
+
+`t3d acp gemini-app --task --config ~/.t3-rs/config.toml` はファイルとシェルを自動承認するため、信頼できる依頼にだけ使ってください。
+作業先に非公開の `.t3-gemini-exchange-*` を作り、`brief.md` で依頼を渡します。
+`result.md` は依頼固有の完了印が付いた場合のみ最大 2 MiB まで読み取り、回収後に交換ファイルを削除します。
+中断や画面からの回答取得で残ったファイルは、Gemini 側の終了を確認してから扱ってください。
+`MAYBE_SENT` は送信済みの可能性を示します。再送前に履歴を確認してください。
+
+`t3d gemini --prepare-pool 2 --model hydrogen --effort app` で空き会話を2件準備できます。
+1回に1〜8件を指定でき、準備にもモデルの利用枠を消費します。
+新規の ACP 依頼だけが準備済み会話を一度ずつ取得します。空きがない場合は新規作成します。
+T3 の既存スレッドでは、ACP が再起動しても `T3CODE_THREAD_ID` から元の会話を復元します。
+この環境変数がないクライアントは `session/load` で会話を再開できます。
+Gemini の回答不能や Mac との接続切断を示す定型の応答は、ファイルと画面のどちらから取得しても失敗として返します。
+
+`T3_GEMINI_IDLE_RESTART=1` を設定すると、起動後20時間を過ぎた Gemini の通常終了と再起動をタスク開始前に試みます。
+既定では無効です。ほかの T3 Task、前面表示、下書き、確認画面、処理中の会話を検出した場合は見送ります。
+画面外の作業をすべて検出できる保証はないため、専用環境でのみ有効にしてください。
+
+Swift の操作は [GeminiDock](https://github.com/hejingzhouai/geminidock/tree/c3a6ab5) を参考に移植しました。
+[MIT ライセンス](scripts/GeminiDock-LICENSE) を同梱しています。

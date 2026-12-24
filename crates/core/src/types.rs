@@ -1123,6 +1123,160 @@ pub enum QueuedRunAction {
     Withdraw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmRole {
+    Coordinator,
+    #[default]
+    Worker,
+    Reviewer,
+}
+
+impl SwarmRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
+impl std::fmt::Display for SwarmRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SwarmRole {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "coordinator" => Ok(Self::Coordinator),
+            "worker" => Ok(Self::Worker),
+            "reviewer" => Ok(Self::Reviewer),
+            _ => Err(crate::CoreError::InvalidArgument(format!(
+                "unknown swarm role '{s}'"
+            ))),
+        }
+    }
+}
+
+impl From<SwarmWorkerRole> for SwarmRole {
+    fn from(role: SwarmWorkerRole) -> Self {
+        match role {
+            SwarmWorkerRole::Worker => Self::Worker,
+            SwarmWorkerRole::Reviewer => Self::Reviewer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmMemberState {
+    #[default]
+    Waiting,
+    Working,
+    Killed,
+}
+
+impl SwarmMemberState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Working => "working",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+impl std::fmt::Display for SwarmMemberState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SwarmMemberState {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "waiting" => Ok(Self::Waiting),
+            "working" => Ok(Self::Working),
+            "killed" => Ok(Self::Killed),
+            _ => Err(crate::CoreError::InvalidArgument(format!(
+                "unknown swarm member state '{s}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmMember {
+    pub board_id: Uuid,
+    pub name: String,
+    pub thread_id: Uuid,
+    pub provider: ProviderId,
+    pub model: String,
+    pub effort: Option<String>,
+    pub state: SwarmMemberState,
+    pub role: SwarmRole,
+    pub last_read_seq: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmMessage {
+    pub seq: i64,
+    pub board_id: Uuid,
+    pub sender: String,
+    pub text: String,
+    pub mentions: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmBoardSnapshot {
+    pub board_id: Uuid,
+    pub coordinator_thread_id: Uuid,
+    pub title: String,
+    pub members: Vec<SwarmMember>,
+    /// Recent messages. Use the board reader to retrieve earlier messages.
+    pub messages: Vec<SwarmMessage>,
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmWorkerRole {
+    #[default]
+    Worker,
+    Reviewer,
+}
+
+impl SwarmWorkerRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SwarmWorkerSpec {
+    pub name: String,
+    pub brief: String,
+    pub provider: Option<ProviderInput>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub isolation: IsolationMode,
+    #[serde(default)]
+    pub role: SwarmWorkerRole,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1460,158 +1614,4 @@ mod tests {
             DiffFileStatus::Renamed
         );
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SwarmRole {
-    Coordinator,
-    #[default]
-    Worker,
-    Reviewer,
-}
-
-impl SwarmRole {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Coordinator => "coordinator",
-            Self::Worker => "worker",
-            Self::Reviewer => "reviewer",
-        }
-    }
-}
-
-impl std::fmt::Display for SwarmRole {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for SwarmRole {
-    type Err = crate::CoreError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "coordinator" => Ok(Self::Coordinator),
-            "worker" => Ok(Self::Worker),
-            "reviewer" => Ok(Self::Reviewer),
-            _ => Err(crate::CoreError::InvalidArgument(format!(
-                "unknown swarm role '{s}'"
-            ))),
-        }
-    }
-}
-
-impl From<SwarmWorkerRole> for SwarmRole {
-    fn from(role: SwarmWorkerRole) -> Self {
-        match role {
-            SwarmWorkerRole::Worker => Self::Worker,
-            SwarmWorkerRole::Reviewer => Self::Reviewer,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SwarmMemberState {
-    #[default]
-    Waiting,
-    Working,
-    Killed,
-}
-
-impl SwarmMemberState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Waiting => "waiting",
-            Self::Working => "working",
-            Self::Killed => "killed",
-        }
-    }
-}
-
-impl std::fmt::Display for SwarmMemberState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for SwarmMemberState {
-    type Err = crate::CoreError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "waiting" => Ok(Self::Waiting),
-            "working" => Ok(Self::Working),
-            "killed" => Ok(Self::Killed),
-            _ => Err(crate::CoreError::InvalidArgument(format!(
-                "unknown swarm member state '{s}'"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SwarmMember {
-    pub board_id: Uuid,
-    pub name: String,
-    pub thread_id: Uuid,
-    pub provider: ProviderId,
-    pub model: String,
-    pub effort: Option<String>,
-    pub state: SwarmMemberState,
-    pub role: SwarmRole,
-    pub last_read_seq: i64,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SwarmMessage {
-    pub seq: i64,
-    pub board_id: Uuid,
-    pub sender: String,
-    pub text: String,
-    pub mentions: Vec<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SwarmBoardSnapshot {
-    pub board_id: Uuid,
-    pub coordinator_thread_id: Uuid,
-    pub title: String,
-    pub members: Vec<SwarmMember>,
-    /// Recent messages. Use the board reader to retrieve earlier messages.
-    pub messages: Vec<SwarmMessage>,
-    pub head_seq: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SwarmWorkerRole {
-    #[default]
-    Worker,
-    Reviewer,
-}
-
-impl SwarmWorkerRole {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Worker => "worker",
-            Self::Reviewer => "reviewer",
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SwarmWorkerSpec {
-    pub name: String,
-    pub brief: String,
-    pub provider: Option<ProviderInput>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    #[serde(default)]
-    pub isolation: IsolationMode,
-    #[serde(default)]
-    pub role: SwarmWorkerRole,
 }
