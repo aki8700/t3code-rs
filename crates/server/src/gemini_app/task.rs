@@ -43,6 +43,7 @@ pub(super) async fn ask_app_task(
     let auto_approve = options.auto_approve;
     let new = options.new;
 
+    let _display = screen::keep_on();
     let _lease;
     // Phase A: hold SESSION only for task creation, folder selection, and submission.
     let (conversation_id, prior_matches, model, effort) = {
