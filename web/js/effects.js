@@ -92,9 +92,10 @@ export function createEffects({ store }) {
   const uiFence = createGenerationFence();
   const notifyGate = createNotificationGate();
   let pendingSyncChanges = null;
-  let explicitComposeSelection = false;
+  let pickedModel = false; // the user chose the composer's model, not just the automatic default
+  let pickedEffort = null;
   let retryProvidersOnReconnect = false;
-  let modelPopover = null;
+  const waitingModelPanels = new Set(); // open pickers that still lack the catalog
   const markPendingChanged = (change) => { if (pendingSyncChanges && change) pendingSyncChanges.push(change); };
 
   const threadById = (id) => S.threads.find((t) => t.id === id) || (S.detail?.thread?.id === id ? S.detail.thread : null)
@@ -132,12 +133,16 @@ export function createEffects({ store }) {
     return withEffort(sel, sel.effort);
   }
 
-  function applyDefaultComposeSelection() {
-    if (S.threadId || S.boardView) return;
-    // A model picked before the catalog arrived keeps its identity; only its effort is checked again.
-    const sel = explicitComposeSelection ? withEffort(S.compose.sel, S.compose.sel.effort) : defaultSelection(S.projectId);
-    dispatch({ type: 'SET_COMPOSE', compose: { sel } });
+  /** Settles the composer's model once more is known: a user's choice stays, an automatic default may change. */
+  function settleComposeSelection() {
+    if (S.boardView || (S.threadId && !pickedModel && !pickedEffort)) return;
+    const cur = S.compose.sel;
+    const keep = S.threadId || (pickedModel && (!S.providers.length || providerInfo(cur.provider)));
+    const sel = keep ? cur : defaultSelection(S.projectId);
+    dispatch({ type: 'SET_COMPOSE', compose: { sel: withEffort(sel, pickedEffort || sel.effort) } });
   }
+
+  function forgetPickedModel() { pickedModel = false; pickedEffort = null; }
 
   // ───────────────────────── API & Overlays ─────────────────────────
   let tokenPromptShown = false;
@@ -211,7 +216,7 @@ export function createEffects({ store }) {
   }
 
   /** Spotlight filter + provider pills + model list + effort bar. Used by the composer popover and the fork / delegate dialogs. */
-  function modelPanel({ value, onChange }) {
+  function modelPanel({ value, onChange, current = null }) {
     let sel = withEffort(value || defaultSelection(S.projectId), value?.effort);
     let filter = 'all'; let cursor = 0; let rows = [];
     let ids = providerIds();
@@ -298,11 +303,12 @@ export function createEffects({ store }) {
       }
     });
     drawPills(); drawList(); drawEffort();
-    function refresh(value) {
+    function refresh() {
       const focused = document.activeElement;
       const button = focused?.tagName === 'BUTTON' && el.contains(focused) ? focused : null;
       const cursorRow = rows[cursor];
-      sel = value || defaultSelection(S.projectId);
+      if (current) sel = current();
+      else sel = sel.model ? withEffort(sel, sel.effort) : defaultSelection(S.projectId);
       ids = providerIds();
       if (!ids.includes(filter)) filter = 'all';
       drawPills(); drawList(false, cursorRow); drawEffort();
@@ -315,7 +321,8 @@ export function createEffects({ store }) {
         (next || search).focus({ preventScroll: true });
       }
     }
-    return { el, search, refresh, get: () => ({ ...sel }) };
+    if (S.providersPending) waitingModelPanels.add({ el, refresh });
+    return { el, search, get: () => ({ ...sel }) };
   }
 
   /**
@@ -392,7 +399,9 @@ export function createEffects({ store }) {
   }
 
   function setComposeSel(sel) {
-    explicitComposeSelection = true;
+    const cur = S.compose.sel;
+    if (sel.provider !== cur?.provider || sel.model !== cur?.model) pickedModel = true;
+    pickedEffort = sel.effort || null;
     const updateHeroSel = !curThread();
     dispatch({ type: 'SET_COMPOSE_SEL', sel, updateHeroSel });
     if (updateHeroSel) ls.set('t3.sel', JSON.stringify(sel));
@@ -400,10 +409,9 @@ export function createEffects({ store }) {
     if (shownRail() === 'context') renderContextPanel();
   }
   function openModelPopover(anchor, initialQuery = '') {
-    const panel = modelPanel({ value: S.compose.sel, onChange: setComposeSel });
+    const panel = modelPanel({ value: S.compose.sel, onChange: setComposeSel, current: () => S.compose.sel });
     const el = openPopover(anchor, h('div', { class: 'pop-stack' }, panel.el, composerPerm()), { cls: 'model-pop' });
     if (!el) return;
-    modelPopover = { el, refresh: panel.refresh };
     if (initialQuery) {
       panel.search.value = initialQuery;
       panel.search.dispatchEvent(new Event('input'));
@@ -473,7 +481,7 @@ export function createEffects({ store }) {
   /** Draft state for a new thread: hero + composer. The thread is created on first send. */
   function goHome(projectId) {
     uiFence.invalidate('navigation');
-    explicitComposeSelection = false;
+    forgetPickedModel();
     closePopover(); closeDrawer(); hideCommandPalette();
     stashDraft();
     if (S.threadId) clearBlobCache();
@@ -505,6 +513,7 @@ export function createEffects({ store }) {
     if (switched) {
       // A newer thread retires every in-flight response for the old one.
       uiFence.invalidate('detail'); uiFence.invalidate('diff');
+      forgetPickedModel();
       stashDraft();
       dispatch({ type: 'NAV_THREAD', threadId: id });
       swarmPanel.activate(id);
@@ -785,7 +794,7 @@ export function createEffects({ store }) {
               closePopover();
               if (p.id === S.projectId) return;
               uiFence.invalidate('navigation');
-              explicitComposeSelection = false;
+              forgetPickedModel();
               dispatch({ type: 'SET_PROJECT', projectId: p.id });
               ls.set('t3.project', p.id);
               loadWorkspaceMeta(p.id);
@@ -888,6 +897,7 @@ export function createEffects({ store }) {
     withEffort,
     sameSel,
     setComposeSel,
+    retryProviders: () => { if (retryProvidersOnReconnect) void loadProviders(); },
     composerPerm,
     patchPerm,
     patchThread,
@@ -1841,6 +1851,7 @@ export function createEffects({ store }) {
   // ───────────────────────── boot ─────────────────────────
   async function loadProviders() {
     retryProvidersOnReconnect = false;
+    dispatch({ type: 'INIT_META', providersPending: true });
     const ws = S.ws;
     let providers = [];
     try {
@@ -1848,14 +1859,14 @@ export function createEffects({ store }) {
     } catch (error) {
       retryProvidersOnReconnect = error instanceof TypeError && !error.status;
     }
-    dispatch({ type: 'INIT_META', providers });
-    applyDefaultComposeSelection();
+    // Without a connection the lookup runs again, so the models are still unknown.
+    dispatch({ type: 'INIT_META', providers, providersPending: retryProvidersOnReconnect && !S.wsOk });
+    settleComposeSelection();
     refreshComposerModels();
     refreshContextModels();
-    if (modelPopover && getPopover()?.el === modelPopover.el) {
-      modelPopover.refresh(S.compose.sel);
-      placePopover();
-    }
+    for (const panel of waitingModelPanels) if (panel.el.isConnected) panel.refresh();
+    if (!S.providersPending) waitingModelPanels.clear();
+    if (getPopover()) placePopover();
     // The replacement socket may already have opened by the time fetch reports the disconnect.
     if (retryProvidersOnReconnect && S.wsOk && S.ws !== ws) void loadProviders();
   }
@@ -1868,7 +1879,7 @@ export function createEffects({ store }) {
     });
     ultPanels.sync(S.threadId, S.rail);
     void ultPanels.refreshNotifications();
-    applyDefaultComposeSelection();
+    settleComposeSelection();
     const navigation = uiFence.next('navigation');
     const hashId = threadFromHash();
     const onBoard = boardFromLocation();
@@ -1901,12 +1912,12 @@ export function createEffects({ store }) {
       renderPauseAll();
       if (S.wsOk && meta) setConn('ok', `接続済み · v${meta.version}`);
       await loadProjects(projectsReq);
-      applyDefaultComposeSelection();
+      settleComposeSelection();
       renderComposer(); renderStatPill(); renderContextPanel(); loadDbStats(); loadUsage(7);
       await loadThreads(threadsReq);
       if (uiFence.isCurrent('navigation', navigation) && !hashId && !onBoard) {
         preferActiveProject();
-        applyDefaultComposeSelection();
+        settleComposeSelection();
         renderSidebar(); renderHeader(); renderHero(); renderComposer(); renderContextPanel();
       }
     } catch (e) {

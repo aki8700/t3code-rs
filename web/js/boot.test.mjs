@@ -85,6 +85,8 @@ function makeDocument() {
     remove() { const siblings = this.parentNode?.children; if (siblings?.includes(this)) siblings.splice(siblings.indexOf(this), 1); }
     contains(node) { return this === node || this.children.some((child) => child.contains(node)); }
     focus() { doc.activeElement = this; }
+    showModal() {}
+    close() {}
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     getBoundingClientRect() { return { top: 100, bottom: 130, left: 0, right: 150, width: 150 }; }
     scrollIntoView() {}
@@ -298,15 +300,7 @@ test('Enter and the send button keep a new draft until the current project model
 test('a model picked before the catalog arrives keeps its identity and gets a supported effort', async (t) => {
   const { doc, effects, provider, requests, json } = harness(t, { hash: '' });
   await effects.boot();
-  const button = doc.querySelector('#btn-model');
-  button.onclick({ currentTarget: button });
-  const picker = doc.querySelector('.model-pop');
-  picker.querySelectorAll('button').find((b) => b.dataset.prov === 'codex').dispatchEvent(new Event('click'));
-  const search = picker.querySelector('.mp-search');
-  search.value = 'catalog-default';
-  search.dispatchEvent(new Event('input'));
-  picker.querySelector('.mp-row').dispatchEvent(new Event('click'));
-
+  pickEarly(doc, 'codex', 'catalog-default');
   provider.resolve(json(catalog));
   await setImmediate();
   typePrompt(doc, 'Picked early');
@@ -315,6 +309,81 @@ test('a model picked before the catalog arrives keeps its identity and gets a su
 
   const [[, created]] = posts(requests);
   assert.deepEqual(created.model_selection, { provider: 'codex', model: 'catalog-default', effort: 'low' });
+});
+
+function pickEarly(doc, provider, id) {
+  const button = doc.querySelector('#btn-model');
+  button.onclick({ currentTarget: button });
+  const picker = doc.querySelector('.model-pop');
+  picker.querySelectorAll('button').find((b) => b.dataset.prov === provider).dispatchEvent(new Event('click'));
+  const search = picker.querySelector('.mp-search');
+  search.value = id;
+  search.dispatchEvent(new Event('input'));
+  picker.querySelector('.mp-row').dispatchEvent(new Event('click'));
+}
+
+test('a model picked early in an existing thread is sent with a supported effort', async (t) => {
+  const { doc, effects, provider, requests, json } = harness(t);
+  await effects.boot();
+  pickEarly(doc, 'codex', 'catalog-default');
+  provider.resolve(json(catalog));
+  await setImmediate();
+  typePrompt(doc, 'Switch model');
+  submit(doc);
+  await setImmediate();
+  const [[, message]] = posts(requests);
+  assert.deepEqual(message.model_selection, { provider: 'codex', model: 'catalog-default', effort: 'low' });
+});
+
+test('changing only the effort early does not pin a model that is not installed', async (t) => {
+  const { doc, effects, provider, requests, json } = harness(t, { hash: '' });
+  await effects.boot();
+  pressEnter(typePrompt(doc, '/effort low'));
+  await setImmediate();
+  provider.resolve(json(catalog));
+  await setImmediate();
+  typePrompt(doc, 'After the effort change');
+  submit(doc);
+  await setImmediate();
+  const [[, created]] = posts(requests);
+  assert.deepEqual(created.model_selection, { provider: 'codex', model: 'catalog-default', effort: 'low' });
+});
+
+test('a new thread stays unsent while an interrupted provider lookup waits for the connection', async (t) => {
+  const { doc, effects, provider, requests, sockets, win } = harness(t, { hash: '', providers: catalog });
+  sockets.length = 0;
+  const boot = effects.boot();
+  sockets[0].open();
+  await boot;
+  sockets[0].close();
+  provider.reject(new TypeError('network disconnected'));
+  await setImmediate();
+  const lookups = () => requests.filter(([path]) => path === '/api/providers').length;
+
+  typePrompt(doc, 'Sent while offline');
+  submit(doc);
+  assert.deepEqual(posts(requests), []);
+  assert.equal(lookups(), 2, 'sending retries the lookup, so a socket that never returns cannot block it');
+  await setImmediate();
+  win.dispatchEvent(new Event('online'));
+  submit(doc);
+  await setImmediate();
+  const [[, created]] = posts(requests);
+  assert.deepEqual(created.model_selection, { provider: 'codex', model: 'catalog-default', effort: 'low' });
+});
+
+test('late models reach an open dialog and the /model suggestions', async (t) => {
+  const { doc, effects, provider, json } = harness(t);
+  await effects.boot();
+  const prompt = doc.querySelector('#prompt');
+  prompt.focus();
+  typePrompt(doc, '/model ');
+  doc.querySelector('#btn-fork').onclick();
+  prompt.focus();
+  provider.resolve(json(catalog));
+  await setImmediate();
+  assert.ok(doc.querySelector('dialog').querySelectorAll('.mp-name').some((node) => node.textContent === 'Catalog default'));
+  assert.equal(doc.querySelector('#cmd-palette').hidden, false);
 });
 
 test('existing threads can send while providers are pending', async (t) => {

@@ -34,6 +34,7 @@ export function createComposerShell({
   openPopover,
   openModal,
   openModelPopover,
+  retryProviders = () => {},
   projectDialog,
   settingsDialog,
   forkDialog,
@@ -228,7 +229,7 @@ export function createComposerShell({
   function refreshComposerModels() {
     renderModelChip();
     syncLimitAlert();
-    if (cmdMenu && ta() === doc.activeElement) updateCommandPalette();
+    if (ta() === doc.activeElement) updateCommandPalette();
   }
 
   function renderComposer() {
@@ -811,6 +812,7 @@ export function createComposerShell({
 
   function waitingForProviders() {
     if (!S.providersPending) return false;
+    retryProviders();
     showToast('モデル一覧を読み込み中です。完了後に送信できます。', 'info');
     return true;
   }
