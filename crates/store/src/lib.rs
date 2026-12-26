@@ -120,7 +120,7 @@ pub use queries::{
     count_system_swarm_notices_for_run, drop_provider_hold_releases_table,
     has_provider_hold_releases_table, insert_test_rate_limited_run, list_run_statuses_and_starts,
     orchestration_stats, read_local_runs, set_legacy_antigravity_records,
-    set_thread_provider_session_id,
+    set_test_writer_busy_timeout, set_thread_provider_session_id,
 };
 pub use queue::{
     FinishRunParams, FinishedRunOutcome, FollowupRunParams, QueuedRun, QueuedRunInput,

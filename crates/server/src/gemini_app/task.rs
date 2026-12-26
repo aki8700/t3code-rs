@@ -45,7 +45,7 @@ pub(super) async fn ask_app_task(
 
     let _display = screen::keep_on();
     let _lease;
-    // Phase A: hold SESSION only for task creation, folder selection, and submission.
+    // Phase A: hold the desktop lock only for task creation, folder selection, and submission.
     let (conversation_id, prior_matches, model, effort) = {
         let _guard = acquire_desktop_lock().await?;
         _lease = native::task_lease().await?;

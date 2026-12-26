@@ -37,9 +37,34 @@ use uuid::Uuid;
 const APP: &str = "com.google.GeminiMacOS";
 /// Shortens the waits for the app to redraw. Tests drive a fake app that redraws at once.
 pub static WAIT_DIVISOR: AtomicU32 = AtomicU32::new(if cfg!(test) { 25 } else { 1 });
-static SESSION: Mutex<()> = Mutex::const_new(());
-/// The last prompt this process typed, so a draft it left behind can be cleared.
-static LAST_TYPED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+struct DesktopState {
+    session: Mutex<()>,
+    /// The last prompt this process typed, so a draft it left behind can be cleared.
+    last_typed: std::sync::Mutex<Option<String>>,
+}
+
+impl DesktopState {
+    const fn new() -> Self {
+        Self {
+            session: Mutex::const_new(()),
+            last_typed: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn desktop_state() -> &'static DesktopState {
+    static DESKTOP: DesktopState = DesktopState::new();
+    &DESKTOP
+}
+
+/// Each test runs on its own thread and drives its own fake app.
+#[cfg(test)]
+fn desktop_state() -> &'static DesktopState {
+    thread_local!(static DESKTOP: &'static DesktopState = Box::leak(Box::new(DesktopState::new())));
+    DESKTOP.with(|desktop| *desktop)
+}
 
 async fn sleep(wait: Duration) {
     tokio::time::sleep(wait / WAIT_DIVISOR.load(Ordering::Relaxed)).await;
@@ -51,7 +76,7 @@ pub(super) struct DesktopLock {
 }
 
 pub(super) async fn acquire_desktop_lock() -> CoreResult<DesktopLock> {
-    let in_process = SESSION.lock().await;
+    let in_process = desktop_state().session.lock().await;
     let file = if cfg!(test) {
         None
     } else {
@@ -1330,7 +1355,8 @@ async fn composer_without_foreign_draft(desktop: &Desktop<'_>) -> CoreResult<u64
     })?;
     if !empty_field(field) {
         let own = field["value"].as_str().is_some_and(|draft| {
-            LAST_TYPED
+            desktop_state()
+                .last_typed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_deref()
@@ -1398,7 +1424,10 @@ async fn send(
     desktop
         .action("setValue", json!({"elementIndex":field,"value":prompt}))
         .await?;
-    *LAST_TYPED.lock().unwrap_or_else(|e| e.into_inner()) = Some(prompt.to_owned());
+    *desktop_state()
+        .last_typed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(prompt.to_owned());
     let mut drafted = false;
     for _ in 0..4 {
         let state = desktop.snapshot_query(Some("AXTextArea")).await?;
