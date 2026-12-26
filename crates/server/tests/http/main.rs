@@ -5,6 +5,7 @@ mod auth;
 mod common;
 mod contract;
 mod exec;
+mod followups;
 mod gemini_web;
 mod lifecycle;
 mod perf;

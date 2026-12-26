@@ -321,23 +321,17 @@ impl RunCoordinator {
                     cache_write_tokens,
                 });
             }
-            StreamEvent::Completed { final_text } => {
-                if out.assistant.is_empty()
-                    && let Some(text) = final_text
-                {
-                    let latest = self.recent_items(thread_id, 20).await?;
-                    if !latest.iter().any(|item| {
-                        item.run_id == run_id
-                            && item.kind == TurnItemKind::AssistantMessage
-                            && text_value(&item.payload) == Some(&text)
-                    }) {
-                        if matches!(out.provider, ProviderId::GeminiApp | ProviderId::GeminiWeb) {
-                            out.assistant = text;
-                        } else {
-                            push_capped(&mut out.assistant, &text, out.reasoning.len());
-                        }
-                    }
+            StreamEvent::AnswerCompleted { final_text } => {
+                self.fill_answer(thread_id, run_id, final_text, out).await?;
+                if !out.assistant.is_empty() {
+                    out.had_side_effects = true;
+                    out.answers.push(out.assistant.clone());
                 }
+                self.flush_output(thread_id, run_id, out).await?;
+                self.update_live_stream(thread_id, run_id, "", "").await;
+            }
+            StreamEvent::Completed { final_text } => {
+                self.fill_answer(thread_id, run_id, final_text, out).await?;
                 out.terminal = Some((RunStatus::Completed, None));
             }
             StreamEvent::Failed {
@@ -353,6 +347,33 @@ impl RunCoordinator {
                     error_code.as_deref(),
                 ));
                 out.terminal = Some((RunStatus::Failed, Some(message)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the result text of a provider that streamed no reply.
+    async fn fill_answer(
+        &self,
+        thread_id: Uuid,
+        run_id: Uuid,
+        final_text: Option<String>,
+        out: &mut Outcome,
+    ) -> CoreResult<()> {
+        if out.assistant.is_empty()
+            && let Some(text) = final_text
+        {
+            let latest = self.recent_items(thread_id, 20).await?;
+            if !latest.iter().any(|item| {
+                item.run_id == run_id
+                    && item.kind == TurnItemKind::AssistantMessage
+                    && text_value(&item.payload) == Some(&text)
+            }) {
+                if matches!(out.provider, ProviderId::GeminiApp | ProviderId::GeminiWeb) {
+                    out.assistant = text;
+                } else {
+                    push_capped(&mut out.assistant, &text, out.reasoning.len());
+                }
             }
         }
         Ok(())

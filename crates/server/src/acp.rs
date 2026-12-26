@@ -413,6 +413,7 @@ impl Bridge {
                 mcp_injection: None,
                 harness_kind: HarnessKind::Standard,
                 is_swarm: false,
+                keep_open_for_followups: false,
             }
         };
 

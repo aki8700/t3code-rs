@@ -44,6 +44,9 @@ impl RunCoordinator {
                             .model_selection
                             .as_ref()
                             .is_none_or(|model| *model == run.model)
+                        // The process keeps the permissions it was started with.
+                        && (run.runtime_mode, run.interaction_mode)
+                            == (thread.runtime_mode, thread.interaction_mode)
                         && !*run.cancel.borrow()
                         && !run.compacting.load(Ordering::SeqCst)
                 })

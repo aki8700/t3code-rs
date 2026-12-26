@@ -116,6 +116,7 @@ fn test_request(provider: ProviderId) -> t3_core::traits::TurnRequest {
         mcp_injection: None,
         harness_kind: t3_core::types::HarnessKind::Standard,
         is_swarm: false,
+        keep_open_for_followups: false,
     }
 }
 

@@ -214,6 +214,9 @@ impl RunCoordinator {
             mcp_injection,
             harness_kind,
             is_swarm,
+            // Whoever delegated a child waits for its run to end, so it closes at the answer.
+            keep_open_for_followups: !queued.input.notify_parent
+                && thread.relationship.as_deref() != Some("swarm-worker"),
         };
         let run = store
             .start_queued_run(run_id, selection.clone(), resume_session_id.clone())

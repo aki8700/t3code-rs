@@ -209,6 +209,8 @@ struct Outcome {
     failure_class: Option<FailureClass>,
     assistant: String,
     reasoning: String,
+    /// Answers already stored by `AnswerCompleted`, kept for the swarm actions they carry.
+    answers: Vec<String>,
     terminal: Option<(RunStatus, Option<String>)>,
 }
 

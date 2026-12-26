@@ -211,7 +211,18 @@ pub(crate) async fn interrupt(active: &ActiveRunMap, run_id: Uuid) -> CoreResult
 }
 
 pub(crate) fn send_steer(active: &ActiveRunMap, run_id: Uuid, message: String) -> bool {
-    send_stdin(active, run_id, StdinMsg::Steer(message))
+    let runs = active.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(run) = runs.get(&run_id) else {
+        return false;
+    };
+    let sent = run
+        .stdin_tx
+        .as_ref()
+        .is_some_and(|tx| tx.send(StdinMsg::Steer(message)).is_ok());
+    if sent {
+        run.steered.notify_one();
+    }
+    sent
 }
 
 /// Answers a `can_use_tool` control request by writing a `control_response` line to stdin.

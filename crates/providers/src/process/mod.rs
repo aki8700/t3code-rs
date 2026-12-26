@@ -21,17 +21,22 @@ use std::{
     time::Duration,
 };
 use t3_core::{protocol::StreamEvent, types::TurnItemKind};
-use tokio::sync::mpsc;
 #[cfg(not(unix))]
 use tokio::sync::oneshot;
 #[cfg(unix)]
 use tokio::sync::watch;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 const STDERR_LIMIT: usize = 16 * 1024;
 const STDOUT_LINE_LIMIT: usize = 4 * 1024 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE_STDOUT_TIMEOUT: Duration = Duration::from_secs(900);
+/// How long stdin stays open without output once the last background task has ended.
+const BACKGROUND_GRACE: Duration = Duration::from_secs(10);
+/// How long stdin stays open after the last answer. The CLI limits its own background
+/// tasks only after EOF.
+const FOLLOWUP_LIMIT: Duration = Duration::from_secs(600);
 const MIN_IDLE_TIMEOUT_SECS: u64 = 60;
 const MAX_IDLE_TIMEOUT_SECS: u64 = 3600;
 const IDLE_TIMEOUT_ENV: &str = "T3_IDLE_TIMEOUT_SECS";
@@ -96,6 +101,8 @@ pub(crate) struct ActiveProcess {
     /// Keyed by the `PendingRequest::id` shown to the user.
     control_requests: ControlRequests,
     interrupted: Arc<AtomicBool>,
+    /// Tells the stdout reader that a follow-up was accepted.
+    steered: Arc<Notify>,
     #[cfg(not(unix))]
     stop: oneshot::Sender<()>,
 }

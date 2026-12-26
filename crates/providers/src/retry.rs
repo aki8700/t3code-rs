@@ -40,6 +40,7 @@ pub async fn run_turn_with_retry(
 
         let mut retry_after: Option<u64> = None;
         let mut failure_class = None;
+        let mut answered = false;
         let mut handle_event = |event| {
             match &event {
                 StreamEvent::SessionStarted {
@@ -47,6 +48,8 @@ pub async fn run_turn_with_retry(
                 } => {
                     req.resume_session_id = Some(provider_session_id.clone());
                 }
+                // A retry would ask the first question again.
+                StreamEvent::AnswerCompleted { .. } => answered = true,
                 StreamEvent::RateLimited {
                     retry_after_secs,
                     message,
@@ -83,6 +86,7 @@ pub async fn run_turn_with_retry(
         result?;
         let Some(retry_after) = retry_after.filter(|retry_after| {
             auto_resume
+                && !answered
                 && retries < max_retries.min(MAX_CAPACITY_RETRIES)
                 && failure_class == Some(FailureClass::Capacity)
                 && *retry_after <= MAX_RETRY_AFTER_SECS
@@ -114,6 +118,7 @@ mod tests {
     struct ResumeProbe {
         attempts: Mutex<Vec<Option<String>>>,
         always_limited: bool,
+        answer_first: bool,
     }
 
     #[async_trait]
@@ -139,6 +144,10 @@ mod tests {
                     provider_session_id: "provider-generated-id".into(),
                 })
                 .unwrap();
+                if self.answer_first {
+                    tx.send(StreamEvent::AnswerCompleted { final_text: None })
+                        .unwrap();
+                }
                 tx.send(StreamEvent::RateLimited {
                     retry_after_secs: 0,
                     message: "429 at capacity".into(),
@@ -178,6 +187,19 @@ mod tests {
             Some(StreamEvent::Completed { .. })
         ));
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limit_after_an_answer_does_not_ask_the_first_question_again() {
+        let probe = Arc::new(ResumeProbe {
+            answer_first: true,
+            ..ResumeProbe::default()
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        run_turn_with_retry(probe.clone(), test_request(ProviderId::Mock), tx, true, 2)
+            .await
+            .unwrap();
+        assert_eq!(probe.attempts.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

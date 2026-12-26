@@ -153,6 +153,7 @@ async fn stdout_accepts_a_line_at_the_limit_and_an_unterminated_final_line() {
             idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
             tool_profile: t3_core::McpToolProfile::Orchestrator,
             harness_kind: t3_core::HarnessKind::Standard,
+            followups: None,
         },
     )
     .await
@@ -346,6 +347,7 @@ async fn worker_wall_budget_steers_and_stops_during_silent_stdout() {
             idle_timeout: Duration::from_secs(1300),
             tool_profile: t3_core::McpToolProfile::Worker,
             harness_kind: t3_core::HarnessKind::Standard,
+            followups: None,
         },
     )
     .await
@@ -412,6 +414,7 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
                 idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
                 tool_profile: t3_core::McpToolProfile::Orchestrator,
                 harness_kind,
+                followups: None,
             },
         )
         .await
@@ -443,6 +446,7 @@ async fn freehand_suppresses_soft_warnings_while_preserving_hard_stops() {
                 idle_timeout: DEFAULT_IDLE_STDOUT_TIMEOUT,
                 tool_profile: t3_core::McpToolProfile::Orchestrator,
                 harness_kind,
+                followups: None,
             },
         )
         .await

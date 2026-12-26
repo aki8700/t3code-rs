@@ -133,6 +133,7 @@ async fn run_guard_finish_false_skips_second_group_kill() {
             stdin_tx: None,
             control_requests: ControlRequests::default(),
             interrupted: Arc::clone(&interrupted),
+            steered: Arc::default(),
         },
     );
     let guard = RunGuard {

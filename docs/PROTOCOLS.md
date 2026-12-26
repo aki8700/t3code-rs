@@ -20,6 +20,7 @@ Verified directly against locally installed binaries on 2026-11-24.
 - **Stdin (`stream-json`)**: NDJSON user messages:
   `{"type":"user","message":{"role":"user","content":"<prompt>"}}`
   Because stdin stays open in `stream-json` mode, **mid-turn `steer`** can write an additional NDJSON user message line directly to stdin!
+  After an answer, stdin stays open while `system/background_tasks_changed` lists running tasks, so a follow-up reaches the same process. It closes at the next `result` with no tasks, after 10 s of silence once the list is empty, or 10 min after the last answer. Delegated runs close at their first `result`.
 - **Stdout (`stream-json`)**: NDJSON events:
   - `{"type":"system","subtype":"init","session_id":"..."}` -> capture `provider_session_id`
   - `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}}` -> `AssistantDelta`
