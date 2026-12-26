@@ -110,8 +110,7 @@ details[open] > summary > .s-chev .ic { transform: rotate(90deg); }
 .reasoning > summary small { font-size: 11px; }
 .reasoning > pre { max-height: 320px; margin: 4px 0 0; padding: 4px 0 4px 14px; overflow: auto; border-left: 2px solid var(--input); font: 11.8px/1.7 var(--mono); white-space: pre-wrap; color: var(--text-muted); }
 .reasoning.live > pre { max-height: 150px; }
-.shimmer { background: linear-gradient(90deg, var(--text-muted) 35%, var(--text) 50%, var(--text-muted) 65%) 0 0 / 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.8s linear infinite; }
-@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -120% 0; } }
+.shimmer { display: inline-block; color: var(--text-muted); animation: fade 1.2s steps(8, end) infinite alternate; }
 
 /* compact task steps */
 .steps { margin: 8px 0; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--surface) 62%, transparent); overflow: hidden; font-size: 12.5px; }
@@ -187,7 +186,7 @@ details[open] > summary > .s-chev .ic { transform: rotate(90deg); }
 .working { display: flex; align-items: center; gap: 9px; margin: 12px 0; font-size: 12px; color: var(--text-muted); }
 .working .w-time { font-variant-numeric: tabular-nums; }
 .dots { display: inline-flex; gap: 3px; }
-.dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--text-muted); animation: blink 1.2s ease-in-out infinite; }
+.dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--text-muted); animation: blink 1.2s steps(3, end) infinite; }
 .dots i:nth-child(2) { animation-delay: .18s; }
 .dots i:nth-child(3) { animation-delay: .36s; }
 @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
