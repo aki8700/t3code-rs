@@ -305,12 +305,13 @@ impl SqliteStore {
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )
                 .map_err(storage_error)?;
+                // SQLite's largest map. Pages past it are copied into every reader's heap.
                 reader
                     .execute_batch(
                         "PRAGMA busy_timeout = 5000;
                          PRAGMA query_only = ON;
                          PRAGMA cache_size = -32000;
-                         PRAGMA mmap_size = 268435456;
+                         PRAGMA mmap_size = 2147418112;
                          PRAGMA temp_store = MEMORY;",
                     )
                     .map_err(storage_error)?;

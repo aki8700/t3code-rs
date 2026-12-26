@@ -1296,6 +1296,7 @@ async fn file_pragmas_and_reopen() {
             ("query_only", 1),
             ("busy_timeout", 5000),
             ("cache_size", -32000),
+            ("mmap_size", 0x7fff_0000),
             ("temp_store", 2),
         ] {
             let actual: i64 = reader
