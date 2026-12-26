@@ -423,7 +423,6 @@ export function createEffects({ store }) {
   });
 
   function openBoard({ push = true } = {}) {
-    const leavingThread = !!S.threadId;
     closePopover(); closeDrawer(); hideCommandPalette();
     stashDraft();
     if (S.threadId) clearBlobCache();
@@ -432,13 +431,12 @@ export function createEffects({ store }) {
     if (push) setHash('#/board');
     syncSubscriptions();
     renderAll();
-    if (leavingThread) loadThreadRunCountsSoon();
+    loadThreadRunCountsSoon();
     taskBoard.load();
   }
 
   /** Draft state for a new thread: hero + composer. The thread is created on first send. */
   function goHome(projectId) {
-    const leavingThread = !!S.threadId;
     closePopover(); closeDrawer(); hideCommandPalette();
     stashDraft();
     if (S.threadId) clearBlobCache();
@@ -457,7 +455,7 @@ export function createEffects({ store }) {
     restoreDraft();
     syncSubscriptions();
     renderAll();
-    if (leavingThread) loadThreadRunCountsSoon();
+    loadThreadRunCountsSoon();
     if (S.rail === 'diff') loadDiff();
     if (!isCoarse()) ta().focus();
   }
