@@ -34,7 +34,7 @@
 .sb-section + .sb-section { margin-top: 10px; }
 .sb-h { display: flex; align-items: center; gap: 6px; height: 20px; margin: 0; padding: 0 4px 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--sidebar-muted); }
 .shelf { margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--sidebar-border); }
-.pulse { --c: var(--success); width: 6px; height: 6px; border-radius: 50%; background: var(--c); animation: pulse 1.8s ease-out infinite; }
+.pulse { --c: var(--success); width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
 .count { font-weight: 500; }
 
 .tlist, .tkids { list-style: none; margin: 0; padding: 0; }

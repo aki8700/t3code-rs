@@ -149,3 +149,16 @@ test('mobile nav state contract: narrow viewport toggles drawer and scrim withou
   assert.equal(els.get('#app').dataset.drawer, 'closed');
   assert.equal(els.get('#scrim').hidden, true);
 });
+
+test('endless animations move only transform and opacity', () => {
+  const dir = path.join(webDir, 'css');
+  const css = fs.readdirSync(dir).filter((f) => f.endsWith('.css')).map((f) => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n');
+  const names = new Set([...css.matchAll(/animation:\s*([\w-]+)[^;}]*\binfinite\b/g)].map((m) => m[1]));
+  assert.ok(names.has('pulse'));
+  for (const name of names) {
+    const frames = css.match(new RegExp(`@keyframes ${name} \\{((?:[^{}]*\\{[^{}]*\\})*)`))?.[1];
+    assert.ok(frames, `@keyframes ${name}`);
+    const props = [...frames.matchAll(/([\w-]+)\s*:/g)].map((m) => m[1]);
+    assert.deepEqual(props.filter((p) => p !== 'transform' && p !== 'opacity'), [], name);
+  }
+});
