@@ -14,7 +14,7 @@ use tokio::{
     process::ChildStdin,
 };
 
-use crate::limits::{MAX_LINE_BYTES, prepare_probe_cmd, read_capped_line};
+use crate::limits::{MAX_LINE_BYTES, prepare_probe_cmd, read_capped_line, resolve_cli_bin};
 
 pub(crate) const COMPACTION_MIN_TOKENS: u64 = 8_000;
 pub(crate) const AUTO_COMPACT_UTILIZATION_PCT: f64 = 80.0;
@@ -204,11 +204,11 @@ async fn compact_with_timeout(
     cwd: &Path,
     timeout: Duration,
 ) -> CoreResult<()> {
-    if !bin.is_file() {
+    let Some(bin) = &resolve_cli_bin(bin) else {
         return Err(CoreError::Provider(
             "Codex CLI が見つかりません。設定の codex_bin を確認してください。".into(),
         ));
-    }
+    };
     let mut cmd = prepare_probe_cmd(bin);
     cmd.arg("app-server").current_dir(cwd);
     let mut child = cmd

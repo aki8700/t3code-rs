@@ -685,6 +685,74 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"fixture complete"}
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_model_override_holds_that_model_and_not_the_threads_own() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new();
+    let workspace = tmp.0.join("repo");
+    std::fs::create_dir(&workspace).unwrap();
+    let fake_claude = tmp.0.join("fake-claude");
+    std::fs::write(
+        &fake_claude,
+        r#"#!/bin/sh
+IFS= read -r line
+printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"Haiku usage limit reached"}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = ServerConfig {
+        data_dir: tmp.0.join("server"),
+        enabled_providers: vec![ProviderId::Claude, ProviderId::Mock],
+        auto_resume_limited_threads: false,
+        rate_limit_max_retries: 0,
+        ..Default::default()
+    };
+    cfg.providers.claude_bin = fake_claude;
+    let state = ServerState::new(cfg, "http://127.0.0.1:3774".into()).unwrap();
+    let store = state.store.clone();
+    let app = router(state);
+    let project = json_req(
+        &app,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"title": "Override", "workspace_root": workspace})),
+    )
+    .await;
+    let thread = json_req(
+        &app,
+        Method::POST,
+        "/api/threads",
+        Some(json!({
+            "project_id": project["id"],
+            "title": "Opus thread",
+            "model_selection": {"provider": "claude", "model": "claude-opus-5-5"},
+        })),
+    )
+    .await;
+    let id: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
+    json_req(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{id}/messages"),
+        Some(json!({
+            "prompt": "hello",
+            "model_selection": {"provider": "claude", "model": "claude-haiku-5-5"},
+        })),
+    )
+    .await;
+    let detail = wait_for_runs(&app, id, 1).await;
+    assert_eq!(detail["runs"][0]["model"], "claude-haiku-5-5");
+    let holds = store
+        .list_active_provider_holds(chrono::Utc::now())
+        .await
+        .unwrap();
+    let models: Vec<_> = holds.iter().map(|hold| hold.model.as_deref()).collect();
+    assert_eq!(models, [Some("claude-haiku-5-5")]);
+}
+
 #[tokio::test]
 async fn limited_provider_holds_queued_runs_until_reset_while_other_providers_dispatch() {
     use std::os::unix::fs::PermissionsExt;
