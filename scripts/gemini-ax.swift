@@ -21,7 +21,15 @@ guard AXIsProcessTrusted(),
       let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS").first
 else { exit(10) }
 let app = AXUIElementCreateApplication(running.processIdentifier)
-guard let windows = attr(app, "AXWindows") as? [AXUIElement],
+
+// The read fails while the app is briefly unresponsive.
+let readDeadline = Date().addingTimeInterval(3)
+var readWindows = attr(app, "AXWindows") as? [AXUIElement]
+while readWindows == nil && Date() < readDeadline {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    readWindows = attr(app, "AXWindows") as? [AXUIElement]
+}
+guard let windows = readWindows,
       let window = windows.first(where: { attr($0, "AXMain") as? Bool == true }) ?? (windows.count == 1 ? windows.first : nil)
 else { exit(11) }
 
