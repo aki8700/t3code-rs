@@ -49,6 +49,7 @@ fn is_iso_timestamp(s: &str) -> bool {
         && bytes[4] == b'-'
         && bytes[5..7].iter().all(u8::is_ascii_digit)
         && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
         && matches!(bytes[10], b'T' | b' ')
         && bytes[11..13].iter().all(u8::is_ascii_digit)
         && bytes[13] == b':'
@@ -88,4 +89,15 @@ fn is_hex_pointer(s: &str) -> bool {
         return false;
     };
     rest.len() >= 6 && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_date_with_a_non_digit_day_is_not_a_timestamp() {
+        assert!(is_iso_timestamp("2026-04-05T12:34:56"));
+        assert!(!is_iso_timestamp("2026-04-XXT12:34:56"));
+    }
 }
