@@ -845,6 +845,13 @@ impl TestWriteBlocker {
     }
 }
 
+/// Lets a test that holds a write lock fail the store's writes without waiting 5 seconds for each.
+pub fn set_test_writer_busy_timeout(store: &SqliteStore, timeout: Duration) -> CoreResult<()> {
+    lock_connection(&store.connections.writer)?
+        .busy_timeout(timeout)
+        .map_err(storage_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
