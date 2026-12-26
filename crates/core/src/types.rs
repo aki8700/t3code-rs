@@ -554,6 +554,12 @@ pub struct DbStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadRunCounts {
+    pub threads_count: u64,
+    pub runs_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub thread_id: Uuid,
     pub thread_title: String,

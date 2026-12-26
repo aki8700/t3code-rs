@@ -431,6 +431,7 @@ export function createEffects({ store }) {
     if (push) setHash('#/board');
     syncSubscriptions();
     renderAll();
+    loadThreadRunCountsSoon();
     taskBoard.load();
   }
 
@@ -454,6 +455,7 @@ export function createEffects({ store }) {
     restoreDraft();
     syncSubscriptions();
     renderAll();
+    loadThreadRunCountsSoon();
     if (S.rail === 'diff') loadDiff();
     if (!isCoarse()) ta().focus();
   }
@@ -946,8 +948,8 @@ export function createEffects({ store }) {
     syncLimitAlert,
     usageDialog,
     settingsDialog,
-    loadDbStats,
-    loadDbStatsSoon,
+    loadThreadRunCounts,
+    loadThreadRunCountsSoon,
     renderStatPill,
   } = usageMonitor;
 
@@ -1483,7 +1485,8 @@ export function createEffects({ store }) {
           if (m.status === 'completed' || m.status === 'failed') notifyRunOutcome(m.status === 'completed' ? '実行完了' : '実行失敗', m.thread_id, m.status === 'completed' && m.followup);
           if (m.status === 'failed' && m.error) toast(`実行失敗: ${m.error}`, 'err', 6000);
           if (m.thread_id === cur) { loadDetailSoon(); refreshDiffSoon(); loadSwarm(cur); }
-          loadThreadsSoon(); loadDbStatsSoon(); loadUsageSoon(); loadUsageLimitsSoon();
+          if (!cur) loadThreadRunCountsSoon(); // An open thread shows its own runs instead.
+          loadThreadsSoon(); loadUsageSoon(); loadUsageLimitsSoon();
         } else if (m.thread_id === cur) { renderHeader(); renderLive(); }
         refreshMonitorSoon();
         break;
@@ -1838,7 +1841,7 @@ export function createEffects({ store }) {
       if (S.wsOk && meta) setConn('ok', `接続済み · v${meta.version}`);
       await loadProjects(projectsReq);
       dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(S.projectId) } });
-      renderComposer(); renderStatPill(); renderContextPanel(); loadDbStats(); loadUsage(7);
+      renderComposer(); renderStatPill(); renderContextPanel(); loadThreadRunCounts(); loadUsage(7);
       await loadThreads(threadsReq);
       if (!S.threadId && !hashId && !onBoard) {
         preferActiveProject();

@@ -31,6 +31,41 @@ async fn typst_rejects_blank_and_oversized_source() {
     }
 }
 
+#[tokio::test]
+async fn thread_run_counts_route_returns_the_pill_fields() {
+    let tmp = TempDir::new();
+    let state = tmp.state(AuthConfig::LocalOnly);
+    let store = state.store.clone();
+    let app = router(state);
+    let thread_id = create_parent(&app, &tmp.0).await;
+    store
+        .create_run(Run {
+            id: Uuid::new_v4(),
+            thread_id,
+            ordinal: 1,
+            provider: ProviderId::Mock,
+            model: "mock".into(),
+            effort: None,
+            status: RunStatus::Completed,
+            prompt: "fixture".into(),
+            provider_session_id: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+            duration_ms: None,
+            error_message: None,
+            started_at: chrono::Utc::now(),
+            completed_at: Some(chrono::Utc::now()),
+        })
+        .await
+        .unwrap();
+
+    let counts = json_req(&app, Method::GET, "/api/stats/counts", None).await;
+    assert_eq!(counts, json!({"threads_count": 1, "runs_count": 1}));
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "requires the Typst CLI and macOS sandbox"]

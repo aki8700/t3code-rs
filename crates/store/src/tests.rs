@@ -80,6 +80,66 @@ async fn seed(store: &SqliteStore, title: &str) -> Run {
 }
 
 #[tokio::test]
+async fn thread_run_counts_are_exact_and_do_not_scan_payload_tables() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let project = store
+        .create_project("Workspace".into(), "/work/project".into())
+        .await
+        .unwrap();
+    let parent = store
+        .create_thread(thread(project.id, "Archived parent"))
+        .await
+        .unwrap();
+    let child = store
+        .create_thread(Thread {
+            parent_thread_id: Some(parent.id),
+            ..thread(project.id, "Child")
+        })
+        .await
+        .unwrap();
+    store.archive_thread(parent.id, true).await.unwrap();
+    store
+        .create_run(run(parent.id, 1, ProviderId::Mock))
+        .await
+        .unwrap();
+    store
+        .create_run(run(child.id, 1, ProviderId::Mock))
+        .await
+        .unwrap();
+
+    let counts = store.thread_run_counts().await.unwrap();
+    let full = store.db_stats().await.unwrap();
+    assert_eq!(counts.threads_count, full.threads_count);
+    assert_eq!(counts.runs_count, full.runs_count);
+    assert_eq!((counts.threads_count, counts.runs_count), (2, 2));
+
+    store
+        .create_run(run(child.id, 2, ProviderId::Mock))
+        .await
+        .unwrap();
+    assert_eq!(store.thread_run_counts().await.unwrap().runs_count, 3);
+
+    let plan = store
+        .with_reader(|connection| {
+            let mut statement = connection
+                .prepare("EXPLAIN QUERY PLAN SELECT (SELECT count(*) FROM threads), (SELECT count(*) FROM runs)")
+                .map_err(storage_error)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(3))
+                .map_err(storage_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_error)
+        })
+        .await
+        .unwrap();
+    let plan = plan.join(" ").to_lowercase();
+    assert!(plan.contains("threads"), "{plan}");
+    assert!(plan.contains("runs"), "{plan}");
+    assert!(!plan.contains("turn_items"), "{plan}");
+    assert!(!plan.contains("blob_store"), "{plan}");
+}
+
+#[tokio::test]
 async fn legacy_provider_survives_thread_handoff_and_swarm_resaves() {
     let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
     let project = store

@@ -943,11 +943,11 @@ export function createUsageMonitor({
   }
 
   // ───────────────────────── session stats pill ─────────────────────────
-  async function loadDbStats() {
-    try { state.dbStats = await api('/api/stats/db'); } catch { state.dbStats = null; }
+  async function loadThreadRunCounts() {
+    try { state.dbCounts = await api('/api/stats/counts'); } catch { state.dbCounts = null; }
     renderStatPill();
   }
-  const loadDbStatsSoon = debounce(loadDbStats, 800);
+  const loadThreadRunCountsSoon = debounce(loadThreadRunCounts, 800);
 
   function renderStatPill() {
     const box = $('#stat-pill');
@@ -965,8 +965,8 @@ export function createUsageMonitor({
       if (up || down) parts.push(h('span', { class: 'sp', title: 'このスレッドの入力 / 出力トークン', dataset: { utab: 'model' }, text: `↑${fmtTok(up)} ↓${fmtTok(down)}` }));
       const estCost = Number(state.detail?.context?.estimated_cost_usd) || 0;
       if (estCost > 0) parts.push(h('span', { class: 'sp', title: 'このスレッドの推定コスト', dataset: { utab: 'model' }, text: fmtUsd(estCost) }));
-    } else if (state.dbStats) {
-      parts.push(h('span', { class: 'sp', dataset: { utab: 'system' }, text: `${fmtNum(state.dbStats.threads_count)} スレッド` }), h('span', { class: 'sp', dataset: { utab: 'model' }, text: `${fmtNum(state.dbStats.runs_count)} runs` }));
+    } else if (state.dbCounts) {
+      parts.push(h('span', { class: 'sp', dataset: { utab: 'system' }, text: `${fmtNum(state.dbCounts.threads_count)} スレッド` }), h('span', { class: 'sp', dataset: { utab: 'model' }, text: `${fmtNum(state.dbCounts.runs_count)} runs` }));
     }
     if (state.meta) {
       const clean = state.meta.telemetry_enabled === false && state.meta.privacy?.telemetry_enabled !== true;
@@ -1019,7 +1019,6 @@ export function createUsageMonitor({
       out.push(h('div', { class: 'sec-h', text: 'ストレージ（SQLite + zstd 圧縮）' }));
       if (db.status === 'fulfilled') {
         const d = db.value;
-        state.dbStats = d;
         const raw = Number(d.raw_payload_bytes) || 0; const st = Number(d.stored_payload_bytes) || 0;
         const ratio = st > 0 ? raw / st : 0;
         const saved = Math.max(0, raw - st);
@@ -1071,8 +1070,8 @@ export function createUsageMonitor({
     syncLimitAlert,
     usageDialog,
     settingsDialog,
-    loadDbStats,
-    loadDbStatsSoon,
+    loadThreadRunCounts,
+    loadThreadRunCountsSoon,
     renderStatPill,
   };
 }
