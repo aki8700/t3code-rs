@@ -6,12 +6,15 @@ use t3_core::{DeltaChannel, ThreadStatus, WsServerMessage};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+/// Only ends a hung test: a busy machine needs several seconds for a run that spawns processes.
+const HANG_GUARD: Duration = Duration::from_secs(20);
+
 pub async fn wait_for_thread(
     events: &mut broadcast::Receiver<WsServerMessage>,
     thread_id: Uuid,
     status: ThreadStatus,
 ) {
-    wait_for_thread_timeout(events, thread_id, status, Duration::from_secs(5)).await;
+    wait_for_thread_timeout(events, thread_id, status, HANG_GUARD).await;
 }
 
 pub async fn wait_for_thread_timeout(
