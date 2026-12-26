@@ -286,21 +286,23 @@ fn is_auth_failure(message: &str) -> bool {
         "forbidden",
         "permission denied",
         "access denied",
-        "http 401",
-        "status 401",
-        "401",
-        "http 403",
-        "status 403",
-        "403",
     ]
     .iter()
     .any(|needle| message.contains(needle))
+        || has_number(message, &["401", "403"])
+}
+
+/// Matches a whole number, so that "port 4030" or "429ms" is not read as an HTTP status.
+fn has_number(message: &str, numbers: &[&str]) -> bool {
+    message
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| numbers.contains(&word))
 }
 
 fn is_capacity_failure(message: &str, provider: ProviderId) -> bool {
     (provider == ProviderId::Claude && message.contains("api error 429"))
+        || has_number(message, &["429"])
         || [
-            "429",
             "rate limit",
             "too many requests",
             "resource exhausted",
@@ -316,6 +318,24 @@ fn is_capacity_failure(message: &str, provider: ProviderId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_inside_longer_words_are_not_http_statuses() {
+        for message in [
+            "listening on port 4030",
+            "took 429ms",
+            "request 14010 failed",
+        ] {
+            assert!(!is_auth_failure(message), "{message}");
+            assert!(
+                !is_capacity_failure(message, ProviderId::Codex),
+                "{message}"
+            );
+        }
+        assert!(is_auth_failure("http 401: no"));
+        assert!(is_auth_failure("error (403)"));
+        assert!(is_capacity_failure("status=429", ProviderId::Codex));
+    }
 
     #[test]
     fn hold_policy_uses_class_defaults_and_prefers_explicit_overrides() {

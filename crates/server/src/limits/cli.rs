@@ -11,7 +11,7 @@ use tokio::{
 
 pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-pub(super) fn resolve_cli_bin(configured: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_cli_bin(configured: &Path) -> Option<PathBuf> {
     if configured.is_file() {
         return Some(configured.to_path_buf());
     }

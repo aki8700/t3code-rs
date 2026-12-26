@@ -1,9 +1,10 @@
 //! Gzip for JSON API responses and embedded web assets.
 
 use axum::{
+    body::HttpBody,
     body::{Body, to_bytes},
     extract::Request,
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::Response,
 };
@@ -57,11 +58,13 @@ pub(crate) async fn gzip_response(req: Request, next: Next) -> Response {
         || !response.status().is_success()
         || response.headers().contains_key(header::CONTENT_ENCODING)
         || !compressible_type(response.headers())
+        || response.body().size_hint().lower() > MAX_BODY_BYTES as u64
     {
         return response;
     }
     let (mut parts, body) = response.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_BODY_BYTES).await else {
+        parts.status = StatusCode::INTERNAL_SERVER_ERROR;
         return Response::from_parts(parts, Body::empty());
     };
     if bytes.len() < MIN_COMPRESS_BYTES {
@@ -100,6 +103,30 @@ mod tests {
             HeaderValue::from_str(value).unwrap(),
         );
         map
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_body_is_an_error_and_not_an_empty_success() {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::get(|| async {
+                    let broken =
+                        futures_util::stream::iter([Err::<Bytes, _>(std::io::Error::other("cut"))]);
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        Body::from_stream(broken),
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn(gzip_response));
+        let request = Request::get("/")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
