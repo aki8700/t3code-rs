@@ -91,11 +91,11 @@ pub(super) async fn consume_codex_reset_credit_rpc(
     bin: &Path,
     idempotency_key: &str,
 ) -> Result<String, CodexResetError> {
-    if !bin.is_file() {
+    let Some(bin) = &resolve_cli_bin(bin) else {
         return Err(CodexResetError::Settled(
             "Codex CLI が見つかりません。設定の codex_bin を確認してください。".into(),
         ));
-    }
+    };
     let result = codex_app_server_rpc(
         bin,
         "account/rateLimitResetCredit/consume",

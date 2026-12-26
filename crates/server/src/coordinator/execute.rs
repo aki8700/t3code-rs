@@ -607,7 +607,7 @@ impl RunCoordinator {
             .await;
         // Before any wake below (parent, coordinator) so a woken run on this provider is held.
         if status == RunStatus::Completed {
-            self.0.holds.record_success(&thread.model_selection);
+            self.0.holds.record_success(&current_selection);
         } else if matches!(status, RunStatus::Failed | RunStatus::RateLimited) {
             let now = Utc::now();
             let reason = error.as_deref().unwrap_or("run failed");
@@ -624,7 +624,7 @@ impl RunCoordinator {
             } else {
                 self.0
                     .holds
-                    .record_failure(&thread.model_selection, class, reason, now)
+                    .record_failure(&current_selection, class, reason, now)
             };
             if let Some(hold) = hold {
                 self.persist_provider_hold(hold, class).await;

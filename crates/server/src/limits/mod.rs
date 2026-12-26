@@ -9,7 +9,7 @@ mod tests;
 
 pub(crate) use cache::UsageLimitsCache;
 pub(crate) use claude::*;
-pub(crate) use cli::{MAX_LINE_BYTES, prepare_probe_cmd, read_capped_line};
+pub(crate) use cli::{MAX_LINE_BYTES, prepare_probe_cmd, read_capped_line, resolve_cli_bin};
 pub(crate) use codex::*;
 
 use axum::{
@@ -218,6 +218,9 @@ fn parse_provider_key(key: &str) -> Option<ProviderId> {
         "claude" => Some(ProviderId::Claude),
         "codex" => Some(ProviderId::Codex),
         "open-code" | "opencode" => Some(ProviderId::OpenCode),
+        "antigravity" => Some(ProviderId::Antigravity),
+        "gemini-app" => Some(ProviderId::GeminiApp),
+        "gemini-web" => Some(ProviderId::GeminiWeb),
         _ => None,
     }
 }
