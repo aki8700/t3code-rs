@@ -28,6 +28,7 @@ export function createInitialState({
     meta: null,
     pauseAll: false,
     providers: [],
+    providersPending: true,
     projects: [],
     projectId: storage.get('t3.project', ''),
     threads: [],

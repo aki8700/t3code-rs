@@ -92,6 +92,9 @@ export function createEffects({ store }) {
   const uiFence = createGenerationFence();
   const notifyGate = createNotificationGate();
   let pendingSyncChanges = null;
+  let explicitComposeSelection = false;
+  let retryProvidersOnReconnect = false;
+  let modelPopover = null;
   const markPendingChanged = (change) => { if (pendingSyncChanges && change) pendingSyncChanges.push(change); };
 
   const threadById = (id) => S.threads.find((t) => t.id === id) || (S.detail?.thread?.id === id ? S.detail.thread : null)
@@ -127,6 +130,13 @@ export function createEffects({ store }) {
     const sel = [projectById(projectId)?.default_model, S.heroSel, S.meta?.default_model,
       first && { provider: first.provider, model: first.models[0].id }].find(known) || { provider: 'claude', model: '' };
     return withEffort(sel, sel.effort);
+  }
+
+  function applyDefaultComposeSelection() {
+    if (S.threadId || S.boardView) return;
+    // A model picked before the catalog arrived keeps its identity; only its effort is checked again.
+    const sel = explicitComposeSelection ? withEffort(S.compose.sel, S.compose.sel.effort) : defaultSelection(S.projectId);
+    dispatch({ type: 'SET_COMPOSE', compose: { sel } });
   }
 
   // ───────────────────────── API & Overlays ─────────────────────────
@@ -204,8 +214,13 @@ export function createEffects({ store }) {
   function modelPanel({ value, onChange }) {
     let sel = withEffort(value || defaultSelection(S.projectId), value?.effort);
     let filter = 'all'; let cursor = 0; let rows = [];
-    const ids = S.providers.length ? S.providers.map((p) => p.provider) : PROVIDER_FALLBACK;
-    if (sel.provider && !ids.includes(sel.provider)) ids.push(sel.provider);
+    let ids = providerIds();
+
+    function providerIds() {
+      const ids = S.providers.length ? S.providers.map((p) => p.provider) : [...PROVIDER_FALLBACK];
+      if (sel.provider && !ids.includes(sel.provider)) ids.push(sel.provider);
+      return ids;
+    }
     const search = h('input', { class: 'mp-search', type: 'text', placeholder: 'モデルを絞り込み…', autocomplete: 'off', spellcheck: false, autocapitalize: 'off', 'aria-label': 'モデルを絞り込み' });
     const pills = h('div', { class: 'mp-pills', role: 'tablist' });
     const list = h('div', { class: 'mp-list', role: 'listbox', 'aria-label': 'モデル' });
@@ -219,7 +234,7 @@ export function createEffects({ store }) {
         onclick: () => { filter = id; cursor = 0; drawPills(); drawList(false); },
       }, id === 'all' ? null : provDot(id), text)));
     }
-    function drawList(scroll = true) {
+    function drawList(scroll = true, cursorRow = null) {
       const q = search.value.trim().toLowerCase();
       rows = [];
       for (const id of ids) {
@@ -234,7 +249,8 @@ export function createEffects({ store }) {
       }
       const raw = search.value.trim();
       if (raw && filter !== 'all' && !rows.some((r) => r.spec.id === raw)) rows.push({ provider: filter, spec: { id: raw, label: raw }, info: providerInfo(filter), custom: true });
-      cursor = Math.min(cursor, Math.max(0, rows.length - 1));
+      const index = cursorRow ? rows.findIndex((r) => r.provider === cursorRow.provider && r.spec.id === cursorRow.spec.id) : -1;
+      cursor = index >= 0 ? index : Math.min(cursor, Math.max(0, rows.length - 1));
       const keep = list.scrollTop;
       const nodes = [];
       let group = null;
@@ -282,7 +298,24 @@ export function createEffects({ store }) {
       }
     });
     drawPills(); drawList(); drawEffort();
-    return { el, search, get: () => ({ ...sel }) };
+    function refresh(value) {
+      const focused = document.activeElement;
+      const button = focused?.tagName === 'BUTTON' && el.contains(focused) ? focused : null;
+      const cursorRow = rows[cursor];
+      sel = value || defaultSelection(S.projectId);
+      ids = providerIds();
+      if (!ids.includes(filter)) filter = 'all';
+      drawPills(); drawList(false, cursorRow); drawEffort();
+      if (button) {
+        const { prov, provider, model, v } = button.dataset;
+        const next = $$('button', el).find((b) =>
+          (prov != null && b.dataset.prov === prov)
+          || (model != null && b.dataset.model === model && b.dataset.provider === provider)
+          || (v != null && b.dataset.v === v));
+        (next || search).focus({ preventScroll: true });
+      }
+    }
+    return { el, search, refresh, get: () => ({ ...sel }) };
   }
 
   /**
@@ -359,6 +392,7 @@ export function createEffects({ store }) {
   }
 
   function setComposeSel(sel) {
+    explicitComposeSelection = true;
     const updateHeroSel = !curThread();
     dispatch({ type: 'SET_COMPOSE_SEL', sel, updateHeroSel });
     if (updateHeroSel) ls.set('t3.sel', JSON.stringify(sel));
@@ -369,6 +403,7 @@ export function createEffects({ store }) {
     const panel = modelPanel({ value: S.compose.sel, onChange: setComposeSel });
     const el = openPopover(anchor, h('div', { class: 'pop-stack' }, panel.el, composerPerm()), { cls: 'model-pop' });
     if (!el) return;
+    modelPopover = { el, refresh: panel.refresh };
     if (initialQuery) {
       panel.search.value = initialQuery;
       panel.search.dispatchEvent(new Event('input'));
@@ -423,6 +458,7 @@ export function createEffects({ store }) {
   });
 
   function openBoard({ push = true } = {}) {
+    uiFence.invalidate('navigation');
     closePopover(); closeDrawer(); hideCommandPalette();
     stashDraft();
     if (S.threadId) clearBlobCache();
@@ -436,6 +472,8 @@ export function createEffects({ store }) {
 
   /** Draft state for a new thread: hero + composer. The thread is created on first send. */
   function goHome(projectId) {
+    uiFence.invalidate('navigation');
+    explicitComposeSelection = false;
     closePopover(); closeDrawer(); hideCommandPalette();
     stashDraft();
     if (S.threadId) clearBlobCache();
@@ -460,6 +498,7 @@ export function createEffects({ store }) {
 
   async function openThread(id, { push = true, prefetched = null } = {}) {
     if (!id) return;
+    uiFence.invalidate('navigation');
     closePopover(); closeDrawer(); hideCommandPalette();
     if (push) setHash(`#/t/${id}`);
     const switched = id !== S.threadId;
@@ -745,6 +784,8 @@ export function createEffects({ store }) {
             onclick: () => {
               closePopover();
               if (p.id === S.projectId) return;
+              uiFence.invalidate('navigation');
+              explicitComposeSelection = false;
               dispatch({ type: 'SET_PROJECT', projectId: p.id });
               ls.set('t3.project', p.id);
               loadWorkspaceMeta(p.id);
@@ -891,6 +932,7 @@ export function createEffects({ store }) {
     stashDraft,
     restoreDraft,
     renderComposer,
+    refreshComposerModels,
     syncSendEnabled,
     renderQueueStrip,
     insertSwarmCommand,
@@ -1327,6 +1369,7 @@ export function createEffects({ store }) {
     renderContextPanel,
     renderContextPanelSoon,
     renderContextMeters,
+    refreshContextModels,
   } = contextPanel;
 
   // ───────────────────────── WebSocket ─────────────────────────
@@ -1360,6 +1403,7 @@ export function createEffects({ store }) {
     onEvent: (m) => handleWs(m),
     onStatus: setConn,
     onOpen: () => {
+      if (retryProvidersOnReconnect) void loadProviders();
       renderStatPill();
       loadThreadsSoon();
       if (S.threadId) { loadDetailSoon(); loadSwarm(S.threadId); }
@@ -1795,6 +1839,27 @@ export function createEffects({ store }) {
   }
 
   // ───────────────────────── boot ─────────────────────────
+  async function loadProviders() {
+    retryProvidersOnReconnect = false;
+    const ws = S.ws;
+    let providers = [];
+    try {
+      providers = await api('/api/providers');
+    } catch (error) {
+      retryProvidersOnReconnect = error instanceof TypeError && !error.status;
+    }
+    dispatch({ type: 'INIT_META', providers });
+    applyDefaultComposeSelection();
+    refreshComposerModels();
+    refreshContextModels();
+    if (modelPopover && getPopover()?.el === modelPopover.el) {
+      modelPopover.refresh(S.compose.sel);
+      placePopover();
+    }
+    // The replacement socket may already have opened by the time fetch reports the disconnect.
+    if (retryProvidersOnReconnect && S.wsOk && S.ws !== ws) void loadProviders();
+  }
+
   async function boot() {
     wire();
     store.subscribe((state, action, prev) => {
@@ -1803,7 +1868,8 @@ export function createEffects({ store }) {
     });
     ultPanels.sync(S.threadId, S.rail);
     void ultPanels.refreshNotifications();
-    dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(S.projectId) } });
+    applyDefaultComposeSelection();
+    const navigation = uiFence.next('navigation');
     const hashId = threadFromHash();
     const onBoard = boardFromLocation();
     if (onBoard) $('#main').dataset.view = 'board';
@@ -1811,11 +1877,10 @@ export function createEffects({ store }) {
     renderHeader(); renderHero(); renderComposer(); renderStatPill();
     setRail(S.rail);
     connectWs();
-    // Start every independent request now and apply the replies in the original order below, so the
-    // slowest probe (providers) no longer delays the projects, thread list and open thread.
+    // Apply providers independently of the meta, projects, list and initial route.
+    void loadProviders();
     const metaReq = Promise.all([
       api('/api/meta').catch(() => null),
-      api('/api/providers').catch(() => []),
       api('/api/pause-all').catch(() => null),
     ]);
     const projectsReq = api('/api/projects');
@@ -1823,35 +1888,36 @@ export function createEffects({ store }) {
     const detailReq = hashId && !onBoard ? api(`/api/threads/${hashId}?limit=${PAGE_SIZE}&compact=1`) : null;
     for (const req of [projectsReq, threadsReq, detailReq]) req?.catch(() => {}); // awaited (and reported) below
     try {
-      const [meta, providers, pauseState] = await metaReq;
+      const [meta, pauseState] = await metaReq;
       const behavior = meta?.follow_up_behavior && !ls.get('t3.behavior', '')
         ? (meta.follow_up_behavior === 'queue' ? 'queue' : 'steer')
         : undefined;
       dispatch({
         type: 'INIT_META',
         meta,
-        providers: Array.isArray(providers) ? providers : [],
         pauseAll: pauseState?.paused === true,
         behavior,
       });
       renderPauseAll();
       if (S.wsOk && meta) setConn('ok', `接続済み · v${meta.version}`);
       await loadProjects(projectsReq);
-      dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(S.projectId) } });
+      applyDefaultComposeSelection();
       renderComposer(); renderStatPill(); renderContextPanel(); loadDbStats(); loadUsage(7);
       await loadThreads(threadsReq);
-      if (!S.threadId && !hashId && !onBoard) {
+      if (uiFence.isCurrent('navigation', navigation) && !hashId && !onBoard) {
         preferActiveProject();
-        dispatch({ type: 'SET_COMPOSE', compose: { sel: defaultSelection(S.projectId) } });
+        applyDefaultComposeSelection();
         renderSidebar(); renderHeader(); renderHero(); renderComposer(); renderContextPanel();
       }
     } catch (e) {
       setConn('bad', `サーバーに接続できません: ${e.message}`);
       toast(`初期化に失敗: ${e.message}`, 'err', 6000);
     }
-    if (onBoard) openBoard({ push: false });
-    else if (hashId) await openThread(hashId, { push: false, prefetched: detailReq });
-    else if (!isCoarse() && !$('dialog[open]')) ta().focus();
+    if (uiFence.isCurrent('navigation', navigation)) {
+      if (onBoard) openBoard({ push: false });
+      else if (hashId) await openThread(hashId, { push: false, prefetched: detailReq });
+      else if (!isCoarse() && !$('dialog[open]') && document.activeElement === document.body) ta().focus();
+    }
     $('#app').classList.add('ready');
     setTimeout(loadUsageLimits, 600);
     setTimeout(routines.refreshRoutinePill, 900);

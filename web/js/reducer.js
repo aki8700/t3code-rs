@@ -152,7 +152,10 @@ export function reduce(state, action) {
     case 'INIT_META': {
       const next = { ...state };
       if ('meta' in action) next.meta = action.meta;
-      if ('providers' in action) next.providers = Array.isArray(action.providers) ? action.providers : [];
+      if ('providers' in action) {
+        next.providers = Array.isArray(action.providers) ? action.providers : [];
+        next.providersPending = false;
+      }
       if ('pauseAll' in action) next.pauseAll = Boolean(action.pauseAll);
       if ('behavior' in action && action.behavior) next.behavior = action.behavior;
       return next;
