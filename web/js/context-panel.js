@@ -447,6 +447,22 @@ export function createContextPanel({
     body.scrollTop = scrollTop;
   }
 
+  function refreshContextModels() {
+    renderContextMeters();
+    const body = $('#context-body');
+    if (!body?.contains(document.activeElement)) {
+      renderContextPanel();
+      return;
+    }
+    // Keep the focused context control in the DOM until the user leaves the panel.
+    const refreshOnBlur = (event) => {
+      if (body.contains(event.relatedTarget)) return;
+      body.removeEventListener('focusout', refreshOnBlur);
+      renderContextPanel();
+    };
+    body.addEventListener('focusout', refreshOnBlur);
+  }
+
   const renderContextPanelSoon = rafThrottle(() => { if (shownRail() === 'context') renderContextPanel(); });
 
   return {
@@ -456,5 +472,6 @@ export function createContextPanel({
     renderContextChanges,
     renderContextPanel,
     renderContextPanelSoon,
+    refreshContextModels,
   };
 }

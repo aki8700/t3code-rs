@@ -153,6 +153,7 @@ export function reduce(state, action) {
       const next = { ...state };
       if ('meta' in action) next.meta = action.meta;
       if ('providers' in action) next.providers = Array.isArray(action.providers) ? action.providers : [];
+      if ('providersPending' in action) next.providersPending = Boolean(action.providersPending);
       if ('pauseAll' in action) next.pauseAll = Boolean(action.pauseAll);
       if ('behavior' in action && action.behavior) next.behavior = action.behavior;
       return next;

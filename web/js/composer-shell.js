@@ -34,6 +34,7 @@ export function createComposerShell({
   openPopover,
   openModal,
   openModelPopover,
+  retryProviders = () => {},
   projectDialog,
   settingsDialog,
   forkDialog,
@@ -211,6 +212,26 @@ export function createComposerShell({
     updateCommandPalette();
   }
 
+  function renderModelChip() {
+    const sel = S.compose.sel;
+    const pill = q('#btn-model');
+    if (pill) {
+      pill.title = sel ? `${pLabel(sel.provider)} / ${sel.model}${sel.effort ? ` · effort ${sel.effort}` : ''}` : 'モデルを選択';
+      pill.replaceChildren(...[
+        dot(sel?.provider),
+        elH('span', { class: 'mname', text: modelLabel(sel).replace(/^[\w-]+\//, '') }),
+        sel?.effort ? elH('span', { class: `effort e-${sel.effort}` }, elH('i'), elH('span', { text: sel.effort })) : null,
+        elIcon('chevDown', 'mchev'),
+      ].filter(Boolean));
+    }
+  }
+
+  function refreshComposerModels() {
+    renderModelChip();
+    syncLimitAlert();
+    if (ta() === doc.activeElement) updateCommandPalette();
+  }
+
   function renderComposer() {
     const t = curThread();
     const busy = t ? busyFn(t.status) : false;
@@ -226,17 +247,7 @@ export function createComposerShell({
     }
     const planChip = q('#btn-plan-chip');
     if (planChip) planChip.hidden = !plan;
-    const sel = S.compose.sel;
-    const pill = q('#btn-model');
-    if (pill) {
-      pill.title = sel ? `${pLabel(sel.provider)} / ${sel.model}${sel.effort ? ` · effort ${sel.effort}` : ''}` : 'モデルを選択';
-      pill.replaceChildren(...[
-        dot(sel?.provider),
-        elH('span', { class: 'mname', text: modelLabel(sel).replace(/^[\w-]+\//, '') }),
-        sel?.effort ? elH('span', { class: `effort e-${sel.effort}` }, elH('i'), elH('span', { text: sel.effort })) : null,
-        elIcon('chevDown', 'mchev'),
-      ].filter(Boolean));
-    }
+    renderModelChip();
     const el = ta();
     if (el) {
       el.placeholder = narrowFn() ? (busy ? '追加の指示…' : t ? '追加の指示（/ コマンド · ! シェル）' : '依頼内容（/ コマンド · ! シェル）')
@@ -559,10 +570,11 @@ export function createComposerShell({
           showToast('/gemini のオプションに続けて質問を入力してください', 'info');
           return { handled: true };
         }
+        let target = newThread ? null : t;
+        if (!target && waitingForProviders()) return { handled: true };
         const input = ta();
         sending = true;
         syncSendEnabled();
-        let target = newThread ? null : t;
         try {
           if (!target) {
             target = await createThread({ title: oneLine(arg.slice(flags.length).replace(/^--\s+/, ''), 40), model_selection: S.compose.sel });
@@ -798,6 +810,13 @@ export function createComposerShell({
     return t;
   }
 
+  function waitingForProviders() {
+    if (!S.providersPending) return false;
+    retryProviders();
+    showToast('モデル一覧を読み込み中です。完了後に送信できます。', 'info');
+    return true;
+  }
+
   async function send() {
     if (sending) return;
     const input = ta();
@@ -822,6 +841,7 @@ export function createComposerShell({
     if (S.atts.some((a) => a.uploading)) { showToast('添付のアップロード完了を待っています…'); return; }
     let t = curThread();
     if (S.threadId && !t) return;
+    if (!t && waitingForProviders()) return;
     if (!t && !projectById(S.projectId)) { showToast('先にプロジェクトを追加してください', 'err'); projectDialog(); return; }
     const sel = { ...S.compose.sel };
     if (!sel.model) { showToast('モデルを選択してください', 'err'); openModelPopover(q('#btn-model')); return; }
@@ -963,6 +983,7 @@ export function createComposerShell({
     renderAtts,
     addFiles,
     renderComposer,
+    refreshComposerModels,
     syncSendEnabled,
     renderQueueStrip,
     syncComposerHints,

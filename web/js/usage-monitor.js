@@ -22,6 +22,7 @@ export function createUsageMonitor({
   statusLabel,
   defaultSelection,
   modelPanel,
+  refreshWithModels,
   segmented,
   field,
   openModal,
@@ -1054,6 +1055,7 @@ export function createUsageMonitor({
       el.replaceChildren(...out);
       renderStatPill();
     };
+    refreshWithModels({ el, refresh: load });
     return { el, load, ready: load() };
   }
 
