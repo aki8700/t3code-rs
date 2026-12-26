@@ -1090,10 +1090,17 @@ async fn busy_sqlite_on_finish_keeps_notified_memory_and_db_consistent() {
     // Hold a separate SQLite write transaction so finish_run_and_thread hits SQLITE_BUSY.
     let blocker = t3_store::TestWriteBlocker::begin_immediate(&config.db_path()).unwrap();
 
+    const BLOCKED_WRITES: u32 = 4;
+    const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+    // SQLite counts its busy timeout in requested sleeps, not elapsed time, so throttled
+    // timers stretch each wait (10.6s measured under `taskpolicy -b`).
+    const THROTTLED_TIMER_FACTOR: u32 = 3;
+    let persist_error_timeout = BUSY_TIMEOUT * BLOCKED_WRITES * THROTTLED_TIMER_FACTOR;
+
     let mut saw_persist_error = false;
     let mut saw_terminal_run_event = false;
     let mut saw_terminal_thread_event = false;
-    tokio::time::timeout(Duration::from_secs(40), async {
+    tokio::time::timeout(persist_error_timeout, async {
         loop {
             match events.recv().await.unwrap() {
                 WsServerMessage::Error { message }

@@ -33,69 +33,6 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting (rustfmt)
-        shell: bash
-        run: |
-          set -o pipefail
-          printf '%s\n' "Check formatting (rustfmt)" > /tmp/ci-failed-step.txt
-          cargo fmt --all -- --check 2>&1 | tee /tmp/ci-step.log
-
-      - name: Verify Info.plist version matches Cargo.toml
-        shell: bash
-        run: |
-          set -o pipefail
-          printf '%s\n' "Verify Info.plist version matches Cargo.toml" > /tmp/ci-failed-step.txt
-          python3 - <<'PY' 2>&1 | tee /tmp/ci-step.log
-          import plistlib
-          import re
-          import tomllib
-          from pathlib import Path
-
-          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
-          cargo_version = (
-              cargo.get("workspace", {}).get("package", {}).get("version")
-              or cargo.get("package", {}).get("version")
-          )
-          if not cargo_version:
-              raise SystemExit("Could not find version in Cargo.toml")
-
-          checked = 0
-
-          build_script = Path("scripts/build-macos-app.sh")
-          if build_script.exists():
-              script_text = build_script.read_text(encoding="utf-8")
-              match = re.search(r"<\?xml.*?</plist>", script_text, flags=re.DOTALL)
-              if not match:
-                  raise SystemExit("Could not locate embedded Info.plist in scripts/build-macos-app.sh")
-              plist = plistlib.loads(match.group(0).encode("utf-8"))
-              for key in ("CFBundleVersion", "CFBundleShortVersionString"):
-                  val = plist.get(key)
-                  if val != cargo_version:
-                      raise SystemExit(
-                          f"Version mismatch in scripts/build-macos-app.sh Info.plist: "
-                          f"{key}={val!r} != Cargo.toml version {cargo_version!r}"
-                      )
-              checked += 1
-
-          for plist_path in sorted(Path(".").rglob("Info.plist")):
-              if any(part in {"target", "dist", ".git"} for part in plist_path.parts):
-                  continue
-              plist = plistlib.loads(plist_path.read_bytes())
-              for key in ("CFBundleVersion", "CFBundleShortVersionString"):
-                  val = plist.get(key)
-                  if val != cargo_version:
-                      raise SystemExit(
-                          f"Version mismatch in {plist_path}: "
-                          f"{key}={val!r} != Cargo.toml version {cargo_version!r}"
-                      )
-              checked += 1
-
-          if checked == 0:
-              raise SystemExit("No Info.plist found to verify against Cargo.toml")
-
-          print(f"Verified {checked} Info.plist definition(s) match Cargo.toml version {cargo_version}")
-          PY
-
       - name: Setup Node.js (for ESM syntax & static check)
         uses: actions/setup-node@v4
         with:
@@ -107,43 +44,13 @@ jobs:
           path: ~/.cache/t3code-lint-web
           key: lint-web-${{ runner.os }}-${{ hashFiles('scripts/lint-web.sh') }}
 
-      - name: Frontend JS syntax & static check
+      - name: Run tools/check.sh
         shell: bash
+        env:
+          LINT_WEB_DEPS: /Users/runner/.cache/t3code-lint-web
         run: |
           set -o pipefail
-          printf '%s\n' "Frontend JS syntax & static check" > /tmp/ci-failed-step.txt
-          node scripts/check-web.mjs 2>&1 | tee /tmp/ci-step.log
-
-      - name: Frontend undefined and unused identifiers (eslint)
-        shell: bash
-        run: |
-          set -o pipefail
-          printf '%s\n' "Frontend undefined and unused identifiers (eslint)" > /tmp/ci-failed-step.txt
-          LINT_WEB_DEPS="$HOME/.cache/t3code-lint-web" scripts/lint-web.sh 2>&1 | tee /tmp/ci-step.log
-
-      - name: Clippy lint
-        shell: bash
-        run: |
-          set -o pipefail
-          printf '%s\n' "Clippy lint" > /tmp/ci-failed-step.txt
-          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/ci-step.log
-
-      - name: Run tests
-        shell: bash
-        run: |
-          set -o pipefail
-          printf '%s\n' "Run tests" > /tmp/ci-failed-step.txt
-          cargo test --workspace 2>&1 | tee /tmp/ci-step.log
-
-      - name: Frontend & Script tests
-        shell: bash
-        run: |
-          set -o pipefail
-          printf '%s\n' "Frontend & Script tests" > /tmp/ci-failed-step.txt
-          {
-            node --test web/js/*.test.mjs
-            python3 -m unittest scripts/test_harness_metrics.py scripts/test_install_t3d.py
-          } 2>&1 | tee /tmp/ci-step.log
+          tools/check.sh 2>&1 | tee /tmp/ci-step.log
 
       - name: Publish failure summary
         if: failure()
@@ -157,8 +64,9 @@ jobs:
           import os, re, subprocess
           from pathlib import Path
 
-          step = Path("/tmp/ci-failed-step.txt").read_text(encoding="utf-8", errors="replace").strip() if Path("/tmp/ci-failed-step.txt").exists() else "unknown"
           raw = Path("/tmp/ci-step.log").read_text(encoding="utf-8", errors="replace") if Path("/tmp/ci-step.log").exists() else ""
+          steps = re.findall(r"^==> (.+)$", raw, flags=re.M)
+          step = steps[-1] if steps else "setup"
           ansi = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
           lines = [ansi.sub("", line) for line in raw.splitlines()]
 

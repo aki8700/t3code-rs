@@ -1,10 +1,11 @@
 # AGENTS.md
 
-Start by reading [`docs/repository-map.md`](docs/repository-map.md) for the 9-crate workspace layout, core invariants, and per-crate test commands.
+Start by reading [`docs/repository-map.md`](docs/repository-map.md) for the crate layout and core invariants.
 
-## Working Rules
-
-- **Verify before handoff**: Run `cargo fmt --all -- --check`, targeted `cargo clippy -p <crate> --all-targets -- -D warnings`, and the crate's shortest test command from `docs/repository-map.md` (plus `node scripts/check-web.mjs` and `node --test web/js/*.test.mjs` for `web/` changes). Report any unexecuted checks explicitly.
-- **No non-test panics**: Avoid `.unwrap()` / `.expect()` in production code; propagate `Result` or use safe fallbacks. Annotate required `unsafe` blocks with `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` comment.
-- **Preserve invariants**: Keep zero-telemetry defaults, `ApiError` JSON envelopes, `StartupRecovery`, and lock-free `.await` boundaries intact.
-- **Scoped changes**: Keep edits focused on the task scope without unrelated refactors, compatibility shims, or committed local paths/secrets.
+| Rule | Enforced by |
+|---|---|
+| Run the checks CI runs before handoff, and report any step you did not run | `tools/check.sh [step...]`, the only place that lists them. CI runs the same file |
+| No `unwrap`, `expect` or unannotated `unsafe` outside tests | `tools/check.sh clippy` |
+| Write a `// SAFETY:` comment for each `unsafe` block | Review |
+| Keep the invariants in the repository map | Review |
+| Keep edits to the task: no unrelated refactors, compatibility shims, local paths or secrets | Review |
