@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use t3_core::{
     AuthIdentity, DbStats, OrchModelStat, ProviderHealth, RuntimeSettingsPatch, SearchHit, Store,
-    TELEMETRY_ENABLED,
+    TELEMETRY_ENABLED, ThreadRunCounts,
 };
 
 use t3_mcp::OrchestratorBackend;
@@ -23,6 +23,7 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/providers", get(providers))
         .route("/api/search", get(search))
         .route("/api/stats/orch", get(orch_stats))
+        .route("/api/stats/counts", get(thread_run_counts))
         .route("/api/stats/db", get(db_stats))
         .route("/api/usage", get(crate::usage::get))
         .route("/api/usage/limits", get(crate::limits::get))
@@ -147,4 +148,8 @@ async fn orch_stats(State(state): State<ServerState>) -> ApiResult<Json<Vec<Orch
 
 async fn db_stats(State(state): State<ServerState>) -> ApiResult<Json<DbStats>> {
     Ok(Json(state.store.db_stats().await?))
+}
+
+async fn thread_run_counts(State(state): State<ServerState>) -> ApiResult<Json<ThreadRunCounts>> {
+    Ok(Json(state.store.thread_run_counts().await?))
 }

@@ -60,7 +60,7 @@ export function createInitialState({
     parentDiff: null,
     diffScope: storage.get('t3.diffScope', 'all') === 'latest' ? 'latest' : 'all',
     ignoreWs: storage.get('t3.ws', '1') !== '0',
-    dbStats: null,
+    dbCounts: null,
     usage: {
       days: 7, metric: 'cost', tab: 'model', hidden: new Set(),
       cache: new Map(), errors: new Map(), pending: new Map(), refreshing: new Set(), onchange: null,

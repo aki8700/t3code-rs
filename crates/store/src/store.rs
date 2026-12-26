@@ -486,6 +486,24 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn thread_run_counts(&self) -> CoreResult<ThreadRunCounts> {
+        self.with_reader(|connection| {
+            connection
+                .query_row(
+                    "SELECT (SELECT count(*) FROM threads), (SELECT count(*) FROM runs)",
+                    [],
+                    |row| {
+                        Ok(ThreadRunCounts {
+                            threads_count: row.get(0)?,
+                            runs_count: row.get(1)?,
+                        })
+                    },
+                )
+                .map_err(storage_error)
+        })
+        .await
+    }
+
     async fn db_stats(&self) -> CoreResult<DbStats> {
         let generation = self.write_generation();
         if let Some((cached_gen, stats)) = self

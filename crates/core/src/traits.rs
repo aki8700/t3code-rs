@@ -2,7 +2,7 @@ use crate::protocol::StreamEvent;
 use crate::types::{
     Attachment, ContextHandoff, DbStats, HarnessKind, InteractionMode, McpInjectionSpec,
     ModelSelection, PendingResponse, Project, ProviderHealth, ProviderId, Run, RunStatus,
-    RuntimeMode, SearchHit, Thread, ThreadStatus, TurnItem, TurnItemKind,
+    RuntimeMode, SearchHit, Thread, ThreadRunCounts, ThreadStatus, TurnItem, TurnItemKind,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -218,5 +218,6 @@ pub trait Store: Send + Sync {
     async fn list_attachments(&self, thread_id: Uuid) -> CoreResult<Vec<Attachment>>;
 
     async fn search_fts(&self, query: &str, limit: usize) -> CoreResult<Vec<SearchHit>>;
+    async fn thread_run_counts(&self) -> CoreResult<ThreadRunCounts>;
     async fn db_stats(&self) -> CoreResult<DbStats>;
 }

@@ -58,6 +58,7 @@ function setupDom() {
     ['#limit-alert', makeEl('div', { id: 'limit-alert' })],
     ['#btn-model', makeEl('button', { id: 'btn-model' })],
     ['#toasts', makeEl()],
+    ['#stat-pill', makeEl('button', { id: 'stat-pill' })],
   ]);
   globalThis.document = {
     activeElement: null,
@@ -79,7 +80,7 @@ function makeMonitor(apiFn, openModalFn) {
     behavior: 'steer',
     compose: { sel: { provider: 'codex', model: 'gpt-5' } },
     meta: null,
-    dbStats: null,
+    dbCounts: null,
     usage: { days: 7, metric: 'cost', tab: 'model', hidden: new Set(), cache: new Map(), errors: new Map(), pending: new Map(), refreshing: new Set(), onchange: null },
     limits: { data: null, error: '', pending: null, refreshing: false, redeeming: false, fetchedAt: 0, onchange: null },
   };
@@ -130,6 +131,19 @@ test('loadUsage updates cache and renders usage pill', async () => {
   assert.equal(state.usage.cache.has(7), true);
   assert.match(els.get('#usage-pill').textContent, /1\.25/);
   assert.match(els.get('#usage-pill').textContent, /7日/);
+});
+
+test('the status pill reads the thread and run counts without the full DB statistics', async () => {
+  const els = setupDom();
+  const calls = [];
+  const { state, monitor } = makeMonitor(async (path) => {
+    calls.push(path);
+    return { threads_count: 12, runs_count: 34 };
+  });
+  state.wsOk = true;
+  await monitor.loadThreadRunCounts();
+  assert.deepEqual(calls, ['/api/stats/counts']);
+  assert.deepEqual(els.get('#stat-pill').children.map((part) => part.textContent), ['12 スレッド', '34 runs']);
 });
 
 test('usage view separates Gemini T3 run counts from unavailable costs and tokens', async () => {
