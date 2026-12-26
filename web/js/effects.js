@@ -95,7 +95,8 @@ export function createEffects({ store }) {
   let pickedModel = false; // the user chose the composer's model, not just the automatic default
   let pickedEffort = null;
   let retryProvidersOnReconnect = false;
-  const waitingModelPanels = new Set(); // open pickers that still lack the catalog
+  const waitingModelPanels = new Set(); // open pickers and lists that still lack the catalog
+  const refreshWithModels = (panel) => { if (S.providersPending) waitingModelPanels.add(panel); };
   const markPendingChanged = (change) => { if (pendingSyncChanges && change) pendingSyncChanges.push(change); };
 
   const threadById = (id) => S.threads.find((t) => t.id === id) || (S.detail?.thread?.id === id ? S.detail.thread : null)
@@ -321,7 +322,7 @@ export function createEffects({ store }) {
         (next || search).focus({ preventScroll: true });
       }
     }
-    if (S.providersPending) waitingModelPanels.add({ el, refresh });
+    refreshWithModels({ el, refresh });
     return { el, search, get: () => ({ ...sel }) };
   }
 
@@ -972,6 +973,7 @@ export function createEffects({ store }) {
     statusLabel,
     defaultSelection,
     modelPanel,
+    refreshWithModels,
     segmented,
     field,
     openModal,

@@ -59,6 +59,7 @@ function makeDocument() {
 
     constructor(tag) { super(); this.tagName = tag.toUpperCase(); }
     get ownerDocument() { return doc; }
+    get parentElement() { return this.parentNode ?? null; }
     get textContent() { return this.#text + this.children.map((child) => child.textContent).join(''); }
     set textContent(value) {
       if (doc.activeElement !== this && this.contains(doc.activeElement)) doc.activeElement = doc.body;
@@ -170,6 +171,7 @@ function harness(t, { hash = '#/t/' + firstId, metaStatus = 200, providers = [] 
         { id: 'p1', title: 'First project', workspace_root: '/workspace/first', default_model: savedDefault },
         { id: 'p2', title: 'Second project', workspace_root: '/workspace/second', default_model: secondDefault },
       ]);
+      if (path === '/api/stats/orch') return json([]);
       if (path === '/api/threads' && options.method === 'POST') {
         const { project_id, title, model_selection } = JSON.parse(options.body);
         created = { ...firstThread, id: createdId, project_id, title, model_selection };
@@ -384,6 +386,17 @@ test('late models reach an open dialog and the /model suggestions', async (t) =>
   await setImmediate();
   assert.ok(doc.querySelector('dialog').querySelectorAll('.mp-name').some((node) => node.textContent === 'Catalog default'));
   assert.equal(doc.querySelector('#cmd-palette').hidden, false);
+});
+
+test('late models reach a database tab opened while they were loading', async (t) => {
+  const { doc, effects, provider, json } = harness(t);
+  await effects.boot();
+  doc.querySelector('#stat-pill').onclick({ target: { closest: () => ({ dataset: { utab: 'system' } }) } });
+  await setImmediate();
+  assert.equal(doc.querySelector('dialog').querySelectorAll('.prov-card').length, 0);
+  provider.resolve(json(catalog));
+  await setImmediate();
+  assert.deepEqual(doc.querySelector('dialog').querySelectorAll('.prov-card').map((node) => node.querySelector('b').textContent), ['Codex']);
 });
 
 test('existing threads can send while providers are pending', async (t) => {
