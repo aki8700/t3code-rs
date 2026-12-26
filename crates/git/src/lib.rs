@@ -22,6 +22,10 @@ use uuid::Uuid;
 
 const PATCH_LIMIT: usize = 200 * 1024;
 const MAX_TOTAL_PATCH_BYTES: usize = 2 * 1024 * 1024;
+/// Keeps the arguments of one `git diff` far below the system limit.
+const EDITED_FILES_PER_DIFF: usize = 200;
+/// Enough for the total patch budget even when files are cut at `PATCH_LIMIT`.
+const EDITED_FILES_OUTPUT_LIMIT: usize = 2 * MAX_TOTAL_PATCH_BYTES;
 const PATCH_TRUNCATED_MARKER: &str = "\n... [truncated]";
 const BUDGET_TRUNCATED_MARKER: &str = "[truncated: total diff patch budget exceeded]";
 const SNAPSHOT_RETENTION_DAYS: i64 = 14;
