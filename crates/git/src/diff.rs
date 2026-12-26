@@ -29,6 +29,10 @@ impl GitManager {
         let status = checked_output(status, false).await?;
         let entries = status_entries(&status)?;
         let base = diff_base(&root, &entries).await?;
+        let mut edits = match base.as_deref() {
+            Some(base) => edited_files(&root, &filters, base, &entries, ignore_whitespace).await?,
+            None => EditedFiles::default(),
+        };
 
         let mut remaining_patch_bytes = max_total_patch_bytes;
         let mut files = Vec::with_capacity(entries.len());
@@ -43,21 +47,38 @@ impl GitManager {
                 untracked: entry.status == b"??",
                 ignore_whitespace,
             };
+            let lines = edits.lines.get(entry.path).copied();
             let (additions, deletions, patch) =
                 if remaining_patch_bytes < PATCH_TRUNCATED_MARKER.len() {
-                    let numstat_raw = diff.output("--numstat").await?;
-                    if numstat_raw.is_empty() && ignore_whitespace && !diff.untracked {
+                    let lines = match lines {
+                        Some(lines) => lines,
+                        None => {
+                            let raw = diff.output("--numstat").await?;
+                            (!raw.is_empty()).then(|| numstat(&raw)).transpose()?
+                        }
+                    };
+                    if lines.is_none() && ignore_whitespace && !diff.untracked {
                         continue;
                     }
-                    let (additions, deletions) = numstat(&numstat_raw)?;
+                    let (additions, deletions) = lines.unwrap_or_default();
                     (additions, deletions, BUDGET_TRUNCATED_MARKER.to_owned())
                 } else {
                     let file_limit = PATCH_LIMIT.min(remaining_patch_bytes);
-                    let (raw_patch, truncated) = diff.bounded_output("--patch", file_limit).await?;
+                    let (raw_patch, truncated) = match edits.patches.remove(entry.path) {
+                        Some(mut patch) => {
+                            let truncated = patch.len() > file_limit;
+                            patch.truncate(file_limit);
+                            (patch, truncated)
+                        }
+                        None => diff.bounded_output("--patch", file_limit).await?,
+                    };
                     if raw_patch.is_empty() && ignore_whitespace && !diff.untracked {
                         continue;
                     }
-                    let (additions, deletions) = numstat(&diff.output("--numstat").await?)?;
+                    let (additions, deletions) = match lines {
+                        Some(lines) => lines.unwrap_or_default(),
+                        None => numstat(&diff.output("--numstat").await?)?,
+                    };
                     let patch = format_patch(&raw_patch, file_limit, truncated);
                     let consumed = if truncated { file_limit } else { patch.len() };
                     remaining_patch_bytes = remaining_patch_bytes.saturating_sub(consumed);
@@ -271,7 +292,7 @@ impl GitManager {
         }
         numstat_cmd.args(diff_args).arg("--");
         let numstat_raw = checked_output(numstat_cmd, false).await?;
-        let stats = parse_numstat_map(&numstat_raw)?;
+        let stats: HashMap<_, _> = numstat_entries(&numstat_raw)?.into_iter().collect();
 
         let mut remaining_patch_bytes = max_total_patch_bytes;
         let mut files = Vec::with_capacity(entries.len());
@@ -443,6 +464,118 @@ impl FileDiff<'_> {
     }
 }
 
+/// Diffs of plain edits to tracked files, read together instead of two Git processes per file.
+/// A file that is missing here is read on its own.
+#[derive(Default)]
+pub(super) struct EditedFiles {
+    /// `None` means that Git reports no difference.
+    pub(super) lines: HashMap<Vec<u8>, Option<LineCounts>>,
+    /// At most one byte more than `PATCH_LIMIT`, so that truncation stays visible.
+    pub(super) patches: HashMap<Vec<u8>, Vec<u8>>,
+}
+
+pub(super) async fn edited_files(
+    root: &Path,
+    filters: &[String],
+    base: &str,
+    entries: &[StatusEntry<'_>],
+    ignore_whitespace: bool,
+) -> CoreResult<EditedFiles> {
+    // Any other change can pair up as a rename when it is compared together with its neighbours,
+    // and a submodule (a directory) can print its log instead of a patch.
+    let paths: Vec<&[u8]> = entries
+        .iter()
+        .filter(|entry| matches!(entry.status, b" M" | b"M " | b"MM"))
+        .map(|entry| entry.path)
+        .filter(|path| !root.join(git_path(path)).is_dir())
+        .collect();
+    let mut edits = EditedFiles::default();
+    let mut patch_bytes = 0;
+    for paths in paths.chunks(EDITED_FILES_PER_DIFF) {
+        let mut command = git_with_filters(root, filters);
+        command.args([
+            "--literal-pathspecs",
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+        ]);
+        if patch_bytes < MAX_TOTAL_PATCH_BYTES {
+            command.arg("--patch");
+        }
+        if ignore_whitespace {
+            command.arg("-w");
+        }
+        command
+            .arg(base)
+            .arg("--")
+            .args(paths.iter().map(|path| git_path(path)));
+        let (output, truncated) =
+            checked_output_bounded(command, false, EDITED_FILES_OUTPUT_LIMIT).await?;
+
+        // An empty field ends the line counts; the patches follow in the same order.
+        let end = output.windows(2).position(|pair| pair == b"\0\0");
+        if end.is_none() && truncated {
+            continue;
+        }
+        let (counts, patches) = output.split_at(end.map_or(output.len(), |end| end + 1));
+        let counts = numstat_entries(counts)?;
+        let sections = patch_sections(patches.strip_prefix(b"\0").unwrap_or(patches));
+        edits
+            .lines
+            .extend(paths.iter().map(|path| (path.to_vec(), None)));
+        edits.lines.extend(
+            counts
+                .iter()
+                .map(|(path, lines)| (path.clone(), Some(*lines))),
+        );
+        if !truncated && sections.len() == counts.len() {
+            edits
+                .patches
+                .extend(paths.iter().map(|path| (path.to_vec(), Vec::new())));
+        } else if !truncated {
+            continue;
+        }
+        let last = sections.len().saturating_sub(1);
+        for (index, ((path, _), section)) in counts.iter().zip(sections).enumerate() {
+            // A cut output cannot be counted, so each patch must name its file, and only a
+            // file over the limit may be incomplete.
+            let named = section
+                .split(|byte| *byte == b'\n')
+                .next()
+                .is_some_and(|header| header.ends_with(path));
+            if truncated && (!named || (index == last && section.len() <= PATCH_LIMIT)) {
+                break;
+            }
+            let section = &section[..section.len().min(PATCH_LIMIT + 1)];
+            patch_bytes += section.len();
+            edits.patches.insert(path.clone(), section.to_vec());
+        }
+    }
+    Ok(edits)
+}
+
+/// Every line inside a patch starts with a marker, so only a header starts with `diff --git `.
+fn patch_sections(patches: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in patches.split_inclusive(|byte| *byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    let ends = starts.iter().skip(1).copied().chain([patches.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| &patches[start..end])
+        .collect()
+}
+
 struct BranchDiffEntry {
     status: String,
     path: Vec<u8>,
@@ -486,9 +619,11 @@ fn parse_name_status(bytes: &[u8]) -> CoreResult<Vec<BranchDiffEntry>> {
     Ok(entries)
 }
 
-fn parse_numstat_map(bytes: &[u8]) -> CoreResult<HashMap<Vec<u8>, (usize, usize)>> {
+type LineCounts = (usize, usize);
+
+fn numstat_entries(bytes: &[u8]) -> CoreResult<Vec<(Vec<u8>, LineCounts)>> {
     let mut fields = nul_fields(bytes);
-    let mut stats = HashMap::new();
+    let mut stats = Vec::new();
     while let Some(entry) = fields.next() {
         if entry.is_empty() {
             continue;
@@ -512,7 +647,7 @@ fn parse_numstat_map(bytes: &[u8]) -> CoreResult<HashMap<Vec<u8>, (usize, usize)
         } else {
             path.to_vec()
         };
-        stats.insert(key, (additions, deletions));
+        stats.push((key, (additions, deletions)));
     }
     Ok(stats)
 }

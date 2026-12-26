@@ -646,3 +646,207 @@ async fn remove_worktree_keeps_worktree_when_snapshot_fails() {
         "edited\n"
     );
 }
+
+/// Compares every tracked file with what Git reports for that path alone.
+async fn assert_matches_single_path_diffs(repo: &Path, ignore_whitespace: bool) {
+    let summary = GitManager::diff_summary(repo, ignore_whitespace)
+        .await
+        .unwrap();
+    let status = git_output(repo, &["status", "--porcelain=v1", "-z", "--no-renames"])
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for entry in status_entries(&status).unwrap() {
+        let single = async |format: &str| {
+            let mut command = git(repo);
+            command.args(["--literal-pathspecs", "diff", format, "-z", "--no-color"]);
+            if ignore_whitespace {
+                command.arg("-w");
+            }
+            command.args(["HEAD", "--"]).arg(git_path(entry.path));
+            checked_output(command, false).await.unwrap()
+        };
+        let patch = single("--patch").await;
+        if !(patch.is_empty() && ignore_whitespace) {
+            expected.push((
+                String::from_utf8_lossy(entry.path).into_owned(),
+                numstat(&single("--numstat").await).unwrap(),
+                String::from_utf8_lossy(&patch).into_owned(),
+            ));
+        }
+    }
+    let actual: Vec<_> = summary
+        .files
+        .into_iter()
+        .map(|file| (file.path, (file.additions, file.deletions), file.patch))
+        .collect();
+    assert_eq!(actual, expected, "ignore_whitespace: {ignore_whitespace}");
+}
+
+async fn edited_in(repo: &Path) -> diff::EditedFiles {
+    let status = git_output(repo, &["status", "--porcelain=v1", "-z"])
+        .await
+        .unwrap();
+    let entries = status_entries(&status).unwrap();
+    diff::edited_files(repo, &[], "HEAD", &entries, false)
+        .await
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn edited_files_read_together_match_single_path_diffs() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fixture = TempRepo::new().await;
+    let repo = &fixture.repo;
+    let names = [
+        "a.txt",
+        "has space.txt",
+        "日本語.txt",
+        "quote\"tab\t.txt",
+        "line\nbreak.txt",
+    ];
+    for name in names {
+        fixture.write(name, "one\ntwo\n");
+    }
+    fixture.write("both.txt", "one\n");
+    fixture.write("reverted.txt", "one\n");
+    fixture.write("space only.txt", "a b\n");
+    fixture.write("header.txt", "diff --git a/x b/x\n");
+    fixture.write("mode.sh", "echo\n");
+    fixture.write("type.txt", "text\n");
+    fixture.write("moved.txt", &"same line\n".repeat(20));
+    fs::write(repo.join("binary"), b"\0\x01").unwrap();
+    fixture.commit().await;
+
+    for name in names {
+        fixture.write(name, "one\nchanged\nthree");
+    }
+    fixture.write("both.txt", "staged\n");
+    fixture.write("reverted.txt", "staged\n");
+    // Staged as an addition, but the worktree content matches the file deleted below.
+    fixture.write("added.txt", "other\n");
+    git_output(repo, &["add", "both.txt", "reverted.txt", "added.txt"])
+        .await
+        .unwrap();
+    fixture.write("added.txt", &"same line\n".repeat(20));
+    fs::remove_file(repo.join("moved.txt")).unwrap();
+    fixture.write("both.txt", "staged\nworktree\n");
+    fixture.write("reverted.txt", "one\n");
+    fixture.write("space only.txt", "a    b\n");
+    fixture.write("header.txt", "diff --git a/y b/y\ndiff --git a/z b/z\n");
+    fs::set_permissions(repo.join("mode.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(repo.join("type.txt")).unwrap();
+    symlink("a.txt", repo.join("type.txt")).unwrap();
+    fs::write(repo.join("binary"), b"\0\x02").unwrap();
+
+    for config in [
+        ("diff.context", "3"),
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("core.quotePath", "false"),
+        ("diff.renames", "copies"),
+    ] {
+        git_output(repo, &["config", config.0, config.1])
+            .await
+            .unwrap();
+        for ignore_whitespace in [false, true] {
+            assert_matches_single_path_diffs(repo, ignore_whitespace).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn edited_files_need_no_git_process_of_their_own() {
+    let fixture = TempRepo::new().await;
+    let count = EDITED_FILES_PER_DIFF + 5;
+    for index in 0..count {
+        fixture.write(&format!("{index:03}.txt"), "before\n");
+    }
+    fixture.commit().await;
+    for index in 0..count {
+        fixture.write(&format!("{index:03}.txt"), "after\n");
+    }
+
+    let edits = edited_in(&fixture.repo).await;
+    assert_eq!(edits.lines.len(), count);
+    assert_eq!(edits.patches.len(), count);
+    assert_matches_single_path_diffs(&fixture.repo, false).await;
+}
+
+#[tokio::test]
+async fn edited_files_keep_the_limits_when_the_output_is_cut() {
+    let fixture = TempRepo::new().await;
+    let names: Vec<_> = (0..14).map(|index| format!("{index:02}.txt")).collect();
+    for name in &names {
+        fixture.write(name, "before\n");
+    }
+    fixture.commit().await;
+    // The first file alone is longer than everything that is read at once.
+    fixture.write(
+        &names[0],
+        &"長い行\n".repeat(EDITED_FILES_OUTPUT_LIMIT / 10),
+    );
+    for name in &names[1..13] {
+        fixture.write(name, &"長い行\n".repeat(PATCH_LIMIT / 10));
+    }
+    fixture.write(&names[13], "after\n");
+
+    let edits = edited_in(&fixture.repo).await;
+    assert_eq!(edits.lines.len(), names.len());
+    assert_eq!(edits.patches.len(), 1);
+    assert_eq!(edits.patches[names[0].as_bytes()].len(), PATCH_LIMIT + 1);
+
+    let files = GitManager::diff_summary(&fixture.repo, false)
+        .await
+        .unwrap()
+        .files;
+    for file in &files[..10] {
+        assert!(
+            file.patch.ends_with(PATCH_TRUNCATED_MARKER),
+            "{}",
+            file.path
+        );
+        assert!(!file.patch.contains('\u{fffd}'), "{}", file.path);
+        assert!(file.patch.len() <= PATCH_LIMIT);
+    }
+    let last = files.last().unwrap();
+    assert_eq!(last.patch, BUDGET_TRUNCATED_MARKER);
+    assert_eq!((last.additions, last.deletions), (1, 1));
+}
+
+#[tokio::test]
+async fn a_changed_submodule_is_left_to_its_own_diff() {
+    let fixture = TempRepo::new().await;
+    let repo = &fixture.repo;
+    let inner = repo.join("sub");
+    fs::create_dir(&inner).unwrap();
+    git_output(&inner, &["init", "-q"]).await.unwrap();
+    let commit = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "inner",
+    ];
+    git_output(&inner, &commit).await.unwrap();
+    fixture.write("a.txt", "one\n");
+    fixture.write("z.txt", "one\n");
+    fixture.commit().await;
+    git_output(&inner, &commit).await.unwrap();
+    fixture.write("a.txt", "two\n");
+    fixture.write("z.txt", "two\n");
+    git_output(repo, &["config", "diff.submodule", "log"])
+        .await
+        .unwrap();
+
+    assert_eq!(edited_in(repo).await.patches.len(), 2);
+    assert_matches_single_path_diffs(repo, false).await;
+}
