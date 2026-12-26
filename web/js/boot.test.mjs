@@ -135,7 +135,15 @@ function harness(t, { hash = '#/t/' + firstId, metaStatus = 200, providers = [] 
   const sockets = [];
   let created;
   let providerCalls = 0;
-  const json = (data, status = 200) => Response.json(data, { status });
+  // Settles in microtasks, so one setImmediate() drains every request that is still loading.
+  const json = (data, status = 200) => {
+    const text = JSON.stringify(data);
+    return {
+      ok: status < 400, status, headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => JSON.parse(text), text: async () => text,
+    };
+  };
+  t.after(() => setImmediate()); // Runs before the globals below are restored.
   const mocks = {
     document: doc, window: win, location: loc, matchMedia: win.matchMedia,
     customElements: { define() {} }, HTMLElement: class {},
