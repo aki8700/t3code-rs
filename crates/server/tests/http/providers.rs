@@ -1220,6 +1220,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":%s,"cached_input_toke
 #[tokio::test]
 async fn gemini_app_workers_queue_and_report_full_thread_answers() {
     use std::os::unix::fs::PermissionsExt;
+    t3_server::gemini_app::WAIT_DIVISOR.store(25, std::sync::atomic::Ordering::Relaxed);
     let tmp = TempDir::new();
     let cua = tmp.0.join("fixture-cua.py");
     std::fs::write(&cua, include_bytes!("../fixtures/gemini_cua.py")).unwrap();

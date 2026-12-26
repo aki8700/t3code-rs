@@ -829,3 +829,115 @@ async fn usage_singleflight_releases_waiters_on_scan_error_and_cancellation() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(recovered.window.days, 7);
 }
+
+#[tokio::test]
+async fn usage_route_buckets_both_sides_of_jst_midnight() {
+    use chrono::FixedOffset;
+    let home = Fixture::new();
+    let mut state = ServerState::new(
+        ServerConfig {
+            data_dir: home.0.join("server"),
+            auth: AuthConfig::LocalOnly,
+            ..Default::default()
+        },
+        "http://127.0.0.1:3774".into(),
+    )
+    .unwrap();
+    state.usage_home = Some(home.0.clone());
+    let store = state.store.clone();
+    let project = store
+        .create_project("fixture".into(), home.0.clone())
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    store
+        .create_thread(t3_core::Thread {
+            id,
+            project_id: project.id,
+            parent_thread_id: None,
+            relationship: None,
+            title: "fixture".into(),
+            model_selection: Default::default(),
+            runtime_mode: Default::default(),
+            interaction_mode: Default::default(),
+            status: Default::default(),
+            worktree_path: None,
+            branch: None,
+            provider_session_id: None,
+            archived: false,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let offset = FixedOffset::east_opt(9 * 3600).unwrap();
+    let today_jst = Utc::now().with_timezone(&offset).date_naive();
+    let midnight = (today_jst - Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(offset)
+        .unwrap()
+        .to_utc();
+    for (ordinal, at, tokens, model) in [
+        (1, midnight - Duration::seconds(1), 11, "fixture"),
+        (2, midnight, 22, "fixture"),
+        (3, midnight, 0, "zero-token-model"),
+        (4, midnight, 1, "<synthetic>"),
+    ] {
+        store
+            .create_run(Run {
+                id: Uuid::new_v4(),
+                thread_id: id,
+                ordinal,
+                provider: ProviderId::Mock,
+                model: model.into(),
+                effort: None,
+                status: RunStatus::Completed,
+                prompt: String::new(),
+                provider_session_id: None,
+                input_tokens: Some(tokens),
+                output_tokens: Some(0),
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                reasoning_tokens: None,
+                duration_ms: Some(1),
+                error_message: None,
+                started_at: at,
+                completed_at: Some(at),
+            })
+            .await
+            .unwrap();
+    }
+    let response = crate::router(state)
+        .oneshot(
+            Request::get("/api/usage?days=7&tz_offset_mins=540")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let report: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let buckets = report["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 7);
+    assert_eq!(buckets[4]["by_provider"]["mock"]["total_tokens"], 11);
+    assert_eq!(buckets[5]["by_provider"]["mock"]["total_tokens"], 23);
+    assert_eq!(buckets[6]["key"], today_jst.to_string());
+    assert!(
+        report["window"]["since"]
+            .as_str()
+            .unwrap()
+            .ends_with("T15:00:00Z")
+    );
+    let models = report["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["provider"] == "mock")
+        .map(|row| row["model"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(models, vec!["fixture"]);
+}

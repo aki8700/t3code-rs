@@ -436,9 +436,6 @@ async fn switch_to_conversation(
 }
 
 fn task_poll_interval() -> Duration {
-    if cfg!(test) {
-        return Duration::from_millis(50);
-    }
     std::env::var("T3_GEMINI_POLL_MS")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
@@ -448,11 +445,7 @@ fn task_poll_interval() -> Duration {
 }
 
 async fn ensure_task_mode(desktop: &Desktop<'_>) -> CoreResult<()> {
-    let (attempts, interval) = if cfg!(test) {
-        (3, Duration::from_millis(20))
-    } else {
-        (12, Duration::from_millis(250))
-    };
+    let attempts = if cfg!(test) { 3 } else { 12 };
     let mut assign_idx = None;
     for attempt in 0..attempts {
         let state = desktop.snapshot().await?;
@@ -468,7 +461,7 @@ async fn ensure_task_mode(desktop: &Desktop<'_>) -> CoreResult<()> {
             break;
         }
         if attempt + 1 < attempts {
-            sleep(interval).await;
+            sleep(Duration::from_millis(250)).await;
         }
     }
     let assign_idx =
