@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 use t3_core::{
@@ -30,14 +30,20 @@ use t3_store::SqliteStore;
 use tokio::{
     process::Command,
     sync::Mutex,
-    time::{Instant, sleep, timeout},
+    time::{Instant, timeout},
 };
 use uuid::Uuid;
 
 const APP: &str = "com.google.GeminiMacOS";
+/// Shortens the waits for the app to redraw. Tests drive a fake app that redraws at once.
+pub static WAIT_DIVISOR: AtomicU32 = AtomicU32::new(if cfg!(test) { 25 } else { 1 });
 static SESSION: Mutex<()> = Mutex::const_new(());
 /// The last prompt this process typed, so a draft it left behind can be cleared.
 static LAST_TYPED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+async fn sleep(wait: Duration) {
+    tokio::time::sleep(wait / WAIT_DIVISOR.load(Ordering::Relaxed)).await;
+}
 
 pub(super) struct DesktopLock {
     _in_process: tokio::sync::MutexGuard<'static, ()>,
@@ -1428,6 +1434,7 @@ async fn wait_for_answer(
 ) -> CoreResult<String> {
     let mut stable = StableAnswer::default();
     let mut retries = 0;
+    let started = Instant::now();
     loop {
         let snapshot = desktop.snapshot_query(None).await?;
         let controls = nodes(&snapshot);
@@ -1454,7 +1461,7 @@ async fn wait_for_answer(
             if let Some(done) = stable.observe(
                 response,
                 button(&nodes(&stop), "stop_button").is_some(),
-                Instant::now(),
+                started + started.elapsed() * WAIT_DIVISOR.load(Ordering::Relaxed),
             ) {
                 return Ok(done);
             }
