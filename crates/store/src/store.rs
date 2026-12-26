@@ -83,8 +83,26 @@ impl Store for SqliteStore {
     async fn delete_project(&self, id: Uuid) -> CoreResult<()> {
         self.with_writer(move |connection| {
             immediate_tx(connection, |transaction| {
+                let key = id.to_string();
+                let has_threads = transaction
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM threads WHERE project_id = ?1)",
+                        [&key],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(storage_error)?;
+                if has_threads {
+                    transaction
+                        .execute(
+                            "DELETE FROM fts_entries WHERE thread_id IN (
+                                SELECT id FROM threads WHERE project_id = ?1
+                            )",
+                            [&key],
+                        )
+                        .map_err(storage_error)?;
+                }
                 require_change(
-                    transaction.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()]),
+                    transaction.execute("DELETE FROM projects WHERE id = ?1", [&key]),
                     "project",
                     id,
                 )?;
@@ -482,6 +500,24 @@ impl Store for SqliteStore {
                     search_row,
                 )
             }
+        })
+        .await
+    }
+
+    async fn thread_run_counts(&self) -> CoreResult<ThreadRunCounts> {
+        self.with_reader(|connection| {
+            connection
+                .query_row(
+                    "SELECT (SELECT count(*) FROM threads), (SELECT count(*) FROM runs)",
+                    [],
+                    |row| {
+                        Ok(ThreadRunCounts {
+                            threads_count: row.get(0)?,
+                            runs_count: row.get(1)?,
+                        })
+                    },
+                )
+                .map_err(storage_error)
         })
         .await
     }

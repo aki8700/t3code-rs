@@ -153,7 +153,10 @@ CREATE TABLE IF NOT EXISTS fts_item_rows (
     thread_id TEXT NOT NULL,
     fts_rowid INTEGER NOT NULL UNIQUE
 );
-CREATE TRIGGER IF NOT EXISTS threads_delete_fts AFTER DELETE ON threads BEGIN
+DROP TRIGGER IF EXISTS threads_delete_fts;
+-- Project deletion clears FTS in bulk. During the cascade the parent is already gone.
+CREATE TRIGGER IF NOT EXISTS standalone_thread_delete_fts AFTER DELETE ON threads
+WHEN EXISTS (SELECT 1 FROM projects WHERE id = old.project_id) BEGIN
     DELETE FROM fts_entries WHERE thread_id = old.id;
 END;
 CREATE INDEX IF NOT EXISTS fts_item_rows_thread ON fts_item_rows(thread_id);

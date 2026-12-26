@@ -48,6 +48,7 @@ All `/api/*` and `/ws` endpoints pass through the configured `AuthLayer`. The he
 - `GET /api/attachments/:id` -> raw file bytes with `Content-Type`
 - `GET /api/search?q=<query>&limit=30` -> `Vec<SearchHit>` (SQLite FTS5 trigram)
 - `GET /api/stats/orch` -> `Vec<OrchModelStat>`
+- `GET /api/stats/counts` -> `ThreadRunCounts`
 - `GET /api/stats/db` -> `DbStats`
 - `POST /mcp` -> Streamable HTTP JSON-RPC 2.0 MCP endpoint (requires valid auth or internal ephemeral run token)
 - `GET /ws` -> WebSocket streaming `WsServerMessage` and accepting `WsClientMessage`

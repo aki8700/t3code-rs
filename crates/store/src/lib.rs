@@ -26,7 +26,7 @@ use serde_json::Value;
 use t3_core::{
     Attachment, ContextHandoff, CoreError, CoreResult, DbStats, FinishRunOutcome, InteractionMode,
     ModelSelection, NewTurnItem, Project, ProviderId, Run, RunStatus, RuntimeMode, SearchHit,
-    StorageConfig, Store, Thread, ThreadStatus, TurnItem,
+    StorageConfig, Store, Thread, ThreadRunCounts, ThreadStatus, TurnItem,
 };
 use uuid::Uuid;
 

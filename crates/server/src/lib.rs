@@ -233,7 +233,6 @@ fn prewarm_caches(state: ServerState) {
         let limits = state
             .limits_cache
             .fetch_swr(&state.config, state.usage_home.clone(), false);
-        let stats = state.store.db_stats();
         let (store, routines, home) = (
             state.store.clone(),
             state.routines.clone(),
@@ -244,7 +243,7 @@ fn prewarm_caches(state: ServerState) {
             .get(routes::ROUTINES_TTL, false, move || {
                 routes::routines_report(store.clone(), routines.clone(), home.clone())
             });
-        let (_, _, _, _) = tokio::join!(health, limits, stats, routine_report);
+        let (_, _, _) = tokio::join!(health, limits, routine_report);
     });
 }
 
