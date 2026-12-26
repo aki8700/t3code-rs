@@ -11,6 +11,7 @@ impl RunCoordinator {
         if thread.archived {
             return Err(CoreError::InvalidArgument("thread is archived".into()));
         }
+        let thread_modes = (thread.runtime_mode, thread.interaction_mode);
         if let Some((runtime, interaction)) = queued.input.mode_ceiling {
             thread.runtime_mode = thread.runtime_mode.min(runtime);
             if interaction == InteractionMode::Plan {
@@ -215,7 +216,9 @@ impl RunCoordinator {
             harness_kind,
             is_swarm,
             // Whoever delegated a child waits for its run to end, so it closes at the answer.
+            // A capped run also closes, so the next message gets the thread's own permissions.
             keep_open_for_followups: !queued.input.notify_parent
+                && queued.input.mode_ceiling.is_none()
                 && thread.relationship.as_deref() != Some("swarm-worker"),
         };
         let run = store
@@ -255,6 +258,7 @@ impl RunCoordinator {
                 wake_depth: queued.input.wake_depth,
                 runtime_mode: thread.runtime_mode,
                 interaction_mode: thread.interaction_mode,
+                thread_modes,
                 compacting: compacting.clone(),
                 pending: HashMap::new(),
             },
