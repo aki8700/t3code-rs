@@ -810,6 +810,264 @@ async fn oversized_json_structure_uses_a_bounded_utf8_preview() {
 }
 
 #[tokio::test]
+async fn project_delete_clears_fts_before_cascading_threads() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let project = store
+        .create_project("Workspace".into(), "/work/project".into())
+        .await
+        .unwrap();
+    for title in ["First thread", "Second thread"] {
+        store
+            .create_thread(thread(project.id, title))
+            .await
+            .unwrap();
+    }
+    store
+        .with_writer(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER check_project_fts BEFORE DELETE ON projects
+                     WHEN EXISTS (
+                         SELECT 1 FROM fts_entries
+                         WHERE thread_id IN (SELECT id FROM threads WHERE project_id = old.id)
+                     ) BEGIN
+                         SELECT RAISE(ABORT, 'project FTS rows still present before cascade');
+                     END;
+                     CREATE TEMP TRIGGER check_cascaded_thread_parent AFTER DELETE ON threads
+                     WHEN EXISTS (SELECT 1 FROM projects WHERE id = old.project_id) BEGIN
+                         SELECT RAISE(ABORT, 'parent still present during cascade');
+                     END;",
+                )
+                .map_err(storage_error)
+        })
+        .await
+        .unwrap();
+
+    store.delete_project(project.id).await.unwrap();
+
+    // The fallback must only scan FTS when the parent is still present.
+    store
+        .with_reader(|connection| {
+            let triggers = query_all(
+                connection,
+                "SELECT sql FROM sqlite_schema
+                 WHERE type = 'trigger' AND tbl_name = 'threads' AND sql LIKE '%FROM fts_entries%'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?;
+            assert_eq!(triggers.len(), 1);
+            assert!(
+                triggers[0]
+                    .contains("WHEN EXISTS (SELECT 1 FROM projects WHERE id = old.project_id)")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn project_delete_removes_unmapped_fts_rows_and_preserves_other_results() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let removed = store
+        .create_project("Removed".into(), "/work/removed".into())
+        .await
+        .unwrap();
+    let removed_thread = store
+        .create_thread(thread(removed.id, "Removed thread"))
+        .await
+        .unwrap();
+    let removed_run = store
+        .create_run(run(removed_thread.id, 1, ProviderId::Mock))
+        .await
+        .unwrap();
+    store
+        .append_turn_item(item(&removed_run, json!({"text": "Removed item"})))
+        .await
+        .unwrap();
+    let kept = seed(&store, "残存スレッド").await;
+    let kept_item = store
+        .append_turn_item(item(&kept, json!({"text": "残存する本文"})))
+        .await
+        .unwrap();
+    store
+        .with_writer(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO fts_entries (thread_id, item_id, body) VALUES (?1, ?2, ?3)",
+                    params![
+                        removed_thread.id.to_string(),
+                        Uuid::new_v4().to_string(),
+                        "Unmapped text"
+                    ],
+                )
+                .map_err(storage_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.search_fts("Unmapped text", 10).await.unwrap().len(),
+        1
+    );
+    let kept_results = store.search_fts("残存", 10).await.unwrap();
+    assert_eq!(kept_results.len(), 2);
+    assert!(
+        kept_results
+            .iter()
+            .any(|hit| hit.item_id == Some(kept_item.id))
+    );
+
+    store.delete_project(removed.id).await.unwrap();
+
+    assert!(store.search_fts("Removed", 10).await.unwrap().is_empty());
+    assert!(
+        store
+            .search_fts("Unmapped text", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        serde_json::to_value(store.search_fts("残存", 10).await.unwrap()).unwrap(),
+        serde_json::to_value(&kept_results).unwrap()
+    );
+    store
+        .with_reader(move |connection| {
+            let remaining: usize = connection
+                .query_row(
+                    "SELECT count(*) FROM fts_entries WHERE thread_id = ?1",
+                    [removed_thread.id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            assert_eq!(remaining, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn standalone_thread_delete_cleans_fts() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let run = seed(&store, "Discarded thread").await;
+    store
+        .append_turn_item(item(&run, json!({"text": "Discarded item"})))
+        .await
+        .unwrap();
+    assert_eq!(store.search_fts("Discarded", 10).await.unwrap().len(), 2);
+
+    store.delete_thread(run.thread_id).await.unwrap();
+
+    assert!(store.search_fts("Discarded", 10).await.unwrap().is_empty());
+    store
+        .with_reader(move |connection| {
+            for table in ["fts_entries", "fts_item_rows"] {
+                let remaining: usize = connection
+                    .query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE thread_id = ?1"),
+                        [run.thread_id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                assert_eq!(remaining, 0, "{table}");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn opening_existing_database_replaces_legacy_fts_delete_trigger() {
+    let temp = TempDir::new();
+    let path = temp.0.join("state.sqlite");
+    let store = SqliteStore::open(&path, StorageConfig::default()).unwrap();
+    let run = seed(&store, "Legacy thread").await;
+    drop(store);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER standalone_thread_delete_fts;
+             CREATE TRIGGER threads_delete_fts AFTER DELETE ON threads BEGIN
+                 DELETE FROM fts_entries WHERE thread_id = old.id;
+             END;",
+        )
+        .unwrap();
+
+    let reopened = SqliteStore::open(&path, StorageConfig::default()).unwrap();
+
+    reopened.delete_thread(run.thread_id).await.unwrap();
+    reopened
+        .with_reader(move |connection| {
+            let legacy_trigger: bool = connection
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'threads_delete_fts')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            assert!(!legacy_trigger);
+            let remaining: usize = connection
+                .query_row(
+                    "SELECT count(*) FROM fts_entries WHERE thread_id = ?1",
+                    [run.thread_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            assert_eq!(remaining, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn project_delete_failure_rolls_back_fts_and_cascades() {
+    let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
+    let project = store
+        .create_project("Workspace".into(), "/work/project".into())
+        .await
+        .unwrap();
+    let thread = store
+        .create_thread(thread(project.id, "Rollback thread"))
+        .await
+        .unwrap();
+    let run = store
+        .create_run(run(thread.id, 1, ProviderId::Mock))
+        .await
+        .unwrap();
+    let item = store
+        .append_turn_item(item(&run, json!({"text": "Rollback item"})))
+        .await
+        .unwrap();
+    store
+        .with_writer(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_project_delete AFTER DELETE ON projects BEGIN
+                         SELECT RAISE(ABORT, 'forced project delete failure');
+                     END;",
+                )
+                .map_err(storage_error)
+        })
+        .await
+        .unwrap();
+
+    let error = store.delete_project(project.id).await.unwrap_err();
+
+    assert!(
+        matches!(error, CoreError::Storage(message) if message.contains("forced project delete failure"))
+    );
+    assert_eq!(store.get_project(project.id).await.unwrap().id, project.id);
+    assert_eq!(store.get_thread(thread.id).await.unwrap().id, thread.id);
+    let hits = store.search_fts("Rollback", 10).await.unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|hit| hit.item_id == Some(item.id)));
+}
+
+#[tokio::test]
 async fn japanese_fts_trigram_short_query_and_title_updates() {
     let store = SqliteStore::open_in_memory(StorageConfig::default()).unwrap();
     let run = seed(&store, "文字起こし会議").await;
