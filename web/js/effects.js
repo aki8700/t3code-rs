@@ -472,6 +472,7 @@ export function createEffects({ store }) {
     stashDraft();
     if (S.threadId) clearBlobCache();
     dispatch({ type: 'NAV_BOARD' });
+    cancelJump(); uiFence.invalidate('searchJump');
     diffPanel.clearOpenFiles();
     if (push) setHash('#/board');
     syncSubscriptions();
@@ -488,6 +489,7 @@ export function createEffects({ store }) {
     stashDraft();
     if (S.threadId) clearBlobCache();
     dispatch({ type: 'NAV_HOME' });
+    cancelJump(); uiFence.invalidate('searchJump');
     diffPanel.clearOpenFiles();
     if (projectId && projectById(projectId)) {
       dispatch({ type: 'SET_PROJECT', projectId });
@@ -507,11 +509,13 @@ export function createEffects({ store }) {
     if (!isCoarse()) ta().focus();
   }
 
-  async function openThread(id, { push = true, prefetched = null } = {}) {
+  async function openThread(id, { push = true, prefetched = null, fromSearch = false } = {}) {
     if (!id) return;
     uiFence.invalidate('navigation');
     closePopover(); closeDrawer(); hideCommandPalette();
     if (push) setHash(`#/t/${id}`);
+    cancelJump();
+    if (!fromSearch) uiFence.invalidate('searchJump');
     const switched = id !== S.threadId;
     if (switched) {
       // A newer thread retires every in-flight response for the old one.
@@ -575,34 +579,52 @@ export function createEffects({ store }) {
     }
   }
 
-  /** Prepends the previous page and keeps the reader's place. Resolves true when something was added. */
-  async function loadOlder(limit = PAGE_SIZE) {
+  let olderLoadSeq = 0;
+
+  function mergeOlderPage(cur, r) {
+    const first = cur.items[0].ordinal;
+    const seen = new Set(cur.items.map((x) => x.id));
+    const older = (r.items || []).filter((x) => x.ordinal < first && !seen.has(x.id)).sort((a, b) => a.ordinal - b.ordinal);
+    cur.items = [...older, ...cur.items];
+    cur.has_more = r.has_more === true && older.length > 0;
+    cur.attachments = mergeById(cur.attachments, r.attachments || []);
+    cur.runs = mergeRuns(cur.runs, r.runs);
+    if (cur.context && r.run_costs) cur.context.run_costs = { ...r.run_costs, ...(cur.context.run_costs || {}) };
+    return older.length > 0;
+  }
+
+  /** Prepends the previous page and keeps the reader's place. When `render` is false, caller renders once. */
+  async function loadOlder(limit = PAGE_SIZE, { render = true, supersede = false, isStale = null } = {}) {
     const d = S.detail;
-    if (!d?.has_more || S.loadingOlder === d.thread.id || !d.items.length) return false;
+    if (!d?.has_more || !d.items.length) return false;
     const id = d.thread.id;
+    if (!supersede && S.loadingOlder === id) return false;
+    const mySeq = ++olderLoadSeq;
     S.loadingOlder = id;
-    const btn = $('#load-older');
-    if (btn) { btn.disabled = true; btn.textContent = '読み込み中…'; }
+    syncLoadOlderButton();
     try {
       const r = await api(`/api/threads/${id}?before_ordinal=${d.items[0].ordinal}&limit=${limit}&compact=1`);
-      if (S.detail?.thread?.id !== id) return false;
-      const cur = S.detail;
-      const first = cur.items[0].ordinal;
-      const older = (r.items || []).filter((x) => x.ordinal < first).sort((a, b) => a.ordinal - b.ordinal);
-      cur.items = [...older, ...cur.items];
-      cur.has_more = r.has_more === true && older.length > 0;
-      cur.attachments = mergeById(cur.attachments, r.attachments || []);
-      cur.runs = mergeRuns(cur.runs, r.runs);
-      if (cur.context && r.run_costs) cur.context.run_costs = { ...r.run_costs, ...(cur.context.run_costs || {}) };
-      S.loadingOlder = null;
-      renderKeepingAnchor();
-      return older.length > 0;
+      if (mySeq !== olderLoadSeq || isStale?.() || S.detail?.thread?.id !== id) return false;
+      const added = mergeOlderPage(S.detail, r);
+      if (render) {
+        S.loadingOlder = null;
+        renderKeepingAnchor();
+      }
+      return added;
     } catch (e) {
+      if (mySeq !== olderLoadSeq || isStale?.()) return false;
       toast(`以前の履歴を読み込めません: ${e.message}`, 'err');
-      S.loadingOlder = null;
-      if (S.detail?.thread?.id === id) renderKeepingAnchor();
+      if (render) {
+        S.loadingOlder = null;
+        if (S.detail?.thread?.id === id) renderKeepingAnchor();
+      }
       return false;
-    } finally { if (S.loadingOlder === id) S.loadingOlder = null; }
+    } finally {
+      if (mySeq === olderLoadSeq && S.loadingOlder === id && (render || isStale?.())) {
+        S.loadingOlder = null;
+        if (S.detail?.thread?.id === id) syncLoadOlderButton();
+      }
+    }
   }
 
   function pruneOptimistic(d) {
@@ -878,11 +900,13 @@ export function createEffects({ store }) {
     appendItem,
     runGroup,
     renderTimeline,
+    syncLoadOlderButton,
     renderKeepingAnchor,
     optimisticEl,
     renderLive,
     tickTimer,
     jumpToItem,
+    cancelJump,
     renderApprovals,
     dropPending,
   } = timelineView;
@@ -1187,7 +1211,13 @@ export function createEffects({ store }) {
         options.forEach((o, k) => { o.el.classList.toggle('sel', k === i); o.el.setAttribute('aria-selected', String(k === i)); });
         if (scroll) options[i]?.el.scrollIntoView({ block: 'nearest' });
       };
-      const go = async (x) => { close(); await openThread(x.thread_id); if (x.item_id) await jumpToItem(x.item_id); };
+      const go = async (x) => {
+        const myJump = uiFence.next('searchJump');
+        close();
+        await openThread(x.thread_id, { fromSearch: true });
+        if (!uiFence.isCurrent('searchJump', myJump) || S.threadId !== x.thread_id) return;
+        if (x.item_id) await jumpToItem(x.item_id);
+      };
       const draw = (groups, terms) => {
         options = [];
         const option = (el, target) => {
