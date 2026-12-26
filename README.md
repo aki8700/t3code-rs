@@ -169,12 +169,8 @@ t3d launchd-plist --port 3774               # Generate macOS LaunchAgent plist
 ## Development & Verification
 
 ```bash
-# Rust lint & full workspace test suite
-cargo clippy --all-targets -- -D warnings
-cargo test
-
-# Frontend syntax check
-for f in web/app.js web/js/*.js; do node --check "$f"; done
+tools/check.sh        # every check CI runs
+tools/check.sh web    # one step
 ```
 
 See also [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOLS.md](docs/PROTOCOLS.md), and [docs/NETWORK_CALLS.md](docs/NETWORK_CALLS.md).
