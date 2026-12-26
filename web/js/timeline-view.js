@@ -546,6 +546,15 @@ export function createTimelineView({
     };
   }
 
+  function syncLoadOlderButton(root = tl(), d = S.detail) {
+    const btn = $q('#load-older', root);
+    if (!btn || !d) return;
+    const loading = S.loadingOlder === d.thread.id;
+    const left = d.total_items - d.items.length;
+    btn.disabled = loading;
+    btn.textContent = loading ? '読み込み中…' : `以前の履歴を読み込む${left > 0 ? ` (残り ${fmtNumFn(left)} 件)` : ''}`;
+  }
+
   /** Appends only the new tail when the refresh is a plain append; false means "do the full render". */
   function tryIncrementalTimeline(root, d) {
     const sig = timelineSig;
@@ -593,6 +602,7 @@ export function createTimelineView({
     root.dataset.thread = d.thread.id;
     root.dataset.threadId = d.thread.id;
     timelineSig = timelineSignature(d);
+    syncLoadOlderButton(root, d);
     renderLive();
     scrollBottom();
     return true;
@@ -708,13 +718,95 @@ export function createTimelineView({
     if (el) el.textContent = run && !TERMINAL_RUN.has(run.status) ? fmtDurFn(now() - Date.parse(run.started_at)) : '';
   }
 
+  let jumpSeq = 0;
+  function cancelJump() { jumpSeq += 1; }
+
+  function markJumpTarget(el) {
+    const root = tl();
+    $$q('.run-group.jump-target', root).forEach((node) => node.classList.remove('jump-target'));
+    const group = el.closest?.('.run-group');
+    if (!group) return;
+    for (const node of [group.previousElementSibling, group, group.nextElementSibling]) {
+      if (node?.classList?.contains('run-group')) node.classList.add('jump-target');
+    }
+  }
+
+  function isElementInScroller(sc, el) {
+    if (typeof sc?.getBoundingClientRect !== 'function' || typeof el?.getBoundingClientRect !== 'function') return true;
+    const sr = sc.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (!sr || !er || !sr.height) return true;
+    if (er.height > sr.height) return er.top < sr.bottom && er.bottom > sr.top;
+    return er.top >= sr.top && er.bottom <= sr.bottom;
+  }
+
+  function scrollItemIntoView(el, isCancelled) {
+    const sc = scroller();
+    const align = () => { el.scrollIntoView({ block: 'center' }); };
+    align();
+    let prevTop = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect()?.top ?? null : null;
+    let frames = 0;
+    const maxFrames = 8;
+    const settle = () => {
+      if (isCancelled()) return;
+      frames += 1;
+      const sr = typeof sc?.getBoundingClientRect === 'function' ? sc.getBoundingClientRect() : null;
+      if (!sr?.height) {
+        align();
+        return;
+      }
+      const inView = isElementInScroller(sc, el);
+      const nowTop = el.getBoundingClientRect().top;
+      const moved = prevTop === null || Math.abs(nowTop - prevTop) >= 1;
+      if (!inView || moved) {
+        align();
+        prevTop = el.getBoundingClientRect().top;
+        if (frames < maxFrames) raf(settle);
+        return;
+      }
+      if (frames < 2) {
+        prevTop = nowTop;
+        raf(settle);
+      }
+    };
+    raf(settle);
+  }
+
   async function jumpToItem(itemId) {
     const threadId = S.threadId;
-    // the hit may be on an older page
-    while (S.threadId === threadId && S.detail?.has_more && !S.detail.items.some((x) => x.id === itemId)) {
-      if (!await loadOlder(1000)) break;
+    const myJump = ++jumpSeq;
+    const isStale = () => jumpSeq !== myJump || S.threadId !== threadId || S.detail?.thread?.id !== threadId;
+    let loadedPages = 0;
+    let attemptedOlder = false;
+    let prevBefore = null;
+    // the hit may be on an older page: batch-load pages and render once
+    try {
+      while (!isStale() && S.detail?.has_more && !S.detail.items.some((x) => x.id === itemId)) {
+        const firstOrd = S.detail.items[0]?.ordinal ?? null;
+        if (firstOrd === null || firstOrd === prevBefore) break;
+        prevBefore = firstOrd;
+        attemptedOlder = true;
+        const added = await loadOlder(1000, { render: false, supersede: true, isStale });
+        if (isStale()) return;
+        if (!added) break;
+        loadedPages += 1;
+      }
+    } finally {
+      if (attemptedOlder && jumpSeq === myJump && S.loadingOlder === threadId) {
+        S.loadingOlder = null;
+      }
     }
-    if (S.threadId !== threadId) return;
+    if (isStale()) return;
+    if (attemptedOlder) {
+      if (loadedPages > 0) {
+        S.stick = false;
+        if (S.detail.items.some((x) => x.id === itemId)) renderTimeline();
+        else renderKeepingAnchor(); // nowhere to jump to: keep the reader's place
+      } else {
+        syncLoadOlderButton();
+      }
+    }
+    if (isStale()) return;
     const fold = foldIndex.get(itemId);
     if (fold) { fold.build(); fold.open = true; }
     const el = $q(`#timeline [data-item="${cssEscape(itemId)}"], #timeline [data-also="${cssEscape(itemId)}"]`);
@@ -722,9 +814,9 @@ export function createTimelineView({
     const g = el.closest('.steps');
     if (g) { g.classList.add('expanded'); labelSteps(g); }
     if (el.tagName === 'DETAILS') el.open = true;
+    markJumpTarget(el);
     S.stick = false;
-    el.scrollIntoView({ block: 'center' });
-    raf(() => el.scrollIntoView({ block: 'center' })); // sizes settle once skipped content is rendered
+    scrollItemIntoView(el, () => isStale() || !el.isConnected);
     el.classList.add('flash');
     setTimeout(() => el.classList.remove('flash'), 1600);
   }
@@ -778,11 +870,13 @@ export function createTimelineView({
     runGroup,
     renderTimeline,
     tryIncrementalTimeline,
+    syncLoadOlderButton,
     renderKeepingAnchor,
     optimisticEl,
     renderLive,
     tickTimer,
     jumpToItem,
+    cancelJump,
     renderApprovals,
     dropPending,
   };
