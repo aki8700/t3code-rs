@@ -44,6 +44,8 @@ impl RunCoordinator {
                             .model_selection
                             .as_ref()
                             .is_none_or(|model| *model == run.model)
+                        // The process keeps the permissions it was started with.
+                        && run.thread_modes == (thread.runtime_mode, thread.interaction_mode)
                         && !*run.cancel.borrow()
                         && !run.compacting.load(Ordering::SeqCst)
                 })
@@ -447,5 +449,86 @@ pub(super) fn build_queued_run_params(
             verify_dead_ends: meta.verify_dead_ends,
             fallback_attempts: meta.fallback_attempts,
         },
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use t3_core::{ProviderBinaryConfig, ServerConfig};
+
+    #[tokio::test]
+    async fn a_run_below_the_thread_permissions_still_takes_messages_while_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_bin = dir.path().join("claude");
+        std::fs::write(
+            &claude_bin,
+            r#"#!/bin/sh
+IFS= read -r prompt
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
+IFS= read -r next || exit 3
+printf '%s\n' '{"type":"result","subtype":"success","result":"done"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = ServerConfig {
+            data_dir: dir.path().join("server"),
+            enabled_providers: vec![ProviderId::Claude],
+            providers: ProviderBinaryConfig {
+                claude_bin,
+                ..ServerConfig::default().providers
+            },
+            ..ServerConfig::default()
+        };
+        let state = crate::ServerState::new(config, "http://127.0.0.1".into()).unwrap();
+        let project = state
+            .store
+            .create_project("capped".into(), dir.path().to_owned())
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        state
+            .store
+            .create_thread(Thread {
+                id,
+                project_id: project.id,
+                parent_thread_id: None,
+                relationship: None,
+                title: "capped".into(),
+                model_selection: ModelSelection {
+                    provider: ProviderId::Claude,
+                    model: "fixture".into(),
+                    ..ModelSelection::default()
+                },
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                status: ThreadStatus::Idle,
+                worktree_path: None,
+                branch: None,
+                provider_session_id: None,
+                archived: false,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let mut events = state.coordinator.subscribe();
+        let first = Message {
+            prompt: "wake".into(),
+            auto_wake: true,
+            mode_ceiling: Some((RuntimeMode::ApprovalRequired, InteractionMode::Default)),
+            ..Message::default()
+        };
+        let run = state.coordinator.send(id, first, false).await.unwrap();
+        while !matches!(events.recv().await.unwrap(), WsServerMessage::Delta { .. }) {}
+        let next = Message {
+            prompt: "one more thing".into(),
+            ..Message::default()
+        };
+        assert_eq!(state.coordinator.send(id, next, true).await.unwrap(), run);
     }
 }

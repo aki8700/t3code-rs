@@ -139,6 +139,8 @@ pub(crate) struct ActiveRun {
     pub(crate) wake_depth: u8,
     pub(crate) runtime_mode: RuntimeMode,
     pub(crate) interaction_mode: InteractionMode,
+    /// The thread's modes when the run started, before any ceiling.
+    thread_modes: (RuntimeMode, InteractionMode),
     compacting: Arc<AtomicBool>,
     pending: HashMap<Uuid, PendingRequest>,
 }
@@ -209,6 +211,8 @@ struct Outcome {
     failure_class: Option<FailureClass>,
     assistant: String,
     reasoning: String,
+    /// Answers already stored by `AnswerCompleted`, kept for the swarm actions they carry.
+    answers: Vec<String>,
     terminal: Option<(RunStatus, Option<String>)>,
 }
 

@@ -154,7 +154,8 @@ impl<A: CliAdapter> ProviderDriver for CliDriver<A> {
                 secret,
                 tool_profile,
             )
-            .with_harness_kind(req.harness_kind),
+            .with_harness_kind(req.harness_kind)
+            .with_followups(req.keep_open_for_followups),
             tx,
         )
         .await

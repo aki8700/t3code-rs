@@ -38,6 +38,7 @@ pub(crate) struct TurnProcessConfig<'a> {
     pub(crate) tool_profile: t3_core::McpToolProfile,
     pub(crate) harness_kind: HarnessKind,
     pub(crate) idle_timeout: Duration,
+    pub(crate) followups: bool,
 }
 
 impl<'a> TurnProcessConfig<'a> {
@@ -56,11 +57,17 @@ impl<'a> TurnProcessConfig<'a> {
             tool_profile,
             harness_kind: HarnessKind::Standard,
             idle_timeout: configured_idle_timeout(),
+            followups: false,
         }
     }
 
     pub(crate) fn with_harness_kind(mut self, harness_kind: HarnessKind) -> Self {
         self.harness_kind = harness_kind;
+        self
+    }
+
+    pub(crate) fn with_followups(mut self, followups: bool) -> Self {
+        self.followups = followups;
         self
     }
 }
@@ -100,6 +107,7 @@ async fn run_turn_inner(
         tool_profile,
         harness_kind,
         idle_timeout,
+        followups,
     } = config;
     cmd.stdin(if matches!(input, Input::None) {
         Stdio::null()
@@ -110,6 +118,9 @@ async fn run_turn_inner(
     .stderr(Stdio::piped());
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
     let steer_supported = matches!(&input, Input::StreamJson(_));
+    // Only Claude reports its background tasks.
+    let followups = followups && steer_supported && provider == ProviderId::Claude;
+    let steered = Arc::new(tokio::sync::Notify::new());
     let control_requests = ControlRequests::default();
     let interrupted = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -165,6 +176,7 @@ async fn run_turn_inner(
                 stdin_tx: matches!(input, Input::StreamJson(_)).then_some(steer_tx.clone()),
                 control_requests: Arc::clone(&control_requests),
                 interrupted: Arc::clone(&interrupted),
+                steered: Arc::clone(&steered),
                 #[cfg(not(unix))]
                 stop,
             },
@@ -257,6 +269,7 @@ async fn run_turn_inner(
                     idle_timeout,
                     tool_profile,
                     harness_kind,
+                    followups: followups.then_some(&*steered),
                 },
             ),
             read_tail_watching_limit(

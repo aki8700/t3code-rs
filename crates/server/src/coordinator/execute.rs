@@ -113,6 +113,7 @@ impl RunCoordinator {
             failure_class: None,
             assistant: String::new(),
             reasoning: String::new(),
+            answers: Vec::new(),
             terminal: None,
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -303,9 +304,12 @@ impl RunCoordinator {
             }
         }
 
-        let actions = swarm
+        let actions: Vec<_> = swarm
             .as_ref()
-            .map(|turn| turn.actions(&outcome.assistant))
+            .map(|turn| {
+                let answers = outcome.answers.iter().chain([&outcome.assistant]);
+                answers.flat_map(|answer| turn.actions(answer)).collect()
+            })
             .unwrap_or_default();
         // Only multi-member actions and silent-worker notifications need board
         // serialization. Take the board before a member so reciprocal wakes
@@ -873,6 +877,7 @@ impl RunCoordinator {
                         mcp_injection: None,
                         harness_kind: request.harness_kind,
                         is_swarm: request.is_swarm,
+                        keep_open_for_followups: false,
                     };
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     let worker = driver.run_turn(compact_req, tx);

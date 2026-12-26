@@ -369,3 +369,5 @@ mod tests_a;
 mod tests_b;
 #[path = "tests_c.rs"]
 mod tests_c;
+#[path = "tests_d.rs"]
+mod tests_d;

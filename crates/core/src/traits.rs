@@ -102,6 +102,8 @@ pub struct TurnRequest {
     pub harness_kind: HarnessKind,
     /// True when the thread is a swarm coordinator or worker.
     pub is_swarm: bool,
+    /// Accept follow-ups after an answer for as long as the provider has background tasks.
+    pub keep_open_for_followups: bool,
 }
 
 #[async_trait]

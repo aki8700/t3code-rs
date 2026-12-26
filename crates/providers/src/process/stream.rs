@@ -1,6 +1,7 @@
 use super::{
-    ControlRequest, ControlRequests, Input, STDERR_LIMIT, STDOUT_LINE_LIMIT, StdinMsg,
-    command::prepare, startup_timeout, warn_agent, warn_agent_of_tool_failure,
+    BACKGROUND_GRACE, ControlRequest, ControlRequests, FOLLOWUP_LIMIT, Input, STDERR_LIMIT,
+    STDOUT_LINE_LIMIT, StdinMsg, command::prepare, startup_timeout, warn_agent,
+    warn_agent_of_tool_failure,
 };
 use crate::{
     parsers::Parser,
@@ -9,6 +10,7 @@ use crate::{
         TurnBudgetWatchdog,
     },
 };
+use futures_util::FutureExt;
 use serde_json::json;
 use std::{
     borrow::Cow,
@@ -25,7 +27,7 @@ use t3_core::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     time::Instant,
 };
 
@@ -120,6 +122,8 @@ pub(super) struct StreamReadContext<'a> {
     pub(super) idle_timeout: Duration,
     pub(super) tool_profile: t3_core::McpToolProfile,
     pub(super) harness_kind: HarnessKind,
+    /// Set when follow-ups may arrive after an answer. Notified for each accepted one.
+    pub(super) followups: Option<&'a Notify>,
 }
 
 fn apply_budget_action(
@@ -158,17 +162,27 @@ pub(super) async fn read_events(
         idle_timeout,
         tool_profile,
         harness_kind,
+        followups,
     } = ctx;
     let mut lines = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut parser = Parser::new(provider);
     let mut terminal = None;
     let mut close_stdin = Some(close_stdin);
-    let mut assistant = RepetitionWatchdog::default();
-    let mut reasoning = RepetitionWatchdog::default();
-    let mut tool_loop = ToolLoopWatchdog::default();
-    let mut failed_tools = ToolFailureWatchdog::default();
-    let mut budget = TurnBudgetWatchdog::for_profile(tool_profile);
+    let new_watchdogs = || {
+        (
+            RepetitionWatchdog::default(),
+            RepetitionWatchdog::default(),
+            ToolLoopWatchdog::default(),
+            ToolFailureWatchdog::default(),
+            TurnBudgetWatchdog::for_profile(tool_profile),
+        )
+    };
+    let (mut assistant, mut reasoning, mut tool_loop, mut failed_tools, mut budget) =
+        new_watchdogs();
+    let mut background_tasks = false;
+    // Set between answers of a run that accepts follow-ups, `None` while one is in progress.
+    let mut answered_at: Option<Instant> = None;
     let startup_limit = startup_timeout(idle_timeout);
     let mut saw_first_event = false;
     let mut idle_started = None;
@@ -195,11 +209,42 @@ pub(super) async fn read_events(
             let _ = stop_process.send(());
             return Ok(ReadOutcome::Stopped(msg.into()));
         }
-        let elapsed = idle_started.get_or_insert_with(Instant::now).elapsed();
+        let quiet_since = *idle_started.get_or_insert_with(Instant::now);
+        let elapsed = quiet_since.elapsed();
+        let close_at = answered_at
+            .filter(|_| close_stdin.is_some() && !awaiting_approval)
+            .map(|answered| {
+                let limit = answered + FOLLOWUP_LIMIT;
+                if background_tasks {
+                    limit
+                } else {
+                    limit.min(quiet_since + BACKGROUND_GRACE)
+                }
+            });
         let read = tokio::select! {
             biased;
+            _ = async {
+                match followups {
+                    Some(steered) => steered.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // Until it is answered, the run must not count as completed.
+                if answered_at.take().is_some() {
+                    terminal = None;
+                    idle_started = None;
+                    (assistant, reasoning, tool_loop, failed_tools, budget) = new_watchdogs();
+                }
+                continue;
+            }
             result = tokio::time::timeout(wait.saturating_sub(elapsed), lines.fill_buf()) => result,
             _ = tokio::time::sleep(budget.next_wall_check_in()), if watch_wall => continue,
+            _ = tokio::time::sleep_until(close_at.unwrap_or(quiet_since)), if close_at.is_some() => {
+                if let Some(close) = close_stdin.take() {
+                    let _ = close.send(());
+                }
+                continue;
+            }
         };
         idle_started = None;
         let chunk = match read {
@@ -282,6 +327,19 @@ pub(super) async fn read_events(
                     !cancelled
                 });
                 budget.set_awaiting_approval(!requests.is_empty());
+            }
+            if followups.is_some() {
+                if value["subtype"] == "background_tasks_changed" {
+                    background_tasks = value["tasks"].as_array().is_some_and(|t| !t.is_empty());
+                }
+                // Background subagents also emit messages. Those name their parent tool call.
+                if matches!(value["type"].as_str(), Some("assistant" | "stream_event"))
+                    && value["parent_tool_use_id"].is_null()
+                    && answered_at.take().is_some()
+                {
+                    terminal = None;
+                    (assistant, reasoning, tool_loop, failed_tools, budget) = new_watchdogs();
+                }
             }
             for event in parser.parse(&value) {
                 saw_first_event = true;
@@ -369,12 +427,24 @@ pub(super) async fn read_events(
                     }
                 }
                 match event {
+                    StreamEvent::Completed { final_text }
+                        if followups.is_some()
+                            && !matches!(terminal, Some(StreamEvent::RateLimited { .. })) =>
+                    {
+                        let _ = tx.send(StreamEvent::AnswerCompleted { final_text });
+                        terminal = Some(StreamEvent::Completed { final_text: None });
+                        answered_at = Some(Instant::now());
+                        if !background_tasks && let Some(close) = close_stdin.take() {
+                            let _ = close.send(());
+                        }
+                    }
                     StreamEvent::Completed { .. }
                     | StreamEvent::Failed { .. }
                     | StreamEvent::RateLimited { .. } => {
                         // Keep rate-limit metadata if the provider also emits a generic failure.
                         if !matches!(terminal, Some(StreamEvent::RateLimited { .. })) {
                             terminal = Some(event);
+                            answered_at = None;
                         }
                         if let Some(close) = close_stdin.take() {
                             let _ = close.send(());
@@ -403,6 +473,12 @@ pub(super) async fn read_events(
                     .into(),
             ),
         });
+    }
+    // A follow-up accepted while the process was exiting got no answer.
+    if answered_at.is_some()
+        && followups.is_some_and(|steered| steered.notified().now_or_never().is_some())
+    {
+        terminal = None;
     }
     Ok(ReadOutcome::Terminal(terminal.or_else(|| parser.finish())))
 }
@@ -504,35 +580,51 @@ pub(super) async fn write_input(
     stdin: Option<ChildStdin>,
     input: Input,
     mut steer: mpsc::UnboundedReceiver<StdinMsg>,
-    close: oneshot::Receiver<()>,
+    mut close: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let Some(mut stdin) = stdin else {
         return Ok(());
     };
-    let write = async {
-        match input {
-            Input::StreamJson(content) => {
+    let result = match input {
+        Input::StreamJson(content) => {
+            async {
                 stdin.write_all(user_line(content).as_bytes()).await?;
-                while let Some(msg) = steer.recv().await {
+                let mut open = true;
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        // Refuse new messages, then write the ones already accepted.
+                        _ = &mut close, if open => {
+                            open = false;
+                            steer.close();
+                            continue;
+                        }
+                        msg = steer.recv() => msg,
+                    };
                     let line = match msg {
-                        StdinMsg::Steer(text) => user_line(&text),
-                        StdinMsg::RawLine(mut line) => {
+                        Some(StdinMsg::Steer(text)) => user_line(&text),
+                        Some(StdinMsg::RawLine(mut line)) => {
                             line.push('\n');
                             line
                         }
+                        None => break,
                     };
                     stdin.write_all(line.as_bytes()).await?;
                 }
+                stdin.shutdown().await
             }
-            Input::Text(prompt) => stdin.write_all(prompt.as_bytes()).await?,
-            Input::None => {}
+            .await
         }
-        stdin.shutdown().await
+        Input::Text(prompt) => tokio::select! {
+            result = async {
+                stdin.write_all(prompt.as_bytes()).await?;
+                stdin.shutdown().await
+            } => result,
+            _ = close => Ok(()),
+        },
+        Input::None => Ok(()),
     };
-    match tokio::select! {
-        result = write => result,
-        _ = close => Ok(()),
-    } {
+    match result {
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
     }

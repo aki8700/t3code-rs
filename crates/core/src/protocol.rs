@@ -64,6 +64,10 @@ pub enum StreamEvent {
         cache_read_tokens: u64,
         cache_write_tokens: u64,
     },
+    /// One answer ended while its process may still take follow-ups. `Completed` ends the run.
+    AnswerCompleted {
+        final_text: Option<String>,
+    },
     Completed {
         final_text: Option<String>,
     },
