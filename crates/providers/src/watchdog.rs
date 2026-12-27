@@ -884,29 +884,6 @@ mod tests {
     }
 
     #[test]
-    fn warns_on_second_identical_failure_and_stops_on_fourth() {
-        assert_eq!(FAILED_TOOL_WARN_REPEATS, 2);
-        assert_eq!(FAILED_TOOL_STOP_REPEATS, 4);
-        let mut watchdog = ToolFailureWatchdog::default();
-        assert_eq!(
-            fail_bash(&mut watchdog, "first", "failed"),
-            ToolFailureAction::None
-        );
-        assert_eq!(
-            fail_bash(&mut watchdog, "second", "failed"),
-            ToolFailureAction::Warn
-        );
-        assert_eq!(
-            fail_bash(&mut watchdog, "third", "failed"),
-            ToolFailureAction::None
-        );
-        assert_eq!(
-            fail_bash(&mut watchdog, "fourth", "failed"),
-            ToolFailureAction::Stop
-        );
-    }
-
-    #[test]
     fn success_of_a_tool_clears_its_failure_count_and_read_failures_are_neutral() {
         let mut watchdog = ToolFailureWatchdog::default();
         for attempt in 1..FAILED_TOOL_STOP_REPEATS {

@@ -222,7 +222,13 @@ async fn merges_and_deletes_a_validated_branch() {
         .unwrap();
     git_output(&repo.0, &["checkout", "main"]).await.unwrap();
 
-    let sha = GitManager::merge_branch(&repo.0, "feature").await.unwrap();
+    let MergeOutcome::Merged { sha, .. } =
+        GitManager::merge_branch_checked(&repo.0, "feature", None)
+            .await
+            .unwrap()
+    else {
+        panic!("feature should merge cleanly");
+    };
     assert_eq!(
         git_output(&repo.0, &["rev-parse", "HEAD"])
             .await

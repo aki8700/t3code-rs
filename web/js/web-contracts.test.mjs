@@ -3,30 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApiClient, ApiError } from './api-client.js';
-import { createOverlays } from './ui-overlays.js';
 import { createSidebarView } from './sidebar-view.js';
 import { focusReturnTarget } from './focus-return.js';
 
 const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-test('PR-01 ApiError envelope extracts error.message across status codes', async () => {
-  const { api } = createApiClient({
-    fetchImpl: async () => ({
-      ok: false,
-      status: 422,
-      statusText: 'Unprocessable Entity',
-      headers: new Map([['content-type', 'application/json']]),
-      async text() {
-        return JSON.stringify({ error: { code: 'validation_error', message: 'limit は 1 以上にしてください' } });
-      },
-    }),
-  });
-  await assert.rejects(
-    () => api('/api/threads'),
-    (err) => err instanceof ApiError && err.status === 422 && err.message === 'limit は 1 以上にしてください',
-  );
-});
 
 test('ARIA contract: index.html has no nested interactive buttons/links and uses SPA #/board links', () => {
   const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');

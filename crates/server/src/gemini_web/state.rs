@@ -119,8 +119,6 @@ pub enum TurnStage {
     ReconcilingSubmission,
     StreamingResponse,
     RunningTool,
-    Completed,
-    Blocked,
     Stopped,
 }
 
@@ -133,8 +131,6 @@ impl TurnStage {
             Self::ReconcilingSubmission => "reconciling_submission",
             Self::StreamingResponse => "streaming_response",
             Self::RunningTool => "running_tool",
-            Self::Completed => "completed",
-            Self::Blocked => "blocked",
             Self::Stopped => "stopped",
         }
     }
@@ -147,8 +143,6 @@ impl TurnStage {
             Self::ReconcilingSubmission => "送信状態照合",
             Self::StreamingResponse => "回答取得",
             Self::RunningTool => "ローカルツール実行",
-            Self::Completed => "完了",
-            Self::Blocked => "停止判定",
             Self::Stopped => "中断",
         }
     }
@@ -258,8 +252,6 @@ pub struct PageProbe {
     /// fence language (`t3-tool`) from the rendered text, so tool calls are read here.
     #[serde(default)]
     pub latest_code_blocks: Vec<String>,
-    #[serde(default)]
-    pub current_mode: Option<String>,
     #[serde(default)]
     pub dom_issue: Option<String>,
 }

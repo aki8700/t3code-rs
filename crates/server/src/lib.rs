@@ -90,11 +90,6 @@ impl ServerState {
             server_url,
             internal_token: String::new(),
             thread_id: Uuid::nil(),
-            cua_binary_path: config
-                .computer_use_enabled
-                .then(|| config.resolved_cua_bin())
-                .flatten(),
-            computer_use_enabled: false,
             tool_profile: t3_core::McpToolProfile::Base,
         };
         let limits_cache = Arc::new(limits::UsageLimitsCache::default());

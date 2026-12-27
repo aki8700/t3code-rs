@@ -416,8 +416,6 @@ mod tests {
             server_url: "http://127.0.0.1:3780".into(),
             internal_token: "fixture-token".into(),
             thread_id: Uuid::nil(),
-            cua_binary_path: None,
-            computer_use_enabled: false,
             tool_profile: McpToolProfile::Orchestrator,
         });
         req
@@ -983,54 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn swiftcua_mcp_is_never_injected_into_llm_clis() {
-        for (interaction_mode, profile, computer_use_enabled) in [
-            (
-                InteractionMode::Default,
-                McpToolProfile::Orchestrator,
-                false,
-            ),
-            (InteractionMode::Default, McpToolProfile::Orchestrator, true),
-            (InteractionMode::Plan, McpToolProfile::Orchestrator, true),
-            (InteractionMode::Default, McpToolProfile::Worker, true),
-        ] {
-            let mut req = request(ProviderId::Claude);
-            req.interaction_mode = interaction_mode;
-            let spec = req.mcp_injection.as_mut().unwrap();
-            spec.cua_binary_path = Some(PathBuf::from(
-                "/Applications/SwiftCUA.app/Contents/MacOS/cua",
-            ));
-            spec.computer_use_enabled = computer_use_enabled;
-            spec.tool_profile = profile;
-
-            let mut claude_cmd = Command::new("claude");
-            claude_args(&mut claude_cmd, &req);
-            let claude_args_vec = args(&claude_cmd);
-            let idx = claude_args_vec
-                .iter()
-                .position(|a| a == "--mcp-config")
-                .unwrap();
-            let mcp: serde_json::Value = serde_json::from_str(&claude_args_vec[idx + 1]).unwrap();
-            assert!(mcp["mcpServers"].get("swiftcua").is_none());
-
-            let mut codex_cmd = Command::new("codex");
-            codex_args(&mut codex_cmd, &req);
-            let codex_args_vec = args(&codex_cmd);
-            assert!(codex_args_vec.iter().all(|arg| !arg.contains("swiftcua")));
-
-            let mut opencode_cmd = Command::new("opencode");
-            opencode_args(&mut opencode_cmd, &req);
-            let oc_env = opencode_cmd
-                .as_std()
-                .get_envs()
-                .find(|(k, _)| *k == "OPENCODE_CONFIG_CONTENT")
-                .and_then(|(_, v)| v)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            let oc_json: serde_json::Value = serde_json::from_str(&oc_env).unwrap();
-            assert!(oc_json["mcp"].get("swiftcua").is_none());
-        }
+    fn preapproved_tools_match_the_mcp_profile() {
         let base_tools = preapproved_t3rs_tools(RuntimeMode::AutoAcceptEdits, McpToolProfile::Base);
         assert_eq!(base_tools.len(), McpToolProfile::BASE_TOOLS.len());
         assert!(base_tools.iter().all(|t| !t.contains("delegate_task")));

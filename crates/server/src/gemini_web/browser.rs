@@ -122,9 +122,6 @@ function extractProbe() {
     .find(el => visible(el) && /usage limit|reached your limit|利用上限|上限に達しました|try again later|しばらくしてから/i.test(el.innerText || ''));
   const stopBtn = [...document.querySelectorAll('button[aria-label]')]
     .find(b => visible(b) && /回答を停止|生成を停止|停止|Stop response|Stop generating|Stop/i.test(b.getAttribute('aria-label') || ''));
-  const modeBtn = document.querySelector('button[data-test-id="bard-mode-menu-button"]')
-    || [...document.querySelectorAll('button')]
-      .find(b => visible(b) && /モード選択|mode|model/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
   const userNodes = [...document.querySelectorAll('user-query, [data-message-author-role="user"]')];
   const lastUserText = userNodes.length ? (userNodes[userNodes.length - 1].innerText || '').trim() : '';
   const modelNodes = [...document.querySelectorAll('model-response')];
@@ -147,7 +144,6 @@ function extractProbe() {
     model_turns: modelNodes.length,
     latest_model_text: latestModelText,
     latest_code_blocks: latestCodeBlocks,
-    current_mode: modeBtn ? ((modeBtn.innerText || modeBtn.getAttribute('aria-label') || '').trim() || null) : null,
     dom_issue: null
   };
 }

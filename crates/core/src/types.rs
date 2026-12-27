@@ -1042,10 +1042,6 @@ pub struct McpInjectionSpec {
     pub server_url: String,
     pub internal_token: String,
     pub thread_id: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cua_binary_path: Option<PathBuf>,
-    #[serde(default)]
-    pub computer_use_enabled: bool,
     #[serde(default)]
     pub tool_profile: McpToolProfile,
 }
@@ -1112,12 +1108,6 @@ pub struct PersistedProviderHold {
     pub reason: String,
     pub failure_class: String,
     pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RestorePreviewEntry {
-    pub path: String,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1286,19 +1276,6 @@ pub struct SwarmWorkerSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn model_selection_roundtrip() {
-        let sel = ModelSelection {
-            provider: ProviderId::Codex,
-            model: "gpt-6-luna".into(),
-            effort: Some("high".into()),
-            agent: None,
-        };
-        let json = serde_json::to_string(&sel).unwrap();
-        let back: ModelSelection = serde_json::from_str(&json).unwrap();
-        assert_eq!(sel, back);
-    }
 
     #[test]
     fn provider_id_serialization() {

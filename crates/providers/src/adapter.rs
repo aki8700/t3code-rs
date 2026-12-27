@@ -3,63 +3,14 @@ use crate::{
     process::{self, ActiveRunMap, Input},
 };
 use async_trait::async_trait;
-use chrono::Utc;
-use serde_json::Value;
 use std::path::PathBuf;
 use t3_core::{
     protocol::StreamEvent,
     traits::{CoreError, CoreResult, ProviderDriver, TurnRequest},
-    types::{PendingRequest, PendingRequestKind, PendingResponse, ProviderHealth, ProviderId},
+    types::{PendingResponse, ProviderHealth, ProviderId},
 };
 use tokio::{process::Command, sync::mpsc};
 use uuid::Uuid;
-
-/// Typed approval prompt specification before binding to concrete `(thread_id, run_id)`.
-/// Avoids constructing `PendingRequest` with uninitialized `Uuid::nil()` placeholders.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalPrompt {
-    pub provider_request_id: String,
-    pub kind: PendingRequestKind,
-    pub title: String,
-    pub payload: Value,
-}
-
-impl ApprovalPrompt {
-    pub fn new(
-        provider_request_id: impl Into<String>,
-        kind: PendingRequestKind,
-        title: impl Into<String>,
-        payload: Value,
-    ) -> Self {
-        Self {
-            provider_request_id: provider_request_id.into(),
-            kind,
-            title: title.into(),
-            payload,
-        }
-    }
-
-    pub fn into_pending_request(self, thread_id: Uuid, run_id: Uuid) -> PendingRequest {
-        let mut payload = self.payload;
-        if let Some(map) = payload.as_object_mut()
-            && !map.contains_key("_provider_request_id")
-        {
-            map.insert(
-                "_provider_request_id".into(),
-                Value::String(self.provider_request_id),
-            );
-        }
-        PendingRequest {
-            id: Uuid::new_v4(),
-            thread_id,
-            run_id,
-            kind: self.kind,
-            title: self.title,
-            payload,
-            created_at: Utc::now(),
-        }
-    }
-}
 
 /// Provider-specific CLI adapter implemented by each local CLI backend.
 pub trait CliAdapter: Send + Sync + Clone + 'static {
@@ -171,29 +122,5 @@ impl<A: CliAdapter> ProviderDriver for CliDriver<A> {
 
     async fn interrupt(&self, run_id: Uuid) -> CoreResult<()> {
         process::interrupt(&self.active, run_id).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn approval_prompt_binds_concrete_thread_and_run_ids_without_nil_placeholders() {
-        let thread_id = Uuid::new_v4();
-        let run_id = Uuid::new_v4();
-        let prompt = ApprovalPrompt::new(
-            "req-42",
-            PendingRequestKind::ToolApproval,
-            "Run cargo test",
-            serde_json::json!({"tool": "Bash", "input": {"command": "cargo test"}}),
-        );
-        let pending = prompt.into_pending_request(thread_id, run_id);
-        assert_ne!(pending.id, Uuid::nil());
-        assert_eq!(pending.thread_id, thread_id);
-        assert_eq!(pending.run_id, run_id);
-        assert_eq!(pending.kind, PendingRequestKind::ToolApproval);
-        assert_eq!(pending.title, "Run cargo test");
-        assert_eq!(pending.payload["_provider_request_id"], "req-42");
     }
 }

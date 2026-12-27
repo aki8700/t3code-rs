@@ -1704,10 +1704,8 @@ async fn resumed_swarm_status_queries_and_named_wakes_use_the_live_board() {
     for worker_id in &worker_ids {
         let _ = wait_for_completed(&app, *worker_id).await;
     }
-    let mut status_requeries = 0;
     for turn in 0..10 {
         let status = mcp_tool(&app, "swarm_status", json!({"thread_id":coordinator})).await;
-        status_requeries += 1;
         assert_eq!(status["members"].as_array().unwrap().len(), 19);
         let post = mcp_tool(
             &app,
@@ -1721,13 +1719,6 @@ async fn resumed_swarm_status_queries_and_named_wakes_use_the_live_board() {
         assert_eq!(post["woken"], json!(["coordinator"]));
         let _ = completed_runs(&app, coordinator, turn + 2).await;
     }
-    assert_eq!(
-        status_requeries, 10,
-        "counted successful calls through swarm_status"
-    );
-    eprintln!(
-        "T3-73 mock swarm: 10 coordinator resumes, {status_requeries} live swarm_status calls"
-    );
     let named_worker_before = settled_runs(&app, worker_ids[7]).await;
     let named_worker_runs_before = named_worker_before["runs"].as_array().unwrap().len();
     let untouched_worker_before = settled_runs(&app, worker_ids[6]).await;

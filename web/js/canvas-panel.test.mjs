@@ -1,22 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { makeContainer, nodes } from './panel-dom-test-fixture.mjs';
-import { getArtifactType, previewCapabilities, buildSandboxedSrcdoc, renderCanvasPanel } from './canvas-panel.js';
+import { getArtifactType, buildSandboxedSrcdoc, renderCanvasPanel } from './canvas-panel.js';
 
 test('canvas identifies supported MIME types and filename extensions', () => {
   for (const [value, type] of [
     ['Text/HTML; charset=utf-8', 'html'], ['diagram.SVG', 'svg'], ['a.md', 'markdown'],
     ['a.typ', 'typst'], ['a.rs', 'code'], ['application/json', 'code'], ['text/plain', 'text'],
   ]) assert.equal(getArtifactType(value), type);
-});
-
-test('preview capabilities require an absolute path and gate folder reveal to desktop', () => {
-  const tab = { absolute_path: '/artifacts/file.html' };
-  assert.deepEqual(previewCapabilities(tab, { isDesktop: false }), {
-    canCopyAbsolutePath: true, canRevealInFolder: false, canOpenExternal: false,
-  });
-  assert.equal(previewCapabilities(tab, { isDesktop: true }).canRevealInFolder, true);
-  assert.equal(previewCapabilities({ absolute_path: 'file.html' }, { isDesktop: true }).canCopyAbsolutePath, false);
 });
 
 test('preview constrains resources, strips scripts and escapes plain text', () => {

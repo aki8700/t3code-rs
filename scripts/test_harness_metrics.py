@@ -60,11 +60,6 @@ class HarnessMetricsTests(unittest.TestCase):
                 0,
             )
 
-    def test_read_only_connection(self):
-        hm.load_rows(self.db)
-        with self.assertRaises(sqlite3.OperationalError):
-            sqlite3.connect("file:" + self.db + "?mode=ro", uri=True).execute("INSERT INTO threads VALUES ('x',NULL,NULL)")
-
     def test_usage_metrics_distinguish_cache_zero_and_missing(self):
         c = sqlite3.connect(self.db)
         c.execute("INSERT INTO threads VALUES ('missing',NULL,NULL)")
