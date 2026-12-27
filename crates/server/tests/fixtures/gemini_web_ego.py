@@ -91,7 +91,6 @@ def main():
             "last_user_text": state.get("last_user_text", ""),
             "model_turns": state.get("model_turns", 0),
             "latest_model_text": state.get("latest_model_text", ""),
-            "current_mode": state.get("current_mode", "自動モード"),
             "dom_issue": state.get("dom_issue"),
         }
         emit_marker(state, out)
@@ -236,7 +235,6 @@ def main():
         "last_user_text": state.get("last_user_text", ""),
         "model_turns": state.get("model_turns", 0),
         "latest_model_text": state.get("latest_model_text", ""),
-        "current_mode": state.get("current_mode", "自動モード"),
         "dom_issue": state.get("dom_issue"),
     })
 

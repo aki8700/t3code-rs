@@ -152,7 +152,7 @@ export function createEffects({ store }) {
     onUnauthorized: promptToken,
   });
   installTypstRendering(api);
-  const overlays = createOverlays({ $, $$, h, ibtn });
+  const overlays = createOverlays({ h, ibtn });
   const { openModal, openPopover, closePopover, getPopover, placePopover, wireOverlayListeners } = overlays;
 
   function promptToken() {
@@ -891,7 +891,6 @@ export function createEffects({ store }) {
   });
   const {
     badge,
-    outputBlock,
     tl,
     scroller,
     nearBottom,
@@ -946,7 +945,6 @@ export function createEffects({ store }) {
     loadThreads,
     loadDetail,
     loadDetailSoon,
-    refreshDiffSoon: () => refreshDiffSoon(),
     renderSidebarSoon,
     loadSwarm: (...args) => loadSwarm(...args),
     setRail: (...args) => setRail(...args),
@@ -958,7 +956,6 @@ export function createEffects({ store }) {
     scrollBottom,
     optimisticEl,
     badge,
-    outputBlock,
     interrupt,
     downloadThreadMarkdown,
     copyThreadMarkdown,

@@ -77,8 +77,6 @@ exit 7
         server_url: "http://127.0.0.1:3780".into(),
         internal_token: "fixture-token".into(),
         thread_id: req.thread_id,
-        cua_binary_path: None,
-        computer_use_enabled: false,
         tool_profile: t3_core::McpToolProfile::Orchestrator,
     });
     let (tx, mut rx) = mpsc::unbounded_channel();

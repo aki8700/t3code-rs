@@ -137,7 +137,6 @@ pub enum WindowKind {
     Session,
     Weekly,
     Monthly,
-    Other,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

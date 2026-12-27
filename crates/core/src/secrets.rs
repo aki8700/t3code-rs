@@ -203,26 +203,6 @@ fn valid_name(name: &str) -> bool {
         && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TurnTaint {
-    pub tainted: bool,
-    pub sources: Vec<String>,
-}
-
-impl TurnTaint {
-    pub fn mark_tainted(&mut self, source: impl Into<String>) {
-        self.tainted = true;
-        let source = source.into();
-        if !self.sources.contains(&source) {
-            self.sources.push(source);
-        }
-    }
-
-    pub fn is_tainted(&self) -> bool {
-        self.tainted
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,17 +248,6 @@ mod tests {
         assert_eq!(masker.mask(&format!("prefix{}", tokens[0])), "[REDACTED]");
         assert!(masker.register("FULL", &tokens[0]));
         assert_eq!(masker.mask(&tokens[0]), "§§secret(FULL)");
-    }
-
-    #[test]
-    fn marks_a_turn_and_tracks_distinct_sources() {
-        let mut taint = TurnTaint::default();
-        assert!(!taint.is_tainted());
-        taint.mark_tainted("user");
-        taint.mark_tainted("tool");
-        taint.mark_tainted("user");
-        assert!(taint.is_tainted());
-        assert_eq!(taint.sources, ["user", "tool"]);
     }
 
     #[cfg(unix)]

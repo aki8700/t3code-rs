@@ -20,10 +20,6 @@ export function nextWatermark(items, currentWatermark) {
   return items.reduce((seq, item) => Math.max(seq, item.seq), currentWatermark);
 }
 
-export function shouldShowDesktopAlert({ isFocused, activeThreadId, itemThreadId, muted }) {
-  return !muted && (!isFocused || !itemThreadId || activeThreadId !== itemThreadId);
-}
-
 export function renderActivityBell(container, { items, watermarkSeq, open, onToggle, onMarkRead, onSelectThread }) {
   container.replaceChildren();
   const count = unreadNotifications(items, watermarkSeq, Date.now()).length;

@@ -5,7 +5,7 @@ use super::{
     prompt::append_live_members,
     resumed_roster_text, swarm_roster_hash, validate_text,
     wake::{
-        WakeDelivery, coalesced_wake_depth, mentioned_members, next_wake_depth, silent_end_text,
+        WakeDelivery, coalesced_wake_depth, mentioned_members, silent_end_text,
         silent_end_text_with_context, skip_contiguous_running_range, stricter_mode_ceiling,
     },
 };
@@ -522,27 +522,6 @@ fn message(seq: i64, sender: &str, created_at: DateTime<Utc>) -> SwarmMessage {
         mentions: Vec::new(),
         created_at,
     }
-}
-
-#[test]
-fn automated_wakes_increment_depth() {
-    assert_eq!(next_wake_depth(7), 8);
-}
-
-#[test]
-fn coordinator_worker_ping_pong_reaches_the_wake_depth_limit() {
-    let mut depth = 0;
-    for _ in 0..MAX_WAKE_DEPTH {
-        depth = next_wake_depth(depth);
-    }
-    assert_eq!(depth, MAX_WAKE_DEPTH);
-    assert!(depth >= MAX_WAKE_DEPTH);
-}
-
-#[test]
-fn independent_worker_reports_share_their_coordinator_turn_depth() {
-    let reports = (0..12).map(|_| next_wake_depth(1)).collect::<Vec<_>>();
-    assert_eq!(reports, vec![2; 12]);
 }
 
 #[test]

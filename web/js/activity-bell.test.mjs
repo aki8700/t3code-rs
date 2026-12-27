@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { makeContainer, nodes } from './panel-dom-test-fixture.mjs';
 import {
-  mergeNotifications, unreadNotifications, nextWatermark, shouldShowDesktopAlert, renderActivityBell,
+  mergeNotifications, unreadNotifications, nextWatermark, renderActivityBell,
 } from './activity-bell.js';
 
 test('notifications deduplicate by newest sequence and cap the result', () => {
@@ -22,14 +22,6 @@ test('unread items respect both the watermark and catch-up age', () => {
   assert.deepEqual(unreadNotifications(items, 4, now), [items[0]]);
   assert.equal(nextWatermark(items, 4), 6);
   assert.equal(nextWatermark(items, 7), 7);
-});
-
-test('desktop alerts respect focus, thread identity and mute', () => {
-  const same = { isFocused: true, activeThreadId: 'a', itemThreadId: 'a' };
-  assert.equal(shouldShowDesktopAlert(same), false);
-  assert.equal(shouldShowDesktopAlert({ ...same, isFocused: false }), true);
-  assert.equal(shouldShowDesktopAlert({ ...same, itemThreadId: 'b' }), true);
-  assert.equal(shouldShowDesktopAlert({ ...same, isFocused: false, muted: true }), false);
 });
 
 test('bell renders literal notification text and forwards thread and watermark', () => {

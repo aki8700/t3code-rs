@@ -533,7 +533,6 @@ fn label_for_duration(kind: WindowKind, mins: u32) -> String {
         }
         WindowKind::Weekly => "週間".into(),
         WindowKind::Monthly => "月間".into(),
-        WindowKind::Other => "上限".into(),
     }
 }
 

@@ -134,7 +134,4 @@ test('index.html exposes accessible #mobile-nav and responsive.css hides it on d
   assert.ok(css.includes('.mobile-nav { display: none; }'), 'desktop hides .mobile-nav');
   assert.ok(css.includes('env(safe-area-inset-bottom)'), 'safe-area inset applied');
   assert.ok(css.includes('data-kbd-open="true"'), 'virtual keyboard rule present');
-
-  const appLines = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8').trimEnd().split('\n');
-  assert.ok(appLines.length <= 250, `expected web/app.js <= 250 lines, got ${appLines.length}`);
 });

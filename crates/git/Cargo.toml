@@ -9,7 +9,6 @@ chrono.workspace = true
 ignore.workspace = true
 serde.workspace = true
 t3-core.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

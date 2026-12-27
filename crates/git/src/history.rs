@@ -246,29 +246,6 @@ impl GitManager {
         Ok(!output.trim_ascii().is_empty())
     }
 
-    pub async fn merge_branch(repo_root: &Path, branch: &str) -> CoreResult<String> {
-        let repo_root = &worktree_repo(repo_root).await?;
-        validate_branch(repo_root, branch).await?;
-        if Self::has_merge_in_progress(repo_root).await? {
-            return Err(git_error("a merge is already in progress"));
-        }
-        let mut command = git(repo_root);
-        command.args(["merge", "--no-edit", "--", branch]);
-        if let Err(error) = checked_output(command, false).await {
-            if Self::has_merge_in_progress(repo_root)
-                .await
-                .unwrap_or(false)
-            {
-                let mut abort = git(repo_root);
-                abort.args(["merge", "--abort"]);
-                let _ = checked_output(abort, false).await;
-            }
-            return Err(error);
-        }
-        let sha = git_output(repo_root, &["rev-parse", "HEAD"]).await?;
-        Ok(String::from_utf8_lossy(&sha).trim().to_owned())
-    }
-
     pub async fn merge_branch_checked(
         repo_root: &Path,
         branch: &str,

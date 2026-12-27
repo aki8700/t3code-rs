@@ -860,7 +860,6 @@ export function createTimelineView({
 
   return {
     badge,
-    outputBlock,
     tl,
     scroller,
     nearBottom,

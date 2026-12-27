@@ -96,31 +96,6 @@ fn percentile(samples: &[u64], p: f64) -> Option<u64> {
     samples.get(rank.clamp(1, samples.len()) - 1).copied()
 }
 
-/// Keeps the first (incumbent) candidate unless the lowest p50 beats it by more than the buffer.
-/// With no measurements, returns the first candidate in the supplied order.
-pub fn pick_lowest_ttft<'a>(
-    candidates: &'a [LatencyKey],
-    stats: &HashMap<LatencyKey, LatencyStats>,
-    buffer_ms: u64,
-) -> Option<&'a LatencyKey> {
-    let incumbent = candidates.first()?;
-    let fastest = candidates
-        .iter()
-        .filter_map(|key| stats.get(key).map(|sample| (key, sample.p50_ms)))
-        .min_by_key(|(_, p50_ms)| *p50_ms);
-    let Some((fastest, fastest_ms)) = fastest else {
-        return Some(incumbent);
-    };
-    if stats
-        .get(incumbent)
-        .is_some_and(|sample| sample.p50_ms.saturating_sub(fastest_ms) <= buffer_ms)
-    {
-        Some(incumbent)
-    } else {
-        Some(fastest)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,28 +156,5 @@ mod tests {
         }
         assert_eq!(tracker.snapshot(&key).unwrap().count, 64);
         assert_eq!(tracker.percentile_ms(&key, 0.0), Some(1));
-    }
-
-    #[test]
-    fn keeps_the_incumbent_inside_the_buffer() {
-        let mut tracker = LatencyTracker::new();
-        let incumbent = (ProviderId::Mock, "incumbent".to_owned());
-        let challenger = (ProviderId::Claude, "challenger".to_owned());
-        tracker.record_ttft(incumbent.0.clone(), &incumbent.1, 110);
-        tracker.record_ttft(challenger.0.clone(), &challenger.1, 100);
-        let stats = HashMap::from([
-            (incumbent.clone(), tracker.snapshot(&incumbent).unwrap()),
-            (challenger.clone(), tracker.snapshot(&challenger).unwrap()),
-        ]);
-        let candidates = [incumbent.clone(), challenger.clone()];
-        assert_eq!(pick_lowest_ttft(&candidates, &stats, 10), Some(&incumbent));
-        assert_eq!(pick_lowest_ttft(&candidates, &stats, 9), Some(&challenger));
-        let switched = [challenger.clone(), incumbent.clone()];
-        assert_eq!(pick_lowest_ttft(&switched, &stats, 10), Some(&challenger));
-        assert_eq!(
-            pick_lowest_ttft(&candidates, &HashMap::new(), 10),
-            Some(&incumbent)
-        );
-        assert_eq!(pick_lowest_ttft(&[], &stats, 10), None);
     }
 }

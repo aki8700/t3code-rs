@@ -14,7 +14,7 @@ mod process;
 mod retry;
 mod watchdog;
 
-pub use adapter::{ApprovalPrompt, CliAdapter, CliDriver};
+pub use adapter::{CliAdapter, CliDriver};
 pub use catalog::context_window_for;
 pub use cli_drivers::{
     AntigravityAdapter, AntigravityDriver, ClaudeAdapter, ClaudeDriver, CodexAdapter, CodexDriver,

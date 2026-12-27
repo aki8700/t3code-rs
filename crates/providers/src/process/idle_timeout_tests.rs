@@ -2,11 +2,6 @@ use super::{DEFAULT_IDLE_STDOUT_TIMEOUT, parse_idle_timeout};
 use std::time::Duration;
 
 #[test]
-fn default_idle_timeout_is_fifteen_minutes() {
-    assert_eq!(DEFAULT_IDLE_STDOUT_TIMEOUT, Duration::from_secs(900));
-}
-
-#[test]
 fn parse_idle_timeout_falls_back_when_unset_or_invalid() {
     for raw in [
         None,

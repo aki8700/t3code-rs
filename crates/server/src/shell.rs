@@ -51,35 +51,18 @@ pub(crate) struct ShellStreamStart {
     pub cwd: String,
 }
 
-struct ActiveShellEntry {
-    cancel: watch::Sender<bool>,
-    #[allow(dead_code)]
-    thread_id: Option<Uuid>,
-    #[allow(dead_code)]
-    project_id: Option<Uuid>,
-}
-
 #[derive(Clone, Default)]
 pub(crate) struct ActiveShells {
-    inner: Arc<Mutex<HashMap<Uuid, ActiveShellEntry>>>,
+    inner: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
 }
 
 impl ActiveShells {
-    pub(crate) fn register(
-        &self,
-        exec_id: Uuid,
-        thread_id: Option<Uuid>,
-        project_id: Option<Uuid>,
-    ) -> (watch::Receiver<bool>, ActiveShellGuard) {
+    pub(crate) fn register(&self, exec_id: Uuid) -> (watch::Receiver<bool>, ActiveShellGuard) {
         let (tx, rx) = watch::channel(false);
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            exec_id,
-            ActiveShellEntry {
-                cancel: tx,
-                thread_id,
-                project_id,
-            },
-        );
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(exec_id, tx);
         let guard = ActiveShellGuard {
             shells: self.clone(),
             exec_id,
@@ -89,8 +72,8 @@ impl ActiveShells {
 
     pub(crate) fn cancel(&self, exec_id: Uuid) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&exec_id) {
-            entry.cancel.send_replace(true);
+        if let Some(cancel) = guard.get(&exec_id) {
+            cancel.send_replace(true);
             true
         } else {
             false
@@ -173,8 +156,7 @@ pub(crate) async fn exec_in_thread_streaming(
         cwd: cwd_str,
     };
 
-    let (cancel_rx, active_guard) =
-        shells.register(exec_id, Some(thread_id), Some(thread.project_id));
+    let (cancel_rx, active_guard) = shells.register(exec_id);
 
     tokio::spawn(async move {
         let _guard = active_guard;
@@ -256,7 +238,7 @@ pub(crate) async fn exec_in_project_streaming(
         cwd: cwd_str,
     };
 
-    let (cancel_rx, active_guard) = shells.register(exec_id, None, Some(project_id));
+    let (cancel_rx, active_guard) = shells.register(exec_id);
 
     tokio::spawn(async move {
         let _guard = active_guard;
@@ -969,9 +951,7 @@ mod tests {
         assert!(!shells.cancel(unknown));
 
         let exec_id = Uuid::new_v4();
-        let thread_id = Uuid::new_v4();
-        let project_id = Uuid::new_v4();
-        let (rx, guard) = shells.register(exec_id, Some(thread_id), Some(project_id));
+        let (rx, guard) = shells.register(exec_id);
         assert_eq!(shells.active_count(), 1);
         assert!(!*rx.borrow());
 
@@ -987,7 +967,7 @@ mod tests {
     async fn active_shells_cancels_background_shell_and_removes_entry() {
         let shells = ActiveShells::default();
         let exec_id = Uuid::new_v4();
-        let (rx, guard) = shells.register(exec_id, None, Some(Uuid::new_v4()));
+        let (rx, guard) = shells.register(exec_id);
         assert_eq!(shells.active_count(), 1);
 
         let dir = std::env::temp_dir();

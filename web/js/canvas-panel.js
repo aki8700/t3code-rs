@@ -24,16 +24,6 @@ export function getArtifactType(filenameOrMime = '') {
   return extensions.get(extension) ?? (codeExtensions.has(extension) ? 'code' : 'text');
 }
 
-export function previewCapabilities(tab, { isDesktop }) {
-  const path = tab?.absolute_path;
-  const hasPath = typeof path === 'string' && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(path);
-  return {
-    canCopyAbsolutePath: hasPath,
-    canRevealInFolder: Boolean(isDesktop && hasPath),
-    canOpenExternal: false,
-  };
-}
-
 const previewHead = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">"
   + '<meta http-equiv="x-dns-prefetch-control" content="off">';
 
