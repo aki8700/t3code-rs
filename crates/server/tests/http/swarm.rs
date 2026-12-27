@@ -1488,7 +1488,7 @@ else
       *) text="$marker"' {\"tool\":\"swarm_post_message\",\"text\":\"@coordinator [done] report from run three\"}' ;;
     esac
 fi
-printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\"}\n' "$text"
+printf '{"type":"result","subtype":"success","result":"%s"}\n' "$text"
 "#,
     )
     .await;
