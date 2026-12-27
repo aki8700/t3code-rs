@@ -130,7 +130,8 @@ mod unix {
                 unsafe_code,
                 reason = "transfers owned fd returned by openat into File"
             )]
-            file = unsafe { File::from_raw_fd(fd) };
+            let next = unsafe { File::from_raw_fd(fd) };
+            file = next;
             if components.peek().is_some() && !file.metadata()?.is_dir() {
                 return Err(io::Error::from(io::ErrorKind::NotADirectory));
             }
